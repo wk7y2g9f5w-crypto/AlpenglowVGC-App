@@ -27,6 +27,10 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
   bool _isCrew = false;
   bool _isAdmin = false;
 
+  /// League switcher (Cayden 2026-12-01): ProTour / GGAccessible /
+  /// GGA Teams. Each league has its own tournaments and seasons.
+  String _league = 'protour';
+
   ApiClient get _api => ApiClient(
       baseUrl: widget.settings.baseUrl, token: widget.auth.token ?? '');
 
@@ -37,7 +41,7 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
     _loadCrewFlag();
   }
 
-  Future<List<Tournament>> _load() => _api.getTournaments();
+  Future<List<Tournament>> _load() => _api.getTournaments(league: _league);
 
   /// Newest completed tournament first: end date, then start date, then id.
   static int _newestFirst(Tournament a, Tournament b) {
@@ -67,11 +71,17 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
     await f;
   }
 
+  void _pickLeague(String league) {
+    if (league == _league) return;
+    setState(() => _league = league);
+    _refresh();
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Tournaments'),
+        title: const Text('Home'),
         actions: [
           IconButton(
             tooltip: 'Season standings',
@@ -82,6 +92,7 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
                   builder: (_) => SeasonStandingsScreen(
                     auth: widget.auth,
                     settings: widget.settings,
+                    league: _league,
                   ),
                 ),
               );
@@ -97,6 +108,7 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
                     builder: (_) => NewSeasonScreen(
                       auth: widget.auth,
                       settings: widget.settings,
+                      initialLeague: _league,
                     ),
                   ),
                 );
@@ -112,6 +124,7 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
                     builder: (_) => CreateTournamentScreen(
                       auth: widget.auth,
                       settings: widget.settings,
+                      initialLeague: _league,
                     ),
                   ),
                 );
@@ -121,7 +134,23 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
               label: const Text('New'),
             )
           : null,
-      body: AsyncBody<List<Tournament>>(
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+            child: SegmentedButton<String>(
+              segments: leagueCodes
+                  .map((code) => ButtonSegment<String>(
+                        value: code,
+                        label: Text(leagueLabels[code]!),
+                      ))
+                  .toList(),
+              selected: {_league},
+              onSelectionChanged: (s) => _pickLeague(s.first),
+            ),
+          ),
+          Expanded(
+            child: AsyncBody<List<Tournament>>(
         future: _future,
         onRefresh: _refresh,
         builder: (context, tournaments) {
@@ -271,6 +300,9 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
             children: items,
           );
         },
+            ),
+          ),
+        ],
       ),
     );
   }

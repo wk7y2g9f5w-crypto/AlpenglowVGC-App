@@ -3,7 +3,7 @@
 Tournaments linked to the active season award points at /tournament complete
 (100 for 1st down to 5 for 11th+; ties share the position's points).
 """
-from typing import Optional
+from typing import Literal, Optional
 
 import discord
 from discord import app_commands
@@ -89,8 +89,13 @@ class Seasons(commands.Cog):
     )
 
     @season.command(name="create", description="Start a new season (admin)")
-    @app_commands.describe(name="Season name, e.g. 'Fall 2026'")
-    async def season_create(self, interaction: discord.Interaction, name: str):
+    @app_commands.describe(
+        name="Season name, e.g. 'Fall 2026'",
+        league="Which league this season belongs to",
+    )
+    async def season_create(
+            self, interaction: discord.Interaction, name: str,
+            league: Literal["protour", "ggaccessible", "gga_teams"]):
         if not await require_admin(interaction):
             return
         guild_id = str(interaction.guild_id)
@@ -103,12 +108,13 @@ class Seasons(commands.Cog):
             )
             return
         sid = await db.create_season(self.bot.db_path, guild_id, clean,
-                                     str(interaction.user.id))
+                                     str(interaction.user.id),
+                                     league=league)
         await interaction.response.send_message(
-            f"✅ Season **{clean}** started! New tournaments pick it at "
-            f"creation, or link existing ones with `/season add_tournament` "
-            f"— they'll award season points when they complete. "
-            f"(Season ID: {sid})"
+            f"✅ {db.LEAGUE_LABELS[league]} season **{clean}** started! "
+            f"New tournaments pick it at creation, or link existing ones "
+            f"with `/season add_tournament` — they'll award season points "
+            f"when they complete. (Season ID: {sid})"
         )
 
     @season.command(name="add_tournament",
@@ -169,6 +175,18 @@ class Seasons(commands.Cog):
             await interaction.response.send_message(err, ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
+        # Same-league rule (Cayden 2026-12-01): a tournament only
+        # counts toward a season in its own league.
+        if s.get("league") != t.get("league"):
+            await interaction.followup.send(
+                f"❌ **{t['name']}** plays in the "
+                f"{db.LEAGUE_LABELS[t.get('league')]} league, but "
+                f"**{s['name']}** is a "
+                f"{db.LEAGUE_LABELS[s.get('league')]} season — pick a "
+                f"{db.LEAGUE_LABELS[t.get('league')]} season.",
+                ephemeral=True,
+            )
+            return
         # A tournament counts toward exactly ONE season: assigning it
         # here moves it out of any other season, points included
         # (Cayden 2026-10-18: mistakes must be correctable).

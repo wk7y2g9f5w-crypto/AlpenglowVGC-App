@@ -8,6 +8,7 @@ class SeasonDateApiTestCase(_ApiTestCase):
     def _season(self, **kw):
         kw.setdefault("start_date", "2026-10-01")
         kw.setdefault("end_date", "2027-03-31")
+        kw.setdefault("league", "protour")
         self._admin(True)
         r = self.client.post("/api/seasons", headers=self.h("1"),
                              json={"name": "Winter 2026", **kw})

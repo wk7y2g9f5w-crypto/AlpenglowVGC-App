@@ -915,6 +915,7 @@ def _tournament_json(t: dict, registered: bool,
         "id": t["id"],
         "name": t["name"],
         "format": t["format"],
+        "league": t.get("league"),
         "holes": t["holes"],
         "course": t["course"],
         "status": t["status"],
@@ -929,7 +930,8 @@ def _tournament_json(t: dict, registered: bool,
         # Season(s) this tournament counts toward (Cayden 2026-10-18:
         # exactly one by design; empty = counts for no season).
         "seasons": [
-            {"id": s["id"], "name": s["name"], "status": s["status"]}
+            {"id": s["id"], "name": s["name"], "status": s["status"],
+             "league": s.get("league")}
             for s in (seasons or [])
         ],
         # Rounds the requesting user has already finished here (submitted
@@ -1028,6 +1030,11 @@ class TournamentUpdate(BaseModel):
     start_date: str | None = None  # YYYY-MM-DD
     end_date: str | None = None  # YYYY-MM-DD
     course: str | None = None
+    # League change (Cayden 2026-12-01): editable like the other
+    # details. A tournament linked to a season in another league is
+    # unlinked from it first (its points there are removed) — the
+    # endpoint reports the seasons it was counting toward afterwards.
+    league: str | None = None
 
     @field_validator("name", "course")
     @classmethod
@@ -1046,6 +1053,16 @@ class TournamentUpdate(BaseModel):
             return None
         return v.strip()[:500] or None
 
+    @field_validator("league")
+    @classmethod
+    def _known_league(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip().lower()
+        if v not in db.LEAGUES:
+            raise ValueError(f"Unknown league '{v}'")
+        return v
+
     @field_validator("start_date", "end_date")
     @classmethod
     def _valid_date(cls, v: str | None) -> str | None:
@@ -1060,7 +1077,7 @@ class TournamentUpdate(BaseModel):
         if all(
             v is None
             for v in (self.name, self.description, self.start_date,
-                      self.end_date, self.course)
+                      self.end_date, self.course, self.league)
         ):
             raise ValueError("nothing to change: pass at least one field")
         return self
@@ -1157,6 +1174,7 @@ class TournamentCreate(BaseModel):
 
     name: str
     format: str  # validated against the bot's FORMAT ids below
+    league: str  # required: protour | ggaccessible | gga_teams
     holes: int
     course: str
     start_date: str  # YYYY-MM-DD
@@ -1200,6 +1218,14 @@ class TournamentCreate(BaseModel):
         v = (v or "").strip()
         if v not in ("stroke", "match", "best_ball", "alt_shot", "scramble"):
             raise ValueError(f"Unknown format '{v}'")
+        return v
+
+    @field_validator("league")
+    @classmethod
+    def _known_league(cls, v: str) -> str:
+        v = (v or "").strip().lower()
+        if v not in db.LEAGUES:
+            raise ValueError(f"Unknown league '{v}'")
         return v
 
     @field_validator("holes")
@@ -1559,8 +1585,10 @@ async def list_courses(user: CurrentUser) -> list[dict]:
 
 
 @app.get("/api/tournaments")
-async def list_tournaments(user: CurrentUser) -> list[dict]:
-    rows = await db.list_tournaments(DB_PATH, GUILD_ID)
+async def list_tournaments(user: CurrentUser,
+                           league: str | None = None) -> list[dict]:
+    league = _validate_league_param(league)
+    rows = await db.list_tournaments(DB_PATH, GUILD_ID, league=league)
     out = []
     for t in rows:
         registered = await db.is_registered(DB_PATH, t["id"], user["discord_id"])
@@ -1616,11 +1644,28 @@ def _validated_round(r: "RoundCreate", body: "TournamentCreate") -> dict:
     }
 
 
-async def _validate_season_pick(season_id: int | None) -> dict | None:
+def _validate_league_param(league: str | None) -> str | None:
+    """Validate a ?league= filter value (None = no filter)."""
+    if league is None:
+        return None
+    v = league.strip().lower()
+    if v not in db.LEAGUES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "unknown_league",
+                    "message": f"Unknown league '{league}'."},
+        )
+    return v
+
+
+async def _validate_season_pick(season_id: int | None,
+                                league: str | None = None) -> dict | None:
     """Resolve a creator's season pick to its row (None pick → None).
 
     422 when the season doesn't exist in this guild or isn't active —
     a completed season's standings are closed to new tournaments.
+    When ``league`` is given, 422 when the season plays in another
+    league — a tournament only counts toward its own league's seasons.
     """
     if season_id is None:
         return None
@@ -1636,6 +1681,14 @@ async def _validate_season_pick(season_id: int | None) -> dict | None:
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail={"code": "season_not_active",
                     "message": "That season has ended — pick an active one."},
+        )
+    if league is not None and season.get("league") != league:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "season_wrong_league",
+                    "message": f"That season plays in the "
+                               f"{db.LEAGUE_LABELS.get(season.get('league'), season.get('league'))} "
+                               f"league — pick a {db.LEAGUE_LABELS[league]} season."},
         )
     return season
 
@@ -1689,7 +1742,7 @@ async def create_tournament(body: TournamentCreate, user: CrewUser) -> dict:
     """
     # Season pick validated first: a bad pick fails before anything is
     # created.
-    await _validate_season_pick(body.season_id)
+    await _validate_season_pick(body.season_id, body.league)
     try:
         start_d, end_d = sl.validate_date_range(body.start_date, body.end_date)
     except ValueError as e:
@@ -1728,6 +1781,7 @@ async def create_tournament(body: TournamentCreate, user: CrewUser) -> dict:
         pin_position=body.pin_position,
         wind_strength=body.wind_strength,
         green_speed=body.green_speed,
+        league=body.league,
         rounds=(
             [_validated_round(r, body) for r in body.rounds]
             if body.rounds
@@ -2733,6 +2787,19 @@ async def edit_tournament(
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    # League change (Cayden 2026-12-01): a tournament only counts toward
+    # its own league's seasons, so moving leagues unlinks it from any
+    # season in another league first (its points there are removed, the
+    # same consequence as moving it between seasons). The seasons it
+    # still counts toward show in the response.
+    if patch.league is not None and patch.league != t.get("league"):
+        linked = await db.get_seasons_for_tournament(
+            DB_PATH, t["id"], status=None)
+        for s in linked:
+            if s.get("league") != patch.league:
+                await db.delete_season_points(DB_PATH, s["id"], t["id"])
+                await db.remove_tournament_from_season(
+                    DB_PATH, s["id"], t["id"])
     changed = await db.update_tournament(
         DB_PATH, t["id"],
         name=patch.name,
@@ -2740,6 +2807,7 @@ async def edit_tournament(
         start_date=patch.start_date,
         end_date=patch.end_date,
         course=patch.course,
+        league=patch.league,
     )
     t = await db.get_tournament(DB_PATH, t["id"])
     rounds = await db.list_rounds(DB_PATH, t["id"])
@@ -5667,6 +5735,7 @@ class SeasonCreate(BaseModel):
     """Mirrors /season create: admin-only, one active season at a time."""
 
     name: str
+    league: str  # required: protour | ggaccessible | gga_teams
     start_date: str | None = None  # YYYY-MM-DD
     end_date: str | None = None  # YYYY-MM-DD
 
@@ -5677,6 +5746,14 @@ class SeasonCreate(BaseModel):
         if not v:
             raise ValueError("must be non-empty")
         return v[:80]
+
+    @field_validator("league")
+    @classmethod
+    def _known_league(cls, v: str) -> str:
+        v = (v or "").strip().lower()
+        if v not in db.LEAGUES:
+            raise ValueError(f"Unknown league '{v}'")
+        return v
 
     @field_validator("start_date", "end_date")
     @classmethod
@@ -5704,10 +5781,23 @@ class SeasonCreate(BaseModel):
 
 class SeasonDateUpdate(BaseModel):
     """Adjust an active season's date window (admin-only). Either date may
-    be cleared by passing null."""
+    be cleared by passing null. ``league`` moves the season to another
+    league — refused when a tournament linked to it plays in a different
+    league (move those tournaments first)."""
 
     start_date: str | None = None  # YYYY-MM-DD
     end_date: str | None = None  # YYYY-MM-DD
+    league: str | None = None
+
+    @field_validator("league")
+    @classmethod
+    def _known_league(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip().lower()
+        if v not in db.LEAGUES:
+            raise ValueError(f"Unknown league '{v}'")
+        return v
 
     @field_validator("start_date", "end_date")
     @classmethod
@@ -5757,6 +5847,7 @@ async def season_standings(user: CurrentUser,
         "season": {
             "id": season["id"],
             "name": season["name"],
+            "league": season.get("league"),
             "status": season["status"],
             "start_date": season.get("start_date"),
             "end_date": season.get("end_date"),
@@ -5778,6 +5869,7 @@ def _season_json(season: dict) -> dict:
     return {
         "id": season["id"],
         "name": season["name"],
+        "league": season.get("league"),
         "status": season["status"],
         "start_date": season.get("start_date"),
         "end_date": season.get("end_date"),
@@ -5785,13 +5877,16 @@ def _season_json(season: dict) -> dict:
 
 
 @app.get("/api/seasons")
-async def list_seasons(user: CurrentUser) -> dict:
+async def list_seasons(user: CurrentUser,
+                       league: str | None = None) -> dict:
     """All seasons (newest first) — the pickers and the Seasons screen.
 
     Seasons run side by side (Cayden 2026-10-18): any number may be
     active at once, and each tournament picks the one it counts toward.
+    ``?league=`` narrows to one league's seasons.
     """
-    rows = await db.list_seasons(DB_PATH, GUILD_ID)
+    league = _validate_league_param(league)
+    rows = await db.list_seasons(DB_PATH, GUILD_ID, league=league)
     return {
         "seasons": [
             {**_season_json(s),
@@ -5808,11 +5903,13 @@ async def create_season(body: SeasonCreate, user: AdminUser) -> dict:
     sid = await db.create_season(
         DB_PATH, GUILD_ID, body.name, user["discord_id"],
         start_date=body.start_date, end_date=body.end_date,
+        league=body.league,
     )
     season = await db.get_season(DB_PATH, sid)
     return {
         "id": season["id"],
         "name": season["name"],
+        "league": season.get("league"),
         "status": season["status"],
         "start_date": season.get("start_date"),
         "end_date": season.get("end_date"),
@@ -5879,6 +5976,23 @@ async def update_season_dates(
                 "message": "start_date must not be after end_date",
             },
         )
+    # League move (Cayden 2026-12-01): refused while any tournament
+    # linked to this season plays in another league — move those
+    # tournaments first (their league change unlinks them).
+    if ("league" in fields and body.league is not None
+            and body.league != season.get("league")):
+        linked = await db.get_season_tournaments(DB_PATH, season_id)
+        wrong = [t for t in linked if t.get("league") != body.league]
+        if wrong:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={
+                    "code": "league_season_mismatch",
+                    "message": f"Season still has {len(wrong)} tournament(s) "
+                               f"in another league — move them first.",
+                },
+            )
+        await db.update_season_league(DB_PATH, season_id, body.league)
     kwargs: dict = {}
     if "start_date" in fields:
         kwargs["start_date"] = body.start_date
@@ -5889,6 +6003,7 @@ async def update_season_dates(
     return {
         "id": season["id"],
         "name": season["name"],
+        "league": season.get("league"),
         "status": season["status"],
         "start_date": season.get("start_date"),
         "end_date": season.get("end_date"),
@@ -5910,7 +6025,7 @@ async def set_tournament_season(tournament_id: int,
     move with the assignment; season_id null = counts for no season.
     """
     t = await _tournament_or_404(tournament_id)
-    target = await _validate_season_pick(body.season_id)
+    target = await _validate_season_pick(body.season_id, t.get("league"))
     result = await _apply_tournament_season(t, body.season_id)
     return {
         "tournament_id": t["id"],

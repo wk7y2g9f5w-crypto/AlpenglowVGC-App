@@ -969,7 +969,7 @@ class ApiTestCase(unittest.TestCase):
     # -- season create / complete -------------------------------------
     def _season_body(self, name="Winter 2026", start="2026-10-01",
                      end="2027-03-31"):
-        body = {"name": name}
+        body = {"name": name, "league": "protour"}
         if start is not None:
             body["start_date"] = start
         if end is not None:
@@ -992,7 +992,8 @@ class ApiTestCase(unittest.TestCase):
     def test_create_season_no_dates(self):
         self._admin(True)
         r = self.client.post("/api/seasons", headers=self.h("1"),
-                             json={"name": "Open Season"})
+                             json={"name": "Open Season",
+                                   "league": "protour"})
         self.assertEqual(r.status_code, 201, r.text)
         body = r.json()
         self.assertIsNone(body["start_date"])
@@ -1158,6 +1159,7 @@ class ApiTestCase(unittest.TestCase):
         body = {
             "name": "App Open",
             "format": "stroke",
+            "league": "protour",
             "holes": 18,
             "course": "Pebble Beach Golf Links",
             "start_date": "2026-10-03",

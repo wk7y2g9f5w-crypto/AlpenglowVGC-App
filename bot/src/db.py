@@ -16,12 +16,38 @@ import aiosqlite
 VIEWER_WITNESS_ID = "viewer"
 VIEWER_WITNESS_NAME = "Viewer"
 
+# Leagues (Cayden 2026-12-01): every tournament and every season belongs
+# to exactly one league. Stored as lowercase codes; the Home tab shows
+# one league at a time. Pre-league rows backfill to 'protour' (see
+# _migrate) — the live pre-league tournaments/seasons were wiped, but
+# the migration must still not fail on a non-empty table.
+LEAGUES = ("protour", "ggaccessible", "gga_teams")
+LEAGUE_LABELS = {
+    "protour": "ProTour",
+    "ggaccessible": "GGAccessible",
+    "gga_teams": "GGA Teams",
+}
+
+
+def validate_league(league) -> str:
+    """Normalize + validate a league code; raises ValueError when unknown.
+
+    The API and the bot require the caller to pass a league explicitly
+    (no silent default there); the db create helpers default pre-league
+    callers to 'protour' via their own default argument.
+    """
+    v = (league or "").strip().lower()
+    if v not in LEAGUES:
+        raise ValueError(f"Unknown league '{league}'")
+    return v
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tournaments(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   guild_id TEXT NOT NULL,
   name TEXT NOT NULL,
   format TEXT NOT NULL CHECK(format IN ('stroke','match','best_ball','alt_shot','scramble')),
+  league TEXT NOT NULL CHECK(league IN ('protour','ggaccessible','gga_teams')),
   holes INTEGER NOT NULL CHECK(holes IN (9,18)),
   course TEXT NOT NULL,
   pars TEXT,
@@ -225,6 +251,7 @@ CREATE TABLE IF NOT EXISTS seasons(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   guild_id TEXT NOT NULL,
   name TEXT NOT NULL,
+  league TEXT NOT NULL CHECK(league IN ('protour','ggaccessible','gga_teams')),
   status TEXT NOT NULL DEFAULT 'active'
     CHECK(status IN ('active','completed')),
   created_by TEXT NOT NULL,
@@ -561,6 +588,10 @@ async def _migrate(db_path: str) -> None:
     - Adds tournaments.tee_position / pin_position / wind_strength /
       green_speed when missing (NOT NULL with the same defaults as a
       fresh schema).
+    - Adds tournaments.league / seasons.league when missing (NOT NULL
+      DEFAULT 'protour' — pre-league rows backfill to ProTour; the live
+      pre-league tournaments/seasons were wiped, but the migration must
+      not fail on a non-empty table).
     - Rebuilds the tournaments table when its format CHECK predates
       'scramble' (SQLite can't ALTER a CHECK constraint, so the table is
       copied into the new shape — all rows are preserved).
@@ -598,6 +629,12 @@ async def _migrate(db_path: str) -> None:
                     f"ALTER TABLE tournaments ADD COLUMN {col} "
                     f"TEXT NOT NULL DEFAULT {default}"
                 )
+        if "league" not in cols:
+            await con.execute(
+                "ALTER TABLE tournaments ADD COLUMN league TEXT NOT NULL"
+                " DEFAULT 'protour'"
+                " CHECK(league IN ('protour','ggaccessible','gga_teams'))"
+            )
         await con.commit()
 
         cur = await con.execute("PRAGMA table_info(players)")
@@ -785,6 +822,13 @@ async def _migrate(db_path: str) -> None:
                 await con.execute(
                     f"ALTER TABLE seasons ADD COLUMN {col} TEXT")
                 await con.commit()
+        if "league" not in season_cols:
+            await con.execute(
+                "ALTER TABLE seasons ADD COLUMN league TEXT NOT NULL"
+                " DEFAULT 'protour'"
+                " CHECK(league IN ('protour','ggaccessible','gga_teams'))"
+            )
+            await con.commit()
 
         # Every tournament gets at least round 1 (copies the tournament's
         # own tee/pin/wind and overall dates). The rounds table itself is
@@ -821,6 +865,7 @@ async def _migrate(db_path: str) -> None:
                   guild_id TEXT NOT NULL,
                   name TEXT NOT NULL,
                   format TEXT NOT NULL CHECK(format IN ('stroke','match','best_ball','alt_shot','scramble')),
+                  league TEXT NOT NULL CHECK(league IN ('protour','ggaccessible','gga_teams')),
                   holes INTEGER NOT NULL CHECK(holes IN (9,18)),
                   course TEXT NOT NULL,
                   pars TEXT,
@@ -845,11 +890,11 @@ async def _migrate(db_path: str) -> None:
             )
             await con.execute(
                 """INSERT INTO tournaments_new
-                  (id, guild_id, name, format, holes, course, pars, description,
+                  (id, guild_id, name, format, league, holes, course, pars, description,
                    status, created_by, created_at, leaderboard_channel_id,
                    leaderboard_message_id, start_date, end_date,
                    tee_position, pin_position, wind_strength, green_speed)
-                SELECT id, guild_id, name, format, holes, course, pars, description,
+                SELECT id, guild_id, name, format, league, holes, course, pars, description,
                    status, created_by, created_at, leaderboard_channel_id,
                    leaderboard_message_id, start_date, end_date,
                    tee_position, pin_position, wind_strength, green_speed
@@ -1139,7 +1184,8 @@ async def create_tournament(db_path, guild_id, name, format, holes, course,
                             start_date=None, end_date=None,
                             tee_position="middle", pin_position="white",
                             wind_strength="moderate",
-                            green_speed="pro", rounds=None) -> int:
+                            green_speed="pro", league="protour",
+                            rounds=None) -> int:
     """Create a tournament plus its rounds.
 
     ``rounds`` is an optional list of dicts with tee_position/pin_position/
@@ -1149,14 +1195,19 @@ async def create_tournament(db_path, guild_id, name, format, holes, course,
     tournament's overall date range. A round dict may also carry
     course/pars (per-round course selection); a round without them stores
     the tournament's course/pars explicitly.
+
+    ``league`` is validated (unknown values raise ValueError); the API
+    and the bot require the caller to pass it explicitly, while direct
+    db callers (tests, backfills) fall back to 'protour'.
     """
+    league = validate_league(league)
     lastrowid, _ = await _execute(
         db_path,
-        "INSERT INTO tournaments (guild_id, name, format, holes, course, pars,"
+        "INSERT INTO tournaments (guild_id, name, format, league, holes, course, pars,"
         " description, status, created_by, created_at, start_date, end_date,"
         " tee_position, pin_position, wind_strength, green_speed)"
-        " VALUES (?,?,?,?,?,?,?, 'registration_open', ?, ?, ?, ?, ?, ?, ?, ?)",
-        (guild_id, name, format, holes, course, pars, description,
+        " VALUES (?,?,?,?,?,?,?,?,'registration_open', ?, ?, ?, ?, ?, ?, ?, ?)",
+        (guild_id, name, format, league, holes, course, pars, description,
          created_by, utcnow_iso(), start_date, end_date,
          tee_position, pin_position, wind_strength, green_speed),
     )
@@ -1330,9 +1381,13 @@ async def set_board(db_path, guild_id, kind, channel_id, message_id) -> None:
     )
 
 
-async def list_tournaments(db_path, guild_id, statuses=None, search=None) -> list[dict]:
+async def list_tournaments(db_path, guild_id, statuses=None, search=None,
+                           league=None) -> list[dict]:
     sql = "SELECT * FROM tournaments WHERE guild_id = ?"
     params: list = [guild_id]
+    if league is not None:
+        sql += " AND league = ?"
+        params.append(validate_league(league))
     if statuses:
         sql += " AND status IN (%s)" % ",".join("?" for _ in statuses)
         params.extend(statuses)
@@ -1922,7 +1977,7 @@ async def delete_tee_time(db_path, tee_time_id) -> None:
 
 async def update_tournament(db_path, tournament_id, *, name=None,
                             description=None, start_date=None, end_date=None,
-                            course=None) -> bool:
+                            course=None, league=None) -> bool:
     """Update safe tournament fields (never format/holes/rounds — those
     would corrupt existing scorecards). Returns True when a row changed."""
     sets, params = [], []
@@ -1941,6 +1996,9 @@ async def update_tournament(db_path, tournament_id, *, name=None,
     if course is not None:
         sets.append("course = ?")
         params.append(course)
+    if league is not None:
+        sets.append("league = ?")
+        params.append(validate_league(league))
     if not sets:
         return False
     params.append(tournament_id)
@@ -2628,13 +2686,17 @@ async def side_quest_recent(db_path, guild_id, limit=10) -> list[dict]:
 # ------------------------------------------------------------------- seasons
 async def create_season(db_path, guild_id, name, created_by,
                       start_date: str | None = None,
-                      end_date: str | None = None) -> int:
+                      end_date: str | None = None,
+                      league: str = "protour") -> int:
+    """Create a season in a league (validated; direct db callers fall
+    back to 'protour' — the API and the bot require it explicitly)."""
+    league = validate_league(league)
     lastrowid, _ = await _execute(
         db_path,
-        "INSERT INTO seasons (guild_id, name, status, created_by, created_at,"
+        "INSERT INTO seasons (guild_id, name, league, status, created_by, created_at,"
         " start_date, end_date)"
-        " VALUES (?,?,'active',?,?,?,?)",
-        (guild_id, name, created_by, utcnow_iso(), start_date, end_date),
+        " VALUES (?,?,?,'active',?,?,?,?)",
+        (guild_id, name, league, created_by, utcnow_iso(), start_date, end_date),
     )
     return lastrowid
 
@@ -2663,14 +2725,18 @@ async def get_active_seasons(db_path, guild_id) -> list[dict]:
     )
 
 
-async def list_seasons(db_path, guild_id) -> list[dict]:
-    return await _fetchall(
-        db_path,
+async def list_seasons(db_path, guild_id, league=None) -> list[dict]:
+    sql = (
         "SELECT s.*, (SELECT COUNT(*) FROM season_tournaments st"
         " WHERE st.season_id = s.id) AS tournament_count"
-        " FROM seasons s WHERE s.guild_id = ? ORDER BY s.id DESC",
-        (guild_id,),
+        " FROM seasons s WHERE s.guild_id = ?"
     )
+    params: list = [guild_id]
+    if league is not None:
+        sql += " AND s.league = ?"
+        params.append(validate_league(league))
+    sql += " ORDER BY s.id DESC"
+    return await _fetchall(db_path, sql, tuple(params))
 
 
 async def complete_season(db_path, season_id) -> bool:
@@ -2705,6 +2771,20 @@ async def update_season_dates(db_path, season_id, *, start_date=_UNSET,
         f"UPDATE seasons SET {', '.join(sets)}"
         " WHERE id = ? AND status = 'active'",
         tuple(params),
+    )
+    return rowcount > 0
+
+
+async def update_season_league(db_path, season_id, league) -> bool:
+    """Move an active season to another league. False when the season is
+    missing or not active. Callers must check the season's linked
+    tournaments first — a season may only move when every tournament
+    linked to it already plays in the new league."""
+    league = validate_league(league)
+    _, rowcount = await _execute(
+        db_path,
+        "UPDATE seasons SET league = ? WHERE id = ? AND status = 'active'",
+        (league, season_id),
     )
     return rowcount > 0
 

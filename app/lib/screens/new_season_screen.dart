@@ -12,8 +12,15 @@ class NewSeasonScreen extends StatefulWidget {
   final AuthService auth;
   final SettingsService settings;
 
+  /// League the Home switcher had selected (the create form's
+  /// starting value).
+  final String initialLeague;
+
   const NewSeasonScreen(
-      {super.key, required this.auth, required this.settings});
+      {super.key,
+      required this.auth,
+      required this.settings,
+      this.initialLeague = 'protour'});
 
   @override
   State<NewSeasonScreen> createState() => _NewSeasonScreenState();
@@ -23,6 +30,7 @@ class _NewSeasonScreenState extends State<NewSeasonScreen> {
   final _nameController = TextEditingController();
   DateTime? _startDate;
   DateTime? _endDate;
+  String _league = 'protour';
   bool _saving = false;
   Future<List<Season>>? _future;
 
@@ -32,6 +40,9 @@ class _NewSeasonScreenState extends State<NewSeasonScreen> {
   @override
   void initState() {
     super.initState();
+    _league = leagueCodes.contains(widget.initialLeague)
+        ? widget.initialLeague
+        : 'protour';
     _future = _api.listSeasons();
   }
 
@@ -97,6 +108,7 @@ class _NewSeasonScreenState extends State<NewSeasonScreen> {
     try {
       final season = await _api.createSeason(
         name: name,
+        league: _league,
         startDate: _startDate != null ? _iso(_startDate!) : null,
         endDate: _endDate != null ? _iso(_endDate!) : null,
       );
@@ -127,6 +139,7 @@ class _NewSeasonScreenState extends State<NewSeasonScreen> {
       builder: (dialogContext) => _EditSeasonDatesDialog(
         initialStart: parse(s.startDate),
         initialEnd: parse(s.endDate),
+        initialLeague: s.league,
       ),
     );
     if (result == null) return;
@@ -144,9 +157,10 @@ class _NewSeasonScreenState extends State<NewSeasonScreen> {
         seasonId,
         startDate: result.start != null ? _iso(result.start!) : null,
         endDate: result.end != null ? _iso(result.end!) : null,
+        league: result.league,
       );
       if (!mounted) return;
-      showSnack(context, 'Season dates updated.');
+      showSnack(context, 'Season updated.');
       await _refresh();
     } on ApiException catch (e) {
       if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
@@ -208,13 +222,14 @@ class _NewSeasonScreenState extends State<NewSeasonScreen> {
                       title: Text(s.name,
                           style:
                               const TextStyle(fontWeight: FontWeight.bold)),
-                      subtitle: Text(_rangeLabel(s)),
+                      subtitle: Text(
+                          '${leagueLabels[s.league] ?? s.league} · ${_rangeLabel(s)}'),
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           TextButton(
                             onPressed: () => _editSeasonDates(s),
-                            child: const Text('Edit dates'),
+                            child: const Text('Edit'),
                           ),
                           TextButton(
                             onPressed: () => _confirmEndSeason(s),
@@ -240,6 +255,21 @@ class _NewSeasonScreenState extends State<NewSeasonScreen> {
                   hintText: "e.g. Fall 2026",
                   border: OutlineInputBorder(),
                 ),
+              ),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                initialValue: _league,
+                decoration: const InputDecoration(
+                  labelText: 'League',
+                  border: OutlineInputBorder(),
+                ),
+                items: leagueCodes
+                    .map((code) => DropdownMenuItem(
+                        value: code, child: Text(leagueLabels[code]!)))
+                    .toList(),
+                onChanged: (v) {
+                  if (v != null) setState(() => _league = v);
+                },
               ),
               const SizedBox(height: 12),
               Row(
@@ -394,21 +424,26 @@ class _EndSeasonDialogState extends State<_EndSeasonDialog> {
   }
 }
 
-/// Result of the edit-dates dialog: the chosen window (null clears that end).
+/// Result of the edit-dates dialog: the chosen window (null clears that end)
+/// and league.
 class _SeasonDateEdit {
   final DateTime? start;
   final DateTime? end;
+  final String league;
 
-  const _SeasonDateEdit(this.start, this.end);
+  const _SeasonDateEdit(this.start, this.end, this.league);
 }
 
 /// Dialog for adjusting the active season's date window. Either date can
-/// be cleared back to "not set".
+/// be cleared back to "not set". League can be moved too — refused
+/// server-side while a tournament linked to it plays in another league.
 class _EditSeasonDatesDialog extends StatefulWidget {
   final DateTime? initialStart;
   final DateTime? initialEnd;
+  final String initialLeague;
 
-  const _EditSeasonDatesDialog({this.initialStart, this.initialEnd});
+  const _EditSeasonDatesDialog(
+      {this.initialStart, this.initialEnd, this.initialLeague = 'protour'});
 
   @override
   State<_EditSeasonDatesDialog> createState() => _EditSeasonDatesDialogState();
@@ -417,12 +452,14 @@ class _EditSeasonDatesDialog extends StatefulWidget {
 class _EditSeasonDatesDialogState extends State<_EditSeasonDatesDialog> {
   DateTime? _start;
   DateTime? _end;
+  String _league = 'protour';
 
   @override
   void initState() {
     super.initState();
     _start = widget.initialStart;
     _end = widget.initialEnd;
+    _league = widget.initialLeague;
   }
 
   String _label(DateTime? d) {
@@ -481,10 +518,25 @@ class _EditSeasonDatesDialogState extends State<_EditSeasonDatesDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: const Text('Edit season dates'),
+      title: const Text('Edit season'),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          DropdownButtonFormField<String>(
+            initialValue: _league,
+            decoration: const InputDecoration(
+              labelText: 'League',
+              border: OutlineInputBorder(),
+            ),
+            items: leagueCodes
+                .map((code) => DropdownMenuItem(
+                    value: code, child: Text(leagueLabels[code]!)))
+                .toList(),
+            onChanged: (v) {
+              if (v != null) setState(() => _league = v);
+            },
+          ),
+          const SizedBox(height: 8),
           _dateRow('Start', _start, true),
           _dateRow('End', _end, false),
         ],
@@ -496,7 +548,7 @@ class _EditSeasonDatesDialogState extends State<_EditSeasonDatesDialog> {
         ),
         FilledButton(
           onPressed: () => Navigator.of(context)
-              .pop(_SeasonDateEdit(_start, _end)),
+              .pop(_SeasonDateEdit(_start, _end, _league)),
           child: const Text('Save'),
         ),
       ],

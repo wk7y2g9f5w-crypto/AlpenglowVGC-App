@@ -239,6 +239,7 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
           id: fresh.id,
           name: fresh.name,
           format: fresh.format,
+          league: fresh.league,
           holes: fresh.holes,
           course: fresh.course,
           status: fresh.status,
@@ -264,20 +265,30 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
 
     // Season correction (Cayden 2026-10-18): the pick can be changed
     // here; points move with it server-side. Options = active seasons
-    // plus the current assignment when it isn't active anymore (so
-    // the dialog opens showing the truth).
-    List<Season>? seasonOptions;
+    // in the picked league, plus the current assignment when it isn't
+    // active anymore (so the dialog opens showing the truth). Changing
+    // the league clears a season pick from the old league.
+    List<Season>? allSeasons;
+    String leaguePick = _tournament.league;
     int? seasonPick = _tournament.season?.id;
     try {
-      final all = await _api.listSeasons();
-      seasonOptions = all.where((s) => s.isActive).toList();
+      allSeasons = await _api.listSeasons();
+    } catch (e) {
+      allSeasons = null; // picker hidden; season left untouched
+    }
+
+    List<Season>? seasonOptionsFor(String league) {
+      if (allSeasons == null) return null;
+      final options = allSeasons
+          .where((s) => s.isActive && s.league == league)
+          .toList();
       final current = _tournament.season;
       if (current != null &&
-          !seasonOptions.any((s) => s.id == current.id)) {
-        seasonOptions.add(current);
+          current.league == league &&
+          !options.any((s) => s.id == current.id)) {
+        options.add(current);
       }
-    } catch (e) {
-      seasonOptions = null; // picker hidden; season left untouched
+      return options;
     }
     if (!mounted) return;
 
@@ -299,9 +310,37 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                   decoration: const InputDecoration(labelText: 'Course'),
                 ),
                 const SizedBox(height: 8),
-                if (seasonOptions != null) ...[
+                DropdownButtonFormField<String>(
+                  initialValue: leaguePick,
+                  decoration: const InputDecoration(
+                    labelText: 'League',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: leagueCodes
+                      .map((code) => DropdownMenuItem(
+                          value: code, child: Text(leagueLabels[code]!)))
+                      .toList(),
+                  onChanged: (v) {
+                    if (v == null) return;
+                    setDlg(() {
+                      leaguePick = v;
+                      // A season from the old league can't take a
+                      // tournament in the new one — clear the pick.
+                      final picked = seasonPick == null
+                          ? null
+                          : (allSeasons ?? const <Season>[])
+                              .where((s) => s.id == seasonPick)
+                              .firstOrNull;
+                      if (picked != null && picked.league != leaguePick) {
+                        seasonPick = null;
+                      }
+                    });
+                  },
+                ),
+                const SizedBox(height: 8),
+                if (seasonOptionsFor(leaguePick) != null) ...[
                   SeasonPicker(
-                    activeSeasons: seasonOptions,
+                    activeSeasons: seasonOptionsFor(leaguePick)!,
                     value: seasonPick,
                     onChanged: (v) => setDlg(() => seasonPick = v),
                   ),
@@ -372,8 +411,13 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
     if (startIso != _tournament.startDate) fields['start_date'] = startIso;
     final endIso = end == null ? null : _iso(end!);
     if (endIso != _tournament.endDate) fields['end_date'] = endIso;
+    // League change: moving leagues unlinks the tournament from any
+    // season in another league server-side (its points there are
+    // removed); the season picker above already follows the new league.
+    if (leaguePick != _tournament.league) fields['league'] = leaguePick;
     final seasonChanged =
-        seasonOptions != null && seasonPick != _tournament.season?.id;
+        seasonOptionsFor(leaguePick) != null &&
+            seasonPick != _tournament.season?.id;
     if (fields.isEmpty && !seasonChanged) {
       showSnack(context, 'Nothing changed.');
       return;
@@ -1280,7 +1324,8 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
 
   /// Season points standings, shared with the standalone Season
   /// Standings screen.
-  Widget _seasonView() => SeasonStandingsView(api: _api);
+  Widget _seasonView() =>
+      SeasonStandingsView(api: _api, league: widget.tournament.league);
 
   Widget _tournamentView() {
     return AsyncBody<LeaderboardData>(

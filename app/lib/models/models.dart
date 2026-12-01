@@ -157,10 +157,20 @@ class TournamentRound {
       s.isEmpty ? s : s[0].toUpperCase() + s.substring(1);
 }
 
+/// Leagues (Cayden 2026-12-01): ProTour / GGAccessible / GGA Teams.
+/// Stored as lowercase codes; display labels for pickers and switchers.
+const Map<String, String> leagueLabels = {
+  'protour': 'ProTour',
+  'ggaccessible': 'GGAccessible',
+  'gga_teams': 'GGA Teams',
+};
+const List<String> leagueCodes = ['protour', 'ggaccessible', 'gga_teams'];
+
 class Tournament {
   final String id;
   final String name;
   final String? format;
+  final String league;
   final int? holes;
   final String? course;
   final String status;
@@ -188,6 +198,7 @@ class Tournament {
     required this.id,
     required this.name,
     this.format,
+    this.league = 'protour',
     this.holes,
     this.course,
     required this.status,
@@ -209,6 +220,7 @@ class Tournament {
         id: j['id'].toString(),
         name: (j['name'] ?? 'Tournament').toString(),
         format: j['format']?.toString(),
+        league: (j['league'] ?? 'protour').toString(),
         holes: (j['holes'] as num?)?.toInt(),
         course: j['course']?.toString(),
         status: (j['status'] ?? 'unknown').toString(),
@@ -904,6 +916,7 @@ class SeasonStandingEntry {
 class Season {
   final int id;
   final String name;
+  final String league;
   final String status; // 'active' | 'completed'
   final String? startDate; // YYYY-MM-DD or null
   final String? endDate; // YYYY-MM-DD or null
@@ -912,6 +925,7 @@ class Season {
   const Season({
     required this.id,
     required this.name,
+    this.league = 'protour',
     required this.status,
     this.startDate,
     this.endDate,
@@ -923,6 +937,7 @@ class Season {
   factory Season.fromJson(Map<String, dynamic> j) => Season(
         id: (j['id'] as num?)?.toInt() ?? 0,
         name: (j['name'] ?? 'Season').toString(),
+        league: (j['league'] ?? 'protour').toString(),
         status: (j['status'] ?? 'active').toString(),
         startDate: j['start_date']?.toString(),
         endDate: j['end_date']?.toString(),

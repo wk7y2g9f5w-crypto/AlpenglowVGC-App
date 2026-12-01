@@ -174,8 +174,9 @@ class ApiClient {
 
   // --- Tournaments ---------------------------------------------------------
 
-  Future<List<Tournament>> getTournaments() async {
-    final body = await _get('/api/tournaments');
+  Future<List<Tournament>> getTournaments({String? league}) async {
+    final body = await _get(
+        league == null ? '/api/tournaments' : '/api/tournaments?league=$league');
     final list = body is List ? body : (body['tournaments'] as List? ?? []);
     return list
         .map((e) => Tournament.fromJson(e as Map<String, dynamic>))
@@ -185,6 +186,7 @@ class ApiClient {
   Future<Tournament> createTournament({
     required String name,
     required String format,
+    required String league,
     required int holes,
     required String course,
     required String startDate,
@@ -200,6 +202,7 @@ class ApiClient {
     final payload = <String, dynamic>{
       'name': name,
       'format': format,
+      'league': league,
       'holes': holes,
       'course': course,
       'start_date': startDate,
@@ -537,9 +540,10 @@ class ApiClient {
   }
 
   /// All seasons, newest first (pickers, Seasons screen, standings
-  /// switcher).
-  Future<List<Season>> listSeasons() async {
-    final body = await _get('/api/seasons');
+  /// switcher). Pass [league] to narrow to one league's seasons.
+  Future<List<Season>> listSeasons({String? league}) async {
+    final body = await _get(
+        league == null ? '/api/seasons' : '/api/seasons?league=$league');
     final map = body as Map<String, dynamic>? ?? {};
     final items = (map['seasons'] as List? ?? []);
     return items
@@ -584,10 +588,11 @@ class ApiClient {
 
   Future<Map<String, dynamic>> createSeason({
     required String name,
+    required String league,
     String? startDate,
     String? endDate,
   }) async {
-    final payload = <String, dynamic>{'name': name};
+    final payload = <String, dynamic>{'name': name, 'league': league};
     if (startDate != null) payload['start_date'] = startDate;
     if (endDate != null) payload['end_date'] = endDate;
     final body = await _post('/api/seasons', payload);
@@ -604,10 +609,12 @@ class ApiClient {
     int seasonId, {
     String? startDate,
     String? endDate,
+    String? league,
   }) async {
     final body = await _patch('/api/seasons/$seasonId', {
       'start_date': startDate,
       'end_date': endDate,
+      if (league != null) 'league': league,
     });
     return (body as Map<String, dynamic>?) ?? {};
   }

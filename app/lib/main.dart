@@ -233,7 +233,7 @@ class _HomeShellState extends State<HomeShell> {
         selectedIndex: _index,
         onSelected: _onTabSelected,
         items: const [
-          _NavItem(icon: Icons.emoji_events, label: 'Tournaments'),
+          _NavItem(icon: Icons.emoji_events, label: 'Home'),
           _NavItem(icon: Icons.person, label: 'Profile'),
           _NavItem(icon: Icons.settings, label: 'Settings'),
         ],

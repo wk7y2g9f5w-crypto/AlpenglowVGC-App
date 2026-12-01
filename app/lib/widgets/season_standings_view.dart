@@ -7,10 +7,14 @@ import 'common.dart';
 
 /// Season points standings list, shared by the tournament detail
 /// Leaderboard tab's "Season" dropdown and the standalone Season
-/// Standings screen reachable from the Tournaments tab.
-class SeasonStandingsView extends StatefulWidget {  final ApiClient api;
+/// Standings screen reachable from the Home tab. [league] narrows the
+/// switcher (and the default view) to that league's seasons.
+class SeasonStandingsView extends StatefulWidget {
+  final ApiClient api;
+  final String league;
 
-  const SeasonStandingsView({super.key, required this.api});
+  const SeasonStandingsView(
+      {super.key, required this.api, this.league = 'protour'});
 
   @override
   State<SeasonStandingsView> createState() => _SeasonStandingsViewState();
@@ -28,12 +32,12 @@ class _SeasonStandingsViewState extends State<SeasonStandingsView> {
     _loadSeasons();
   }
 
-  /// Load the season list for the switcher (side-by-side seasons).
-  /// Default view stays the API's default (newest active season); the
-  /// switcher just lets you look at any other season, active or done.
+  /// Load the season list for the switcher (side-by-side seasons),
+  /// narrowed to this league. Default view becomes the league's newest
+  /// active season (the API default may be another league's).
   Future<void> _loadSeasons() async {
     try {
-      final seasons = await widget.api.listSeasons();
+      final seasons = await widget.api.listSeasons(league: widget.league);
       if (!mounted) return;
       setState(() {
         _seasons = seasons;
@@ -41,6 +45,7 @@ class _SeasonStandingsViewState extends State<SeasonStandingsView> {
           final active = seasons.where((s) => s.isActive).toList();
           _selectedId =
               (active.isNotEmpty ? active.first : seasons.first).id;
+          _future = widget.api.seasonStandings(seasonId: _selectedId);
         }
       });
     } catch (e) {

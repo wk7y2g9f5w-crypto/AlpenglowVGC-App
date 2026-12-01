@@ -508,6 +508,7 @@ class Tournaments(commands.Cog):
     @app_commands.describe(
         name="Tournament name, e.g. 'Friday Night Skins'",
         format="Scoring format",
+        league="Which league this tournament plays in",
         holes="9 or 18 holes",
         course="Course name in Golf+",
         start_date="Start date as YYYY-MM-DD, e.g. 2026-10-03",
@@ -526,6 +527,7 @@ class Tournaments(commands.Cog):
         interaction: discord.Interaction,
         name: str,
         format: Literal["stroke", "match", "best_ball", "alt_shot", "scramble"],
+        league: Literal["protour", "ggaccessible", "gga_teams"],
         holes: Literal[9, 18],
         course: str,
         start_date: str,
@@ -583,7 +585,8 @@ class Tournaments(commands.Cog):
         # tournament counts toward. No pick while seasons are active →
         # warn and let them choose to continue without one.
         create_kwargs = dict(
-            name=name, format=format, holes=holes, course=course,
+            name=name, format=format, league=league, holes=holes,
+            course=course,
             start_d=start_d, end_d=end_d, tee_position=tee_position,
             pin_position=pin_position, wind_strength=wind_strength,
             green_speed=green_speed, rounds=rounds,
@@ -600,10 +603,21 @@ class Tournaments(commands.Cog):
                     ephemeral=True,
                 )
                 return
+            if srow.get("league") != league:
+                await interaction.followup.send(
+                    f"❌ That season plays in the "
+                    f"{db.LEAGUE_LABELS.get(srow.get('league'), srow.get('league'))} "
+                    f"league — pick a {db.LEAGUE_LABELS[league]} season.",
+                    ephemeral=True,
+                )
+                return
             await self._finish_create(interaction, season_row=srow,
                                       **create_kwargs)
             return
+        # Only seasons in this tournament's league can take it — a
+        # warning about other leagues' seasons would be a false alarm.
         actives = await db.get_active_seasons(self.bot.db_path, guild_id)
+        actives = [a for a in actives if a.get("league") == league]
         if not actives:
             await self._finish_create(interaction, season_row=None,
                                       **create_kwargs)
@@ -625,7 +639,7 @@ class Tournaments(commands.Cog):
         )
 
     async def _finish_create(self, interaction: discord.Interaction, *,
-                             season_row, name, format, holes, course,
+                             season_row, name, format, league, holes, course,
                              start_d, end_d, tee_position, pin_position,
                              wind_strength, green_speed, rounds,
                              pars_clean, pars_auto, description):
@@ -648,6 +662,7 @@ class Tournaments(commands.Cog):
             pin_position=pin_position,
             wind_strength=wind_strength,
             green_speed=green_speed,
+            league=league,
             rounds=[
                 {"tee_position": tee_position,
                  "pin_position": pin_position,

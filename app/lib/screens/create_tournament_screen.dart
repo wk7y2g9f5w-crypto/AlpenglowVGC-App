@@ -14,8 +14,14 @@ class CreateTournamentScreen extends StatefulWidget {
   final AuthService auth;
   final SettingsService settings;
 
+  /// League the Home switcher had selected (the picker's starting value).
+  final String initialLeague;
+
   const CreateTournamentScreen(
-      {super.key, required this.auth, required this.settings});
+      {super.key,
+      required this.auth,
+      required this.settings,
+      this.initialLeague = 'protour'});
 
   @override
   State<CreateTournamentScreen> createState() => _CreateTournamentScreenState();
@@ -49,9 +55,12 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
   bool _submitting = false;
 
   // Season pick (side-by-side seasons): null = counts for no season.
+  // Only seasons in the picked league can take this tournament.
+  List<Season> _allSeasons = [];
   List<Season> _activeSeasons = [];
   int? _seasonId;
 
+  String _league = 'protour';
   String _format = 'stroke';
   int _holes = 18;
   GolfCourse? _course;
@@ -82,6 +91,9 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
   @override
   void initState() {
     super.initState();
+    _league = leagueCodes.contains(widget.initialLeague)
+        ? widget.initialLeague
+        : 'protour';
     _loadCourses();
     _loadSeasons();
   }
@@ -92,15 +104,23 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
       if (!mounted) return;
       final active = seasons.where((s) => s.isActive).toList();
       setState(() {
-        _activeSeasons = active;
-        // Exactly one active season: preselect it (still changeable).
-        if (active.length == 1) _seasonId = active.first.id;
+        _allSeasons = active;
+        _applyLeague();
       });
     } catch (e) {
       // Seasons are best-effort here: on failure the picker just shows
       // the no-season warning and creation still works.
-      if (mounted) setState(() => _activeSeasons = []);
+      if (mounted) setState(() => _allSeasons = []);
     }
+  }
+
+  /// Narrow the season picker to this league's seasons. A season pick
+  /// from another league is dropped (it could never take this
+  /// tournament); exactly one season in the league preselects it.
+  void _applyLeague() {
+    _activeSeasons =
+        _allSeasons.where((s) => s.league == _league).toList();
+    _seasonId = _activeSeasons.length == 1 ? _activeSeasons.first.id : null;
   }
 
   @override
@@ -315,6 +335,7 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
       await _api.createTournament(
         name: _nameCtrl.text.trim(),
         format: _format,
+        league: _league,
         holes: _holes,
         course: _course!.name,
         startDate: _iso(_startDate!),
@@ -473,6 +494,25 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
                     validator: (v) => (v == null || v.trim().isEmpty)
                         ? 'Give it a name'
                         : null,
+                  ),
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String>(
+                    initialValue: _league,
+                    decoration: const InputDecoration(
+                      labelText: 'League',
+                      border: OutlineInputBorder(),
+                    ),
+                    items: leagueCodes
+                        .map((code) => DropdownMenuItem(
+                            value: code, child: Text(leagueLabels[code]!)))
+                        .toList(),
+                    onChanged: (v) {
+                      if (v == null) return;
+                      setState(() {
+                        _league = v;
+                        _applyLeague();
+                      });
+                    },
                   ),
                   const SizedBox(height: 12),
                   DropdownButtonFormField<String>(
