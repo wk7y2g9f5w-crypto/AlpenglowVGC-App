@@ -4,10 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
-import 'screens/altshot_screen.dart';
-import 'screens/casual_screen.dart';
 import 'screens/login_screen.dart';
-import 'screens/matchplay_screen.dart';
 import 'screens/profile_screen.dart';
 import 'screens/settings_screen.dart';
 import 'screens/tournaments_screen.dart';
@@ -173,8 +170,8 @@ class _HomeShellState extends State<HomeShell> {
   /// reachable (sign-out lives there — nobody gets trapped).
   bool _gated = false;
 
-  static const int _profileTab = 4;
-  static const int _settingsTab = 5;
+  static const int _profileTab = 1;
+  static const int _settingsTab = 2;
 
   @override
   void initState() {
@@ -218,11 +215,11 @@ class _HomeShellState extends State<HomeShell> {
 
   @override
   Widget build(BuildContext context) {
+    // Casual / AltShot / Matchplay tabs hidden 2026-12-01 (Cayden) — the
+    // screens stay in the repo; re-add their entries here and in the nav
+    // items below to restore them.
     final pages = [
       TournamentsScreen(auth: widget.auth, settings: widget.settings),
-      CasualScreen(auth: widget.auth, settings: widget.settings),
-      AltShotScreen(auth: widget.auth, settings: widget.settings),
-      MatchplayScreen(auth: widget.auth, settings: widget.settings),
       ProfileScreen(
           auth: widget.auth,
           settings: widget.settings,
@@ -237,9 +234,6 @@ class _HomeShellState extends State<HomeShell> {
         onSelected: _onTabSelected,
         items: const [
           _NavItem(icon: Icons.emoji_events, label: 'Tournaments'),
-          _NavItem(icon: Icons.golf_course, label: 'Casual'),
-          _NavItem(icon: Icons.groups, label: 'AltShot'),
-          _NavItem(icon: Icons.sports_golf, label: 'Matchplay'),
           _NavItem(icon: Icons.person, label: 'Profile'),
           _NavItem(icon: Icons.settings, label: 'Settings'),
         ],
