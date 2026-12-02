@@ -1,21 +1,22 @@
 """Remap the Alpenglow TEST server to the GGA layout (from Cayden's video).
 
 Usage (from the Render Shell, where DISCORD_TOKEN is an env var):
-    python3 remap_test_server.py            # dry run: prints the plan, changes nothing
-    python3 remap_test_server.py --apply    # deletes/creates/moves for real
+    python3 remap_server.py            # dry run: prints the plan, changes nothing
+    python3 remap_server.py --apply    # deletes/creates/moves for real
 
 Pure REST (no gateway), same style as setup_server.py. Idempotent: rerunning
 converges on the layout. The token is read from the environment (or .env for
 local use) and never printed.
 
-SAFETY: refuses to touch any guild other than the test server
-(Test Golf Server, 1552730098656878615). Anything in the test server that is
-not in server_layout_gga.json is DELETED (Cayden's call, 2026-12-02).
+SAFETY: refuses to touch any guild other than AlpenglowVGC
+(1552784688576466994). Anything in AlpenglowVGC that is not in
+server_layout_gga.json is DELETED (Cayden's call, 2026-12-02 — target
+changed from the test server to the main server the same day).
 
 What the video cannot show (and the script does not invent):
 - Permission overwrites. Channels marked "private" in the layout (lock icon in
   the video: clubhouse, moderator-only, the 12 team channels) are created OPEN;
-  the video does not say which roles may see them, and the test server does
+  the video does not say which roles may see them, and AlpenglowVGC does
   not have GGA's roles. They are listed in the final report for hand-locking.
 - Announcement channels (type 5) need the guild to be a Community server.
   If Discord rejects one, the script falls back to a plain text channel and
@@ -30,7 +31,7 @@ import urllib.error
 import urllib.request
 
 API = "https://discord.com/api/v10"  # api.discord.com is blocked; discord.com/api works
-TEST_GUILD_ID = "1552730098656878615"  # Test Golf Server — the ONLY guild this touches
+TARGET_GUILD_ID = "1552784688576466994"  # AlpenglowVGC — the ONLY guild this touches
 LAYOUT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "server_layout_gga.json")
 
@@ -194,17 +195,17 @@ def main():
     print(f"Mode: {'APPLY' if args.apply else 'DRY RUN (no changes)'}")
 
     guilds = api("GET", "/users/@me/guilds")
-    guild = next((g for g in guilds if g["id"] == TEST_GUILD_ID), None)
+    guild = next((g for g in guilds if g["id"] == TARGET_GUILD_ID), None)
     if not guild:
         raise SystemExit(
-            f"Test guild {TEST_GUILD_ID} not found. Is the bot still in it?")
-    print(f"Guild: {guild['name']} ({guild['id']}) — test server only, refusing "
+            f"Target guild {TARGET_GUILD_ID} not found. Is the bot still in it?")
+    print(f"Guild: {guild['name']} ({guild['id']}) — AlpenglowVGC only, refusing "
           f"any other guild by design.")
 
     if args.apply:
-        check_manage_channels(TEST_GUILD_ID)
+        check_manage_channels(TARGET_GUILD_ID)
 
-    current = api("GET", f"/guilds/{TEST_GUILD_ID}/channels")
+    current = api("GET", f"/guilds/{TARGET_GUILD_ID}/channels")
     plan = build_plan(current, layout)
 
     print(f"\nPlan — keep {len(plan['keep'])}, move {len(plan['move'])}, "
@@ -255,12 +256,12 @@ def main():
         print(f"  Deleted category '{c['name']}'")
 
     # 2. Create missing categories, in layout order.
-    cats = api("GET", f"/guilds/{TEST_GUILD_ID}/channels")
+    cats = api("GET", f"/guilds/{TARGET_GUILD_ID}/channels")
     cat_by_name = {c["name"]: c for c in cats if c["type"] == CATEGORY}
     for name in plan["create_categories"]:
         created = safe(f"create category '{name}'",
                        lambda name=name: api(
-                           "POST", f"/guilds/{TEST_GUILD_ID}/channels",
+                           "POST", f"/guilds/{TARGET_GUILD_ID}/channels",
                            {"name": name, "type": CATEGORY}))
         if created:
             cat_by_name[name] = created
@@ -286,7 +287,7 @@ def main():
         ctype = TYPE_MAP[spec["type"]]
         body = {"name": spec["name"], "type": ctype, "parent_id": parent["id"]}
         try:
-            api("POST", f"/guilds/{TEST_GUILD_ID}/channels", body)
+            api("POST", f"/guilds/{TARGET_GUILD_ID}/channels", body)
             time.sleep(0.4)
         except ApiError as e:
             if ctype == NEWS:
@@ -296,7 +297,7 @@ def main():
                              f"(guild may not be a Community server)")
                 safe(f"create #{spec['name']} as text",
                      lambda body=dict(body, type=TEXT): api(
-                         "POST", f"/guilds/{TEST_GUILD_ID}/channels", body))
+                         "POST", f"/guilds/{TARGET_GUILD_ID}/channels", body))
             else:
                 print(f"  !! create #{spec['name']} failed: {e}")
                 errors.append(f"create #{spec['name']}: {e}")
@@ -304,7 +305,7 @@ def main():
         print(f"  Created #{spec['name']} ({spec['type']}) under '{cat_name}'")
 
     # 5. Set exact positions: categories in layout order, channels in order.
-    final = api("GET", f"/guilds/{TEST_GUILD_ID}/channels")
+    final = api("GET", f"/guilds/{TARGET_GUILD_ID}/channels")
     cat_by_name = {c["name"]: c for c in final if c["type"] == CATEGORY}
     want = desired_channels(layout)
     payload = []
@@ -323,11 +324,11 @@ def main():
             payload.append({"id": c["id"], "position": j,
                             "parent_id": cat_by_name[cat["name"]]["id"]})
     safe("set positions",
-         lambda: api("PATCH", f"/guilds/{TEST_GUILD_ID}/channels", payload))
+         lambda: api("PATCH", f"/guilds/{TARGET_GUILD_ID}/channels", payload))
     print("  Positions set.")
 
     # 6. Verify against the layout.
-    final = api("GET", f"/guilds/{TEST_GUILD_ID}/channels")
+    final = api("GET", f"/guilds/{TARGET_GUILD_ID}/channels")
     plan2 = build_plan(final, layout)
     print(f"\nVerify — keep {len(plan2['keep'])}, move {len(plan2['move'])}, "
           f"create {len(plan2['create'])}, delete "

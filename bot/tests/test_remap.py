@@ -1,4 +1,4 @@
-"""Tests for the remap planner (bot/remap_test_server.py build_plan).
+"""Tests for the remap planner (bot/remap_server.py build_plan).
 
 The planner is pure: given the guild's current channels and the layout it
 says what to keep, move, create and delete. No Discord calls here.
@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-import remap_test_server as remap  # noqa: E402
+import remap_server as remap  # noqa: E402
 
 HERE = os.path.dirname(__file__)
 with open(os.path.join(HERE, "..", "server_layout_gga.json")) as f:
