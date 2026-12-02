@@ -113,5 +113,97 @@ class BuildPlanTest(unittest.TestCase):
         self.assertEqual(want[("teams-registration", TEXT)][1]["type"], "text")
 
 
+class NonCommunityTest(unittest.TestCase):
+    """AlpenglowVGC is not a Community server, so its 9 announcement
+    channels are plain text. The plan must treat them as matching — or a
+    rerun would delete the text channel and fail to recreate the
+    announcement one, forever (2026-12-02 live run)."""
+
+    def _text_fallback_state(self):
+        current = layout_as_current()
+        for c in current:
+            if c["type"] == NEWS:
+                c["type"] = TEXT
+        return current
+
+    def test_text_fallback_state_is_a_noop(self):
+        plan = remap.build_plan(self._text_fallback_state(), LAYOUT,
+                                community=False)
+        self.assertEqual(plan["create"], [])
+        self.assertEqual(plan["delete_channels"], [])
+        self.assertEqual(plan["move"], [])
+
+    def test_community_true_would_churn_the_same_state(self):
+        plan = remap.build_plan(self._text_fallback_state(), LAYOUT,
+                                community=True)
+        self.assertEqual(len(plan["create"]), 9)
+        self.assertEqual(len(plan["delete_channels"]), 9)
+
+    def test_effective_type(self):
+        self.assertEqual(remap.effective_type("announcement", False), TEXT)
+        self.assertEqual(remap.effective_type("announcement", True), NEWS)
+        self.assertEqual(remap.effective_type("text", False), TEXT)
+
+
+class PositionPayloadTest(unittest.TestCase):
+    def test_no_parent_id_in_bulk_payload(self):
+        # Discord rejects a bulk call that changes parent_id on more than
+        # one channel at a time (40009) — 2026-12-02 live run.
+        payload = remap.build_position_payload(layout_as_current(), LAYOUT)
+        self.assertEqual(len(payload), 9 + 57)
+        for entry in payload:
+            self.assertEqual(set(entry), {"id", "position"})
+
+    def test_categories_and_channels_in_layout_order(self):
+        current = layout_as_current()
+        payload = remap.build_position_payload(current, LAYOUT)
+        by_id = {c["id"]: c for c in current}
+        cat_entries = [e for e in payload
+                       if by_id[e["id"]]["type"] == CATEGORY]
+        self.assertEqual([by_id[e["id"]]["name"] for e in cat_entries],
+                         [c["name"] for c in LAYOUT])
+        self.assertEqual([e["position"] for e in cat_entries], list(range(9)))
+        first_cat = cat_entries[0]["id"]
+        kids = [e for e in payload
+                if by_id[e["id"]].get("parent_id") == first_cat]
+        self.assertEqual(by_id[kids[0]["id"]]["name"], "clubhouse")
+        self.assertEqual(kids[0]["position"], 0)
+
+
+class CheckOrderTest(unittest.TestCase):
+    def _positioned(self):
+        current = layout_as_current()
+        pos = {}
+        for cat in LAYOUT:
+            pos[cat["name"]] = len(pos)
+        cat_pos = {}
+        chan_pos = {}
+        for c in current:
+            if c["type"] == CATEGORY:
+                c["position"] = len(cat_pos)
+                cat_pos[c["name"]] = c["id"]
+        for c in current:
+            if c["type"] != CATEGORY:
+                pid = c["parent_id"]
+                c["position"] = chan_pos.get(pid, 0)
+                chan_pos[pid] = chan_pos.get(pid, 0) + 1
+        return current
+
+    def test_matching_order_is_clean(self):
+        self.assertEqual(remap.check_order(self._positioned(), LAYOUT), [])
+
+    def test_swapped_channels_are_reported(self):
+        current = self._positioned()
+        kids = [c for c in current
+                if c.get("parent_id") == next(
+                    x["id"] for x in current
+                    if x["name"] == "🏌️ ProTour" and x["type"] == CATEGORY)]
+        kids[0]["position"], kids[1]["position"] = \
+            kids[1]["position"], kids[0]["position"]
+        problems = remap.check_order(current, LAYOUT)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("ProTour", problems[0])
+
+
 if __name__ == "__main__":
     unittest.main()

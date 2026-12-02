@@ -19,8 +19,13 @@ What the video cannot show (and the script does not invent):
   the video does not say which roles may see them, and AlpenglowVGC does
   not have GGA's roles. They are listed in the final report for hand-locking.
 - Announcement channels (type 5) need the guild to be a Community server.
-  If Discord rejects one, the script falls back to a plain text channel and
-  reports it.
+  The script reads the guild's features first; on a non-Community guild the
+  announcement specs are treated as plain text everywhere (plan, create,
+  verify) so a rerun converges instead of deleting and recreating them
+  forever. If Discord still rejects one, it falls back to text and reports it.
+- Positions are set with a bulk PATCH carrying positions only: Discord
+  rejects a bulk call that changes parent_id on more than one channel at a
+  time (40009), so parent moves use individual PATCH calls.
 """
 import argparse
 import json
@@ -107,16 +112,73 @@ def load_layout():
         return json.load(f)["categories"]
 
 
-def desired_channels(layout):
+def effective_type(spec_type, community):
+    """Discord channel type for a layout spec. Announcement channels only
+    exist in Community servers; on any other guild the same channel is a
+    plain text channel — and the plan must treat it as one, or every rerun
+    would delete the text channel and fail to recreate the announcement
+    one, forever."""
+    if spec_type == "announcement" and not community:
+        return TEXT
+    return TYPE_MAP[spec_type]
+
+
+def desired_channels(layout, community=True):
     """{(name, type): (category_name, spec)} for every channel in the layout."""
     out = {}
     for cat in layout:
         for spec in cat["channels"]:
-            out[(spec["name"], TYPE_MAP[spec["type"]])] = (cat["name"], spec)
+            out[(spec["name"], effective_type(spec["type"], community))] = (
+                cat["name"], spec)
     return out
 
 
-def build_plan(current, layout):
+def build_position_payload(channels, layout, community=True):
+    """Bulk position payload: [{"id", "position"}] for every category and
+    channel, in layout order. Positions ONLY — Discord rejects a bulk call
+    that changes parent_id on more than one channel at a time (40009), so
+    parent moves are done with individual PATCH calls elsewhere."""
+    cat_by_name = {c["name"]: c for c in channels if c["type"] == CATEGORY}
+    payload = []
+    for i, cat in enumerate(layout):
+        payload.append({"id": cat_by_name[cat["name"]]["id"], "position": i})
+        kids = [c for c in channels
+                if c.get("parent_id") == cat_by_name[cat["name"]]["id"]]
+        ordered = sorted(
+            kids,
+            key=lambda c: next(
+                (j for j, s in enumerate(cat["channels"])
+                 if s["name"] == c["name"]
+                 and effective_type(s["type"], community) == c["type"]),
+                999))
+        for j, c in enumerate(ordered):
+            payload.append({"id": c["id"], "position": j})
+    return payload
+
+
+def check_order(channels, layout):
+    """Layout-order mismatches in the visible order, [] when it matches."""
+    problems = []
+    cats = sorted((c for c in channels if c["type"] == CATEGORY),
+                  key=lambda c: c.get("position", 0))
+    want_cats = [c["name"] for c in layout]
+    got_cats = [c["name"] for c in cats]
+    if got_cats != want_cats:
+        problems.append(f"categories in order {got_cats}, want {want_cats}")
+    cat_ids = {c["name"]: c["id"] for c in cats}
+    for cat in layout:
+        kids = sorted(
+            (c for c in channels
+             if c.get("parent_id") == cat_ids.get(cat["name"])),
+            key=lambda c: c.get("position", 0))
+        want = [s["name"] for s in cat["channels"]]
+        got = [c["name"] for c in kids]
+        if got != want:
+            problems.append(f"in '{cat['name']}': {got}, want {want}")
+    return problems
+
+
+def build_plan(current, layout, community=True):
     """Pure diff of the guild's current channels against the layout.
 
     current: list of channel dicts from GET /guilds/{id}/channels.
@@ -125,7 +187,7 @@ def build_plan(current, layout):
     create_categories (names, in layout order), keep_categories (names).
     Matching is by (name, type) for channels and by name for categories.
     """
-    want = desired_channels(layout)
+    want = desired_channels(layout, community)
     want_cat_names = [c["name"] for c in layout]
 
     cur_cats = {c["name"]: c for c in current if c["type"] == CATEGORY}
@@ -201,12 +263,17 @@ def main():
             f"Target guild {TARGET_GUILD_ID} not found. Is the bot still in it?")
     print(f"Guild: {guild['name']} ({guild['id']}) — AlpenglowVGC only, refusing "
           f"any other guild by design.")
+    guild_full = api("GET", f"/guilds/{TARGET_GUILD_ID}")
+    community = "COMMUNITY" in guild_full.get("features", [])
+    print(f"Community server: {'yes' if community else 'no'} — announcement "
+          f"channels in the layout will be created as "
+          f"{'announcement channels' if community else 'plain text channels'}.")
 
     if args.apply:
         check_manage_channels(TARGET_GUILD_ID)
 
     current = api("GET", f"/guilds/{TARGET_GUILD_ID}/channels")
-    plan = build_plan(current, layout)
+    plan = build_plan(current, layout, community)
 
     print(f"\nPlan — keep {len(plan['keep'])}, move {len(plan['move'])}, "
           f"create {len(plan['create'])} channels; "
@@ -221,7 +288,9 @@ def main():
     for name in plan["create_categories"]:
         print(f"  CREATE category '{name}'")
     for cat_name, spec in plan["create"]:
-        print(f"  CREATE #{spec['name']} ({spec['type']}) under '{cat_name}'")
+        print(f"  CREATE #{spec['name']} "
+              f"({TYPE_NAMES[effective_type(spec['type'], community)]}) "
+              f"under '{cat_name}'")
     for ch, cat_name in plan["move"]:
         print(f"  MOVE #{ch['name']} under '{cat_name}'")
 
@@ -230,6 +299,10 @@ def main():
         return 0
 
     errors, notes = [], []
+    if not community:
+        notes.append("announcement channels are plain text: the guild is not "
+                     "a Community server (enable Community in Server Settings "
+                     "to get real announcement channels)")
 
     def safe(label, fn):
         try:
@@ -278,14 +351,17 @@ def main():
                  "PATCH", f"/channels/{ch['id']}", {"parent_id": parent["id"]}))
         print(f"  Moved #{ch['name']} under '{cat_name}'")
 
-    # 4. Create missing channels, in layout order (news falls back to text).
+    # 4. Create missing channels, in layout order. On a non-Community guild
+    # the announcement specs already resolve to text (see effective_type);
+    # the try/except below is only a belt-and-braces fallback.
     for cat_name, spec in plan["create"]:
         parent = cat_by_name.get(cat_name)
         if not parent:
             errors.append(f"create #{spec['name']}: category '{cat_name}' missing")
             continue
-        ctype = TYPE_MAP[spec["type"]]
+        ctype = effective_type(spec["type"], community)
         body = {"name": spec["name"], "type": ctype, "parent_id": parent["id"]}
+        created_as = ctype
         try:
             api("POST", f"/guilds/{TARGET_GUILD_ID}/channels", body)
             time.sleep(0.4)
@@ -295,6 +371,7 @@ def main():
                       f"({e.code}) — creating as plain text instead")
                 notes.append(f"#{spec['name']}: announcement -> text "
                              f"(guild may not be a Community server)")
+                created_as = TEXT
                 safe(f"create #{spec['name']} as text",
                      lambda body=dict(body, type=TEXT): api(
                          "POST", f"/guilds/{TARGET_GUILD_ID}/channels", body))
@@ -302,41 +379,34 @@ def main():
                 print(f"  !! create #{spec['name']} failed: {e}")
                 errors.append(f"create #{spec['name']}: {e}")
                 continue
-        print(f"  Created #{spec['name']} ({spec['type']}) under '{cat_name}'")
+        print(f"  Created #{spec['name']} ({TYPE_NAMES[created_as]}) "
+              f"under '{cat_name}'")
 
     # 5. Set exact positions: categories in layout order, channels in order.
+    # Positions only — no parent_id (Discord rejects bulk parent changes).
     final = api("GET", f"/guilds/{TARGET_GUILD_ID}/channels")
-    cat_by_name = {c["name"]: c for c in final if c["type"] == CATEGORY}
-    want = desired_channels(layout)
-    payload = []
-    for i, cat in enumerate(layout):
-        payload.append({"id": cat_by_name[cat["name"]]["id"], "position": i})
-        kids = [c for c in final
-                if c.get("parent_id") == cat_by_name[cat["name"]]["id"]]
-        ordered = sorted(
-            kids,
-            key=lambda c: next(
-                (j for j, s in enumerate(cat["channels"])
-                 if s["name"] == c["name"]
-                 and TYPE_MAP[s["type"]] == c["type"]),
-                999))
-        for j, c in enumerate(ordered):
-            payload.append({"id": c["id"], "position": j,
-                            "parent_id": cat_by_name[cat["name"]]["id"]})
-    safe("set positions",
-         lambda: api("PATCH", f"/guilds/{TARGET_GUILD_ID}/channels", payload))
-    print("  Positions set.")
+    payload = build_position_payload(final, layout, community)
+    if safe("set positions",
+            lambda: api("PATCH", f"/guilds/{TARGET_GUILD_ID}/channels",
+                        payload)) is not None:
+        print("  Positions set.")
 
     # 6. Verify against the layout.
     final = api("GET", f"/guilds/{TARGET_GUILD_ID}/channels")
-    plan2 = build_plan(final, layout)
+    plan2 = build_plan(final, layout, community)
     print(f"\nVerify — keep {len(plan2['keep'])}, move {len(plan2['move'])}, "
           f"create {len(plan2['create'])}, delete "
           f"{len(plan2['delete_channels'])} channels; create "
           f"{len(plan2['create_categories'])} / delete "
           f"{len(plan2['delete_categories'])} categories.")
+    order_problems = check_order(final, layout)
+    if order_problems:
+        print("  !! Order does not match the layout:")
+        for p in order_problems:
+            print("     - " + p)
     if plan2["create"] or plan2["delete_channels"] or plan2["move"] \
-            or plan2["create_categories"] or plan2["delete_categories"]:
+            or plan2["create_categories"] or plan2["delete_categories"] \
+            or order_problems:
         print("  !! Server does NOT match the layout yet — rerun the script; "
               "it is idempotent.")
     else:
