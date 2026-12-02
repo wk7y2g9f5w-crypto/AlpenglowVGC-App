@@ -1,0 +1,361 @@
+"""Remap the Alpenglow TEST server to the GGA layout (from Cayden's video).
+
+Usage (from the Render Shell, where DISCORD_TOKEN is an env var):
+    python3 remap_test_server.py            # dry run: prints the plan, changes nothing
+    python3 remap_test_server.py --apply    # deletes/creates/moves for real
+
+Pure REST (no gateway), same style as setup_server.py. Idempotent: rerunning
+converges on the layout. The token is read from the environment (or .env for
+local use) and never printed.
+
+SAFETY: refuses to touch any guild other than the test server
+(Test Golf Server, 1552730098656878615). Anything in the test server that is
+not in server_layout_gga.json is DELETED (Cayden's call, 2026-12-02).
+
+What the video cannot show (and the script does not invent):
+- Permission overwrites. Channels marked "private" in the layout (lock icon in
+  the video: clubhouse, moderator-only, the 12 team channels) are created OPEN;
+  the video does not say which roles may see them, and the test server does
+  not have GGA's roles. They are listed in the final report for hand-locking.
+- Announcement channels (type 5) need the guild to be a Community server.
+  If Discord rejects one, the script falls back to a plain text channel and
+  reports it.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+API = "https://discord.com/api/v10"  # api.discord.com is blocked; discord.com/api works
+TEST_GUILD_ID = "1552730098656878615"  # Test Golf Server — the ONLY guild this touches
+LAYOUT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "server_layout_gga.json")
+
+TEXT, VOICE, NEWS, CATEGORY = 0, 2, 5, 4
+TYPE_NAMES = {TEXT: "text", VOICE: "voice", NEWS: "announcement", CATEGORY: "category"}
+MANAGE_CHANNELS = 1 << 4
+ADMINISTRATOR = 1 << 3
+
+# (layout type string, Discord channel type)
+TYPE_MAP = {"text": TEXT, "voice": VOICE, "announcement": NEWS}
+
+
+def load_token():
+    tok = os.environ.get("DISCORD_TOKEN")
+    if tok:
+        return tok
+    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if os.path.exists(env_path):
+        with open(env_path) as f:
+            for line in f:
+                if line.startswith("DISCORD_TOKEN"):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+    raise SystemExit("DISCORD_TOKEN not found (env var or .env)")
+
+
+_TOKEN = None
+
+
+def get_token():
+    """Resolved lazily so the planning logic is importable (and testable)
+    without a token present."""
+    global _TOKEN
+    if _TOKEN is None:
+        _TOKEN = load_token()
+    return _TOKEN
+
+
+def api(method, path, data=None, _retries=2):
+    req = urllib.request.Request(
+        API + path,
+        data=json.dumps(data).encode() if data is not None else None,
+        method=method,
+        headers={
+            "Authorization": f"Bot {get_token()}",
+            "Content-Type": "application/json",
+            "User-Agent": "AlpenglowVC-remap/1.0 (discord bot server remap)",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode()[:400]
+        if e.code == 429 and _retries > 0:
+            try:
+                wait = float(json.loads(body).get("retry_after", 1)) + 0.25
+            except Exception:
+                wait = 2.0
+            print(f"  rate-limited, waiting {wait:.1f}s and retrying {method} {path}")
+            time.sleep(wait)
+            return api(method, path, data, _retries - 1)
+        raise ApiError(method, path, e.code, body)
+
+
+class ApiError(Exception):
+    def __init__(self, method, path, code, body):
+        super().__init__(f"Discord API {code} on {method} {path}: {body}")
+        self.method, self.path, self.code, self.body = method, path, code, body
+
+
+def load_layout():
+    with open(LAYOUT_PATH) as f:
+        return json.load(f)["categories"]
+
+
+def desired_channels(layout):
+    """{(name, type): (category_name, spec)} for every channel in the layout."""
+    out = {}
+    for cat in layout:
+        for spec in cat["channels"]:
+            out[(spec["name"], TYPE_MAP[spec["type"]])] = (cat["name"], spec)
+    return out
+
+
+def build_plan(current, layout):
+    """Pure diff of the guild's current channels against the layout.
+
+    current: list of channel dicts from GET /guilds/{id}/channels.
+    Returns dict with: keep (existing, already right), move (existing, wrong
+    parent), create (specs to create), delete_channels, delete_categories,
+    create_categories (names, in layout order), keep_categories (names).
+    Matching is by (name, type) for channels and by name for categories.
+    """
+    want = desired_channels(layout)
+    want_cat_names = [c["name"] for c in layout]
+
+    cur_cats = {c["name"]: c for c in current if c["type"] == CATEGORY}
+    cur_chans = [c for c in current if c["type"] != CATEGORY]
+
+    # One existing channel per desired (name, type); extras are deleted.
+    by_key = {}
+    for c in cur_chans:
+        by_key.setdefault((c["name"], c["type"]), []).append(c)
+
+    plan = {"keep": [], "move": [], "create": [], "delete_channels": [],
+            "create_categories": [], "keep_categories": [],
+            "delete_categories": []}
+    for name in want_cat_names:
+        if name in cur_cats:
+            plan["keep_categories"].append(name)
+        else:
+            plan["create_categories"].append(name)
+    for c in current:
+        if c["type"] == CATEGORY and c["name"] not in want_cat_names:
+            plan["delete_categories"].append(c)
+
+    for (name, ctype), (cat_name, spec) in want.items():
+        matches = by_key.get((name, ctype), [])
+        if not matches:
+            plan["create"].append((cat_name, spec))
+            continue
+        keep = matches[0]
+        for extra in matches[1:]:
+            plan["delete_channels"].append(extra)
+        if keep.get("parent_id") != (cur_cats.get(cat_name) or {}).get("id"):
+            plan["move"].append((keep, cat_name))
+        else:
+            plan["keep"].append(keep)
+    for (name, ctype), matches in by_key.items():
+        if (name, ctype) not in want:
+            plan["delete_channels"].extend(matches)
+    return plan
+
+
+def check_manage_channels(gid):
+    """Preflight: the bot needs Manage Channels (or Administrator) in the guild."""
+    me = api("GET", "/users/@me")
+    member = api("GET", f"/guilds/{gid}/members/{me['id']}")
+    roles = api("GET", f"/guilds/{gid}/roles")
+    by_id = {r["id"]: r for r in roles}
+    perms = 0
+    for rid in [gid] + member["roles"]:  # @everyone id == guild id
+        perms |= int(by_id.get(rid, {}).get("permissions", "0"))
+    if not (perms & ADMINISTRATOR) and not (perms & MANAGE_CHANNELS):
+        raise SystemExit(
+            "Bot lacks Manage Channels in this guild (and is not Administrator). "
+            "Grant it in Server Settings > Roles, then rerun.")
+    print("Preflight: bot has Manage Channels.")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--apply", action="store_true",
+                    help="actually make changes (default is dry run)")
+    args = ap.parse_args()
+
+    layout = load_layout()
+    n_want = sum(len(c["channels"]) for c in layout)
+    print(f"Layout: {len(layout)} categories, {n_want} channels "
+          f"({LAYOUT_PATH})")
+    print(f"Mode: {'APPLY' if args.apply else 'DRY RUN (no changes)'}")
+
+    guilds = api("GET", "/users/@me/guilds")
+    guild = next((g for g in guilds if g["id"] == TEST_GUILD_ID), None)
+    if not guild:
+        raise SystemExit(
+            f"Test guild {TEST_GUILD_ID} not found. Is the bot still in it?")
+    print(f"Guild: {guild['name']} ({guild['id']}) — test server only, refusing "
+          f"any other guild by design.")
+
+    if args.apply:
+        check_manage_channels(TEST_GUILD_ID)
+
+    current = api("GET", f"/guilds/{TEST_GUILD_ID}/channels")
+    plan = build_plan(current, layout)
+
+    print(f"\nPlan — keep {len(plan['keep'])}, move {len(plan['move'])}, "
+          f"create {len(plan['create'])} channels; "
+          f"delete {len(plan['delete_channels'])} channels; "
+          f"create {len(plan['create_categories'])} / keep "
+          f"{len(plan['keep_categories'])} / delete "
+          f"{len(plan['delete_categories'])} categories.")
+    for c in plan["delete_channels"]:
+        print(f"  DELETE #{c['name']} ({TYPE_NAMES.get(c['type'], c['type'])})")
+    for c in plan["delete_categories"]:
+        print(f"  DELETE category '{c['name']}'")
+    for name in plan["create_categories"]:
+        print(f"  CREATE category '{name}'")
+    for cat_name, spec in plan["create"]:
+        print(f"  CREATE #{spec['name']} ({spec['type']}) under '{cat_name}'")
+    for ch, cat_name in plan["move"]:
+        print(f"  MOVE #{ch['name']} under '{cat_name}'")
+
+    if not args.apply:
+        print("\nDry run done — nothing changed. Rerun with --apply to do it.")
+        return 0
+
+    errors, notes = [], []
+
+    def safe(label, fn):
+        try:
+            out = fn()
+            time.sleep(0.4)
+            return out
+        except ApiError as e:
+            print(f"  !! {label} failed: {e}")
+            errors.append(f"{label}: {e}")
+            return None
+        except SystemExit as e:
+            print(f"  !! {label} failed: {e}")
+            errors.append(f"{label}: {e}")
+            return None
+
+    # 1. Delete unwanted channels, then unwanted categories.
+    for c in plan["delete_channels"]:
+        safe(f"delete #{c['name']}",
+             lambda c=c: api("DELETE", f"/channels/{c['id']}"))
+        print(f"  Deleted #{c['name']}")
+    for c in plan["delete_categories"]:
+        safe(f"delete category '{c['name']}'",
+             lambda c=c: api("DELETE", f"/channels/{c['id']}"))
+        print(f"  Deleted category '{c['name']}'")
+
+    # 2. Create missing categories, in layout order.
+    cats = api("GET", f"/guilds/{TEST_GUILD_ID}/channels")
+    cat_by_name = {c["name"]: c for c in cats if c["type"] == CATEGORY}
+    for name in plan["create_categories"]:
+        created = safe(f"create category '{name}'",
+                       lambda name=name: api(
+                           "POST", f"/guilds/{TEST_GUILD_ID}/channels",
+                           {"name": name, "type": CATEGORY}))
+        if created:
+            cat_by_name[name] = created
+            print(f"  Created category '{name}'")
+
+    # 3. Move kept channels into the right category.
+    for ch, cat_name in plan["move"]:
+        parent = cat_by_name.get(cat_name)
+        if not parent:
+            errors.append(f"move #{ch['name']}: category '{cat_name}' missing")
+            continue
+        safe(f"move #{ch['name']}",
+             lambda ch=ch, parent=parent: api(
+                 "PATCH", f"/channels/{ch['id']}", {"parent_id": parent["id"]}))
+        print(f"  Moved #{ch['name']} under '{cat_name}'")
+
+    # 4. Create missing channels, in layout order (news falls back to text).
+    for cat_name, spec in plan["create"]:
+        parent = cat_by_name.get(cat_name)
+        if not parent:
+            errors.append(f"create #{spec['name']}: category '{cat_name}' missing")
+            continue
+        ctype = TYPE_MAP[spec["type"]]
+        body = {"name": spec["name"], "type": ctype, "parent_id": parent["id"]}
+        try:
+            api("POST", f"/guilds/{TEST_GUILD_ID}/channels", body)
+            time.sleep(0.4)
+        except ApiError as e:
+            if ctype == NEWS:
+                print(f"  !! #{spec['name']}: announcement type rejected "
+                      f"({e.code}) — creating as plain text instead")
+                notes.append(f"#{spec['name']}: announcement -> text "
+                             f"(guild may not be a Community server)")
+                safe(f"create #{spec['name']} as text",
+                     lambda body=dict(body, type=TEXT): api(
+                         "POST", f"/guilds/{TEST_GUILD_ID}/channels", body))
+            else:
+                print(f"  !! create #{spec['name']} failed: {e}")
+                errors.append(f"create #{spec['name']}: {e}")
+                continue
+        print(f"  Created #{spec['name']} ({spec['type']}) under '{cat_name}'")
+
+    # 5. Set exact positions: categories in layout order, channels in order.
+    final = api("GET", f"/guilds/{TEST_GUILD_ID}/channels")
+    cat_by_name = {c["name"]: c for c in final if c["type"] == CATEGORY}
+    want = desired_channels(layout)
+    payload = []
+    for i, cat in enumerate(layout):
+        payload.append({"id": cat_by_name[cat["name"]]["id"], "position": i})
+        kids = [c for c in final
+                if c.get("parent_id") == cat_by_name[cat["name"]]["id"]]
+        ordered = sorted(
+            kids,
+            key=lambda c: next(
+                (j for j, s in enumerate(cat["channels"])
+                 if s["name"] == c["name"]
+                 and TYPE_MAP[s["type"]] == c["type"]),
+                999))
+        for j, c in enumerate(ordered):
+            payload.append({"id": c["id"], "position": j,
+                            "parent_id": cat_by_name[cat["name"]]["id"]})
+    safe("set positions",
+         lambda: api("PATCH", f"/guilds/{TEST_GUILD_ID}/channels", payload))
+    print("  Positions set.")
+
+    # 6. Verify against the layout.
+    final = api("GET", f"/guilds/{TEST_GUILD_ID}/channels")
+    plan2 = build_plan(final, layout)
+    print(f"\nVerify — keep {len(plan2['keep'])}, move {len(plan2['move'])}, "
+          f"create {len(plan2['create'])}, delete "
+          f"{len(plan2['delete_channels'])} channels; create "
+          f"{len(plan2['create_categories'])} / delete "
+          f"{len(plan2['delete_categories'])} categories.")
+    if plan2["create"] or plan2["delete_channels"] or plan2["move"] \
+            or plan2["create_categories"] or plan2["delete_categories"]:
+        print("  !! Server does NOT match the layout yet — rerun the script; "
+              "it is idempotent.")
+    else:
+        print("  Server matches the layout.")
+
+    # Locks the video showed but the script cannot reproduce.
+    locked = [f"#{s['name']}" for cat in layout for s in cat["channels"]
+              if s.get("private")]
+    print("\nNOTE — created OPEN, need hand-locking (private in GGA, roles not "
+          "visible in the video): " + ", ".join(locked))
+    for n in notes:
+        print("NOTE — " + n)
+    if errors:
+        print(f"\n{len(errors)} error(s):")
+        for e in errors:
+            print("  - " + e)
+        return 1
+    print("\nDone.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
