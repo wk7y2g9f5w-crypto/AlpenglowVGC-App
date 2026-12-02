@@ -34,6 +34,29 @@ FORMAT_LABELS = {
 # the API's TEAM_FORMATS).
 TEAM_FORMATS = ("best_ball", "alt_shot", "scramble", "mixed")
 
+
+def resolve_round_formats(format: str, round_formats: list[str] | None,
+                          league: str
+                          ) -> tuple[str, int | None, list[str] | None]:
+    """Per-round formats given without Mixed (GGA Teams, Cayden
+    2026-12-01): derive Mixed when the rounds differ, so the creator
+    never has to pick Mixed first.
+
+    Returns (effective format, round count or None to keep the
+    caller's, per-round formats or None). Raises ValueError with the
+    user-facing message when the combination is invalid.
+    """
+    if round_formats is None:
+        return format, None, None
+    if league != "gga_teams":
+        raise ValueError(
+            "Per-round formats are only for the GGA Teams league.")
+    if len(set(round_formats)) > 1:
+        return "mixed", len(round_formats), round_formats
+    # Uniform rounds play the picked format — the list only sets the
+    # round count (the API rejects per-round formats on non-Mixed).
+    return format, len(round_formats), None
+
 # Discord channel(s) for score highlight notifications (aces, albatrosses,
 # top-3 shake-ups). Tried in order; the emoji-prefixed name is current.
 # Missing channel => skipped silently (logged).
@@ -614,11 +637,17 @@ class Tournaments(commands.Cog):
                 )
                 return
         elif parsed_round_formats is not None:
-            await interaction.followup.send(
-                "❌ Per-round formats need the Mixed format.",
-                ephemeral=True,
-            )
-            return
+            # Per-round formats without Mixed: derive Mixed when the
+            # rounds differ (see resolve_round_formats).
+            try:
+                _fmt, _n, parsed_round_formats = resolve_round_formats(
+                    format, parsed_round_formats, league)
+            except ValueError as e:
+                await interaction.followup.send(f"❌ {e}", ephemeral=True)
+                return
+            format = _fmt  # type: ignore[assignment]
+            if _n is not None:
+                rounds = _n  # type: ignore[assignment]
         # Team scoring (GGA Teams only, 'cumulative' the only mode for
         # now): required for multi-round and strokeplay events in the
         # teams league.

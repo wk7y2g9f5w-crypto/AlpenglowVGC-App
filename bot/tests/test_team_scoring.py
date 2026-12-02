@@ -22,10 +22,12 @@ try:
 
     from src import db
     from src import leaderboard_render as lr
+    from src.cogs import tournaments as tc
 except ImportError:  # pragma: no cover - envs without optional deps
     aiosqlite = None
     db = None
     lr = None
+    tc = None
 
 requires_aiosqlite = unittest.skipIf(
     aiosqlite is None, "aiosqlite not installed"
@@ -313,6 +315,37 @@ class TeamScoringDbTest(unittest.IsolatedAsyncioTestCase):
         rounds = await db.list_rounds(self.db_path, 1)
         self.assertEqual([r["format"] for r in rounds],
                          ["scramble", "strokeplay"])
+
+
+@unittest.skipIf(tc is None, "tournaments cog not importable")
+class ResolveRoundFormatsTest(unittest.TestCase):
+    """Per-round formats given without Mixed derive Mixed when the
+    rounds differ (Cayden 2026-12-01) — the creator never has to pick
+    Mixed first."""
+
+    def test_differing_rounds_derive_mixed(self):
+        fmt, n, fmts = tc.resolve_round_formats(
+            "scramble", ["scramble", "strokeplay"], "gga_teams")
+        self.assertEqual(fmt, "mixed")
+        self.assertEqual(n, 2)
+        self.assertEqual(fmts, ["scramble", "strokeplay"])
+
+    def test_uniform_rounds_keep_format_and_drop_list(self):
+        fmt, n, fmts = tc.resolve_round_formats(
+            "stroke", ["strokeplay", "strokeplay"], "gga_teams")
+        self.assertEqual(fmt, "stroke")
+        self.assertEqual(n, 2)
+        self.assertIsNone(fmts)
+
+    def test_no_list_passthrough(self):
+        self.assertEqual(
+            tc.resolve_round_formats("scramble", None, "gga_teams"),
+            ("scramble", None, None))
+
+    def test_non_teams_league_rejected(self):
+        with self.assertRaises(ValueError):
+            tc.resolve_round_formats(
+                "scramble", ["scramble", "strokeplay"], "protour")
 
 
 if __name__ == "__main__":

@@ -41,9 +41,10 @@ class _RoundSettings {
   // Per-round scoring format (Mixed tournaments): 'scramble' = the team
   // shares one card; 'strokeplay' = each member plays their own card
   // and the round's team score is the sum.
-  String format = 'scramble';
+  String format;
   _RoundSettings(
-      {this.tee = 'middle',
+      {this.format = 'scramble',
+      this.tee = 'middle',
       this.pin = 'white',
       this.wind = 'moderate',
       this.courseName});
@@ -96,6 +97,31 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
   /// API rule: GGA Teams + (Mixed format or multi-round).
   bool get _needsTeamScoring =>
       _league == 'gga_teams' && (_format == 'mixed' || _numRounds > 1);
+
+  /// The round format that matches the tournament format: a stroke
+  /// tournament's rounds are strokeplay rounds, a scramble tournament's
+  /// rounds are scramble rounds; Mixed rounds default to scramble and
+  /// the user picks each one.
+  String get _roundFormatDefault =>
+      _format == 'stroke' ? 'strokeplay' : 'scramble';
+
+  /// True when the setup shows a Format picker per round: GGA Teams
+  /// multi-round events (scramble / stroke play / mixed). The pickers
+  /// appear as soon as there are multiple rounds — the submit derives
+  /// Mixed when the rounds differ, so nobody has to pick Mixed first.
+  bool get _showRoundFormats =>
+      _league == 'gga_teams' &&
+      _numRounds > 1 &&
+      (_format == 'scramble' || _format == 'stroke' || _format == 'mixed');
+
+  /// Points every round's format at the tournament format (see
+  /// _roundFormatDefault) — used when the format or league changes, so
+  /// the pickers never show a format the tournament doesn't play.
+  void _resetRoundFormats() {
+    for (final rs in _roundSettings) {
+      rs.format = _roundFormatDefault;
+    }
+  }
   static const _tees = {'front': 'Front', 'middle': 'Middle', 'back': 'Back'};
   static const _pins = {'black': 'Black', 'white': 'White', 'red': 'Red'};
   static const _winds = {'low': 'Low', 'moderate': 'Moderate', 'severe': 'Severe'};
@@ -271,6 +297,7 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
         // New rounds start from the base settings — tune each below.
         for (var i = _numRounds; i < n; i++) {
           _roundSettings.add(_RoundSettings(
+              format: _roundFormatDefault,
               tee: _teePosition,
               pin: _pinPosition,
               wind: _windStrength,
@@ -289,6 +316,7 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
     setState(() {
       _format = v;
       if (v == 'match' && _numRounds > 1) _setNumRounds(1);
+      _resetRoundFormats();
     });
   }
 
@@ -330,6 +358,16 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
     }
     setState(() => _submitting = true);
     try {
+      // Per-round formats (GGA Teams multi-round): when the picked
+      // round formats differ, the tournament is Mixed — derive it here
+      // so the user never has to pick Mixed first. Uniform rounds keep
+      // the tournament format and need no per-round formats.
+      final roundFormats = _showRoundFormats
+          ? _roundSettings.map((rs) => rs.format).toList()
+          : null;
+      final formatsDiffer =
+          roundFormats != null && roundFormats.toSet().length > 1;
+      final submitFormat = formatsDiffer ? 'mixed' : _format;
       final rounds = List.generate(
           _numRounds,
           (i) => {
@@ -337,7 +375,8 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
                 'pin_position': _roundSettings[i].pin,
                 'wind_strength': _roundSettings[i].wind,
                 // Mixed tournaments carry a format per round.
-                if (_format == 'mixed') 'format': _roundSettings[i].format,
+                if (submitFormat == 'mixed')
+                  'format': _roundSettings[i].format,
                 // Always send the round's course: rounds the user
                 // didn't customize carry the tournament course.
                 'course':
@@ -349,7 +388,7 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
               });
       await _api.createTournament(
         name: _nameCtrl.text.trim(),
-        format: _format,
+        format: submitFormat,
         league: _league,
         holes: _holes,
         course: _course!.name,
@@ -442,7 +481,7 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
               },
             ),
             const SizedBox(height: 8),
-            if (_format == 'mixed') ...[
+            if (_showRoundFormats) ...[
               field('Format', rs.format, roundFormatLabels,
                   (v) => rs.format = v),
               const SizedBox(height: 8),
@@ -537,6 +576,7 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
                         if (_league != 'gga_teams' && _format == 'mixed') {
                           _format = 'stroke';
                         }
+                        _resetRoundFormats();
                       });
                     },
                   ),
@@ -728,7 +768,7 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
                       'Green speed applies to all rounds.',
                       style: TextStyle(color: Colors.grey, fontSize: 12),
                     ),
-                    if (_format == 'mixed')
+                    if (_showRoundFormats)
                       const Text(
                         'Pick each round\'s format below — Scramble shares '
                         'one team card, Strokeplay sums each member\'s own card.',
