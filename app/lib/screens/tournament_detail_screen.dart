@@ -271,6 +271,14 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
     List<Season>? allSeasons;
     String leaguePick = _tournament.league;
     int? seasonPick = _tournament.season?.id;
+    // Team-scoring choice (GGA Teams only, and only for events that
+    // need one — Mixed or multi-round). Changing it re-computes the
+    // leaderboard server-side (and re-awards season points on a
+    // completed event).
+    String? teamScoringPick = _tournament.teamScoring;
+    bool needsTeamScoring(String league) =>
+        league == 'gga_teams' &&
+        (_tournament.isMixed || _tournament.isMultiRound);
     try {
       allSeasons = await _api.listSeasons();
     } catch (e) {
@@ -338,6 +346,25 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                   },
                 ),
                 const SizedBox(height: 8),
+                if (needsTeamScoring(leaguePick)) ...[
+                  DropdownButtonFormField<String>(
+                    initialValue: teamScoringPick,
+                    decoration: const InputDecoration(
+                      labelText: 'Team scoring',
+                      border: OutlineInputBorder(),
+                    ),
+                    items: teamScoringCodes
+                        .map((code) => DropdownMenuItem(
+                            value: code,
+                            child: Text(teamScoringLabels[code]!)))
+                        .toList(),
+                    onChanged: (v) {
+                      if (v == null) return;
+                      setDlg(() => teamScoringPick = v);
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                ],
                 if (seasonOptionsFor(leaguePick) != null) ...[
                   SeasonPicker(
                     activeSeasons: seasonOptionsFor(leaguePick)!,
@@ -415,6 +442,13 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
     // season in another league server-side (its points there are
     // removed); the season picker above already follows the new league.
     if (leaguePick != _tournament.league) fields['league'] = leaguePick;
+    // Team-scoring change (only when the event still qualifies — moving
+    // out of GGA Teams clears it server-side).
+    if (needsTeamScoring(leaguePick) &&
+        teamScoringPick != _tournament.teamScoring &&
+        teamScoringPick != null) {
+      fields['team_scoring'] = teamScoringPick;
+    }
     final seasonChanged =
         seasonOptionsFor(leaguePick) != null &&
             seasonPick != _tournament.season?.id;
@@ -459,6 +493,11 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
     final teeVals = rounds.map((r) => r.teePosition ?? 'middle').toList();
     final pinVals = rounds.map((r) => r.pinPosition ?? 'white').toList();
     final windVals = rounds.map((r) => r.windStrength ?? 'moderate').toList();
+    // Per-round scoring format (Mixed tournaments only): the API sends
+    // the effective format per round, so this starts at the truth.
+    final formatVals = rounds
+        .map((r) => r.format ?? _tournament.format ?? 'scramble')
+        .toList();
     // Course catalog for the per-round course pickers (best-effort: if
     // it can't load, the dialog still edits dates/settings and every
     // round keeps its current course).
@@ -556,6 +595,11 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                       ),
                       const SizedBox(height: 6),
                     ],
+                    if (_tournament.isMixed) ...[
+                      field('Format', formatVals[i], roundFormatLabels,
+                          (v) => formatVals[i] = v),
+                      const SizedBox(height: 6),
+                    ],
                     Row(
                       children: [
                         Expanded(
@@ -634,6 +678,13 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
         final origCourse = rounds[i].course ?? _tournament.course ?? '';
         if (courseVals[i].isNotEmpty && courseVals[i] != origCourse) {
           fields['course'] = courseVals[i];
+        }
+        // Changing a round's format re-computes the leaderboard
+        // server-side (and re-awards season points on a completed event).
+        if (_tournament.isMixed &&
+            formatVals[i] !=
+                (rounds[i].format ?? _tournament.format ?? 'scramble')) {
+          fields['format'] = formatVals[i];
         }
         if (fields.isEmpty) continue;
         latest = await _api.editRound(
@@ -1445,18 +1496,64 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
                             final live = d['status'] == 'in_progress';
                             final thru =
                                 (d['thru'] as num?)?.toInt();
-                            return Row(
-                              mainAxisAlignment:
-                                  MainAxisAlignment.spaceBetween,
+                            // Round format label (Mixed tournaments) and
+                            // the partial marker for a strokeplay round
+                            // where not every member has posted yet.
+                            final fmt = d['format']?.toString();
+                            final fmtLabel = fmt == null
+                                ? null
+                                : (roundFormatLabels[fmt] ?? fmt);
+                            final isPartial = d['partial'] == true;
+                            final members =
+                                ((d['member_scores'] as List?) ?? [])
+                                    .whereType<Map<String, dynamic>>()
+                                    .toList(growable: false);
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Text(
-                                    'Round $rn${live ? ' ⛳ thru ${thru ?? '–'}' : ''}',
-                                    style: const TextStyle(
-                                        color: Colors.grey)),
-                                Text(
-                                    '${_formatToPar(tp?.toString())} · ${tot ?? '–'}',
-                                    style: const TextStyle(
-                                        color: Colors.grey)),
+                                Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Text(
+                                        'Round $rn'
+                                        '${fmtLabel != null ? ' · $fmtLabel' : ''}'
+                                        '${isPartial ? ' · partial' : ''}'
+                                        '${live ? ' ⛳ thru ${thru ?? '–'}' : ''}',
+                                        style: const TextStyle(
+                                            color: Colors.grey)),
+                                    Text(
+                                        '${_formatToPar(tp?.toString())} · ${tot ?? '–'}',
+                                        style: const TextStyle(
+                                            color: Colors.grey)),
+                                  ],
+                                ),
+                                // Strokeplay rounds: each member's own
+                                // card total, so the team sum is
+                                // checkable at a glance.
+                                for (final m in members)
+                                  Padding(
+                                    padding: const EdgeInsets.only(left: 12),
+                                    child: Row(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        Text(
+                                            (m['display_name'] ?? '?')
+                                                .toString(),
+                                            style: const TextStyle(
+                                                color: Colors.grey,
+                                                fontSize: 12)),
+                                        Text(
+                                            (m['total'] as num?)
+                                                    ?.toString() ??
+                                                '–',
+                                            style: const TextStyle(
+                                                color: Colors.grey,
+                                                fontSize: 12)),
+                                      ],
+                                    ),
+                                  ),
                               ],
                             );
                           }).toList(),
@@ -1688,6 +1785,33 @@ class _TeamsTabState extends State<_TeamsTab> {
     }
   }
 
+  Future<void> _addMember(Map<String, dynamic> team) async {
+    final teamId = (team['id'] as num).toInt();
+    final memberIds = (team['members'] as List?)
+            ?.whereType<Map<String, dynamic>>()
+            .map((m) => m['discord_id']?.toString())
+            .toSet() ??
+        <String?>{};
+    final picked = await showDialog<String>(
+      context: context,
+      builder: (ctx) => _AddTeamMemberDialog(
+        api: _api,
+        tournamentId: widget.tournament.id,
+        excludeIds: memberIds,
+      ),
+    );
+    if (picked == null) return;
+    try {
+      await _api.addTeamMember(widget.tournament.id, teamId, picked);
+      if (!mounted) return;
+      showSnack(context, 'Teammate added.');
+      await _refresh();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      showSnack(context, friendlyApiMessage(e), error: true);
+    }
+  }
+
   Future<void> _deleteTeam(Map<String, dynamic> team) async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -1777,6 +1901,15 @@ class _TeamsTabState extends State<_TeamsTab> {
                 if (partnerName.isNotEmpty) labels.add(partnerName);
                 final canDelete = _isAdmin ||
                     team['created_by']?.toString() == _myDiscordId;
+                // GGA Teams squads are exactly 3 (alt-shot pairs 2,
+                // other team formats 4) — the creator/admin can add
+                // teammates until the team is full.
+                final cap = widget.tournament.format == 'mixed'
+                    ? 3
+                    : widget.tournament.format == 'alt_shot'
+                        ? 2
+                        : 4;
+                final canAdd = canDelete && members.length < cap;
                 return Card(
                   margin: const EdgeInsets.symmetric(vertical: 6),
                   child: ListTile(
@@ -1786,12 +1919,25 @@ class _TeamsTabState extends State<_TeamsTab> {
                         style: const TextStyle(
                             fontWeight: FontWeight.bold)),
                     subtitle: Text(labels.join('  &  ')),
-                    trailing: canDelete
-                        ? IconButton(
-                            tooltip: 'Disband team',
-                            icon: const Icon(Icons.delete_outline,
-                                color: Colors.red),
-                            onPressed: () => _deleteTeam(team),
+                    trailing: (canDelete || canAdd)
+                        ? Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (canAdd)
+                                IconButton(
+                                  tooltip: 'Add a teammate',
+                                  icon: const Icon(Icons.person_add,
+                                      color: Colors.green),
+                                  onPressed: () => _addMember(team),
+                                ),
+                              if (canDelete)
+                                IconButton(
+                                  tooltip: 'Disband team',
+                                  icon: const Icon(Icons.delete_outline,
+                                      color: Colors.red),
+                                  onPressed: () => _deleteTeam(team),
+                                ),
+                            ],
                           )
                         : null,
                   ),
@@ -1801,6 +1947,94 @@ class _TeamsTabState extends State<_TeamsTab> {
           );
         },
       ),
+    );
+  }
+}
+
+/// Dialog to add a registered player to a team: pick from the
+/// registered players who aren't on the team yet. (GGA Teams squads
+/// need a 3rd member — team creation only picks one partner.)
+class _AddTeamMemberDialog extends StatefulWidget {
+  final ApiClient api;
+  final String tournamentId;
+  final Set<String?> excludeIds;
+
+  const _AddTeamMemberDialog({
+    required this.api,
+    required this.tournamentId,
+    required this.excludeIds,
+  });
+
+  @override
+  State<_AddTeamMemberDialog> createState() => _AddTeamMemberDialogState();
+}
+
+class _AddTeamMemberDialogState extends State<_AddTeamMemberDialog> {
+  String? _pickedId;
+  Future<List<TournamentPlayer>>? _playersFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _playersFuture = widget.api.getTournamentPlayers(widget.tournamentId);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Add a teammate'),
+      content: FutureBuilder<List<TournamentPlayer>>(
+        future: _playersFuture,
+        builder: (context, snap) {
+          if (snap.connectionState == ConnectionState.waiting) {
+            return const SizedBox(
+                height: 80,
+                child: Center(child: CircularProgressIndicator()));
+          }
+          final options = (snap.data ?? [])
+              .where((p) =>
+                  p.registered && !widget.excludeIds.contains(p.discordId))
+              .toList();
+          if (options.isEmpty) {
+            return const Text(
+                'No registered players left to add — everyone is already '
+                'on this team or not registered.');
+          }
+          return DropdownButtonFormField<String>(
+            initialValue: _pickedId,
+            decoration: const InputDecoration(
+              labelText: 'Teammate',
+              border: OutlineInputBorder(),
+              isDense: true,
+            ),
+            isExpanded: true,
+            items: options
+                .map((p) => DropdownMenuItem(
+                      value: p.discordId,
+                      child: Text(
+                        p.golfplusHandle.isNotEmpty
+                            ? p.golfplusHandle
+                            : p.displayName,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ))
+                .toList(),
+            onChanged: (v) => setState(() => _pickedId = v),
+          );
+        },
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _pickedId == null
+              ? null
+              : () => Navigator.of(context).pop(_pickedId),
+          child: const Text('Add'),
+        ),
+      ],
     );
   }
 }

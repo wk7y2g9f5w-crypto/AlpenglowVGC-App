@@ -27,11 +27,12 @@ FORMAT_LABELS = {
     "best_ball": "Best ball",
     "alt_shot": "Alternate shot",
     "scramble": "Scramble",
+    "mixed": "Mixed (per-round)",
 }
 
 # Formats scored by tournament teams (mirrors scoring.TEAM_FORMATS and
 # the API's TEAM_FORMATS).
-TEAM_FORMATS = ("best_ball", "alt_shot", "scramble")
+TEAM_FORMATS = ("best_ball", "alt_shot", "scramble", "mixed")
 
 # Discord channel(s) for score highlight notifications (aces, albatrosses,
 # top-3 shake-ups). Tried in order; the emoji-prefixed name is current.
@@ -189,6 +190,8 @@ def build_tournament_announce_embed(
             f"{sl.TEE_LABELS[r['tee_position']]} tees • "
             f"{sl.PIN_LABELS[r['pin_position']]} pins • "
             f"{sl.WIND_LABELS[r['wind_strength']]} wind"
+            + (f" • {db.ROUND_FORMAT_LABELS[r['format']]}"
+               if r.get("format") else "")
             for i, r in enumerate(rounds, start=1)
         )
         embed.add_field(
@@ -518,6 +521,8 @@ class Tournaments(commands.Cog):
         wind_strength="Wind strength for the round (default: Moderate)",
         green_speed="Green speed: Very Fast or Pro (default: Pro)",
         rounds="Number of 18-hole rounds, 1-5 (default: 1). Every round uses the same course; each round copies these tee/pin/wind settings (tune per round later with /tournament set_round or the app)",
+        round_formats="Per-round formats for Mixed, comma-separated — e.g. 'scramble,strokeplay', one per round (the list sets the round count)",
+        team_scoring="Team scoring for GGA Teams events — Cumulative adds every round together",
         pars="Optional — auto-fills from the course database when you pick a known course; enter comma-separated pars to override",
         description="Optional blurb shown on the announcement",
         season="Season this tournament counts toward — omit it and you'll be asked to confirm it counts for none",
@@ -526,7 +531,8 @@ class Tournaments(commands.Cog):
         self,
         interaction: discord.Interaction,
         name: str,
-        format: Literal["stroke", "match", "best_ball", "alt_shot", "scramble"],
+        format: Literal["stroke", "match", "best_ball", "alt_shot",
+                        "scramble", "mixed"],
         league: Literal["protour", "ggaccessible", "gga_teams"],
         holes: Literal[9, 18],
         course: str,
@@ -539,6 +545,8 @@ class Tournaments(commands.Cog):
         wind_strength: Literal["low", "moderate", "severe"] = "moderate",
         green_speed: Literal["veryfast", "pro"] = "pro",
         rounds: Literal[1, 2, 3, 4, 5] = 1,
+        round_formats: Optional[str] = None,
+        team_scoring: Optional[Literal["cumulative"]] = None,
         pars: Optional[str] = None,
         description: Optional[str] = None,
         season: Optional[int] = None,
@@ -555,6 +563,81 @@ class Tournaments(commands.Cog):
         if rounds > 1 and holes != 18:
             await interaction.followup.send(
                 "❌ Multi-round tournaments are 18 holes per round.",
+                ephemeral=True,
+            )
+            return
+
+        # Per-round formats (GGA Teams Mixed, Cayden 2026-12-01): a
+        # Mixed tournament plays each round as scramble (shared team
+        # card) or strokeplay (each member's own card, summed).
+        parsed_round_formats: list[str] | None = None
+        if round_formats is not None:
+            parsed_round_formats = [
+                p.strip().lower() for p in round_formats.split(",")
+                if p.strip()
+            ]
+            if not parsed_round_formats or len(parsed_round_formats) > 5:
+                await interaction.followup.send(
+                    "❌ round_formats needs 1-5 comma-separated formats.",
+                    ephemeral=True,
+                )
+                return
+            bad = [p for p in parsed_round_formats
+                   if p not in ("scramble", "strokeplay")]
+            if bad:
+                await interaction.followup.send(
+                    f"❌ Unknown round format(s): {', '.join(bad)} — use"
+                    " 'scramble' or 'strokeplay'.",
+                    ephemeral=True,
+                )
+                return
+        if format == "mixed":
+            if league != "gga_teams":
+                await interaction.followup.send(
+                    "❌ Mixed format is only for the GGA Teams league.",
+                    ephemeral=True,
+                )
+                return
+            if parsed_round_formats is None:
+                await interaction.followup.send(
+                    "❌ Mixed tournaments need round_formats — e.g."
+                    " 'scramble,strokeplay', one per round.",
+                    ephemeral=True,
+                )
+                return
+            # The list sets the round count.
+            rounds = len(parsed_round_formats)  # type: ignore[assignment]
+            if rounds > 1 and holes != 18:
+                await interaction.followup.send(
+                    "❌ Multi-round tournaments are 18 holes per round.",
+                    ephemeral=True,
+                )
+                return
+        elif parsed_round_formats is not None:
+            await interaction.followup.send(
+                "❌ Per-round formats need the Mixed format.",
+                ephemeral=True,
+            )
+            return
+        # Team scoring (GGA Teams only, 'cumulative' the only mode for
+        # now): required for multi-round and strokeplay events in the
+        # teams league.
+        if team_scoring is not None and league != "gga_teams":
+            await interaction.followup.send(
+                "❌ Team scoring is only for the GGA Teams league.",
+                ephemeral=True,
+            )
+            return
+        needs_scoring = (
+            league == "gga_teams"
+            and (format == "mixed" or rounds > 1
+                 or (parsed_round_formats is not None
+                     and "strokeplay" in parsed_round_formats))
+        )
+        if needs_scoring and team_scoring is None:
+            await interaction.followup.send(
+                "❌ Team scoring is required for multi-round and strokeplay"
+                " events in the GGA Teams league — pick 'cumulative'.",
                 ephemeral=True,
             )
             return
@@ -590,6 +673,8 @@ class Tournaments(commands.Cog):
             start_d=start_d, end_d=end_d, tee_position=tee_position,
             pin_position=pin_position, wind_strength=wind_strength,
             green_speed=green_speed, rounds=rounds,
+            round_formats=parsed_round_formats,
+            team_scoring=team_scoring,
             pars_clean=pars_clean, pars_auto=pars_auto,
             description=description,
         )
@@ -642,10 +727,19 @@ class Tournaments(commands.Cog):
                              season_row, name, format, league, holes, course,
                              start_d, end_d, tee_position, pin_position,
                              wind_strength, green_speed, rounds,
+                             round_formats=None, team_scoring=None,
                              pars_clean, pars_auto, description):
         """Create the tournament, link the picked season (if any), and
         announce it. Split from tournament_create so the no-season
         warning's confirm button can run the exact same path."""
+        round_rows = []
+        for i in range(rounds):
+            row = {"tee_position": tee_position,
+                   "pin_position": pin_position,
+                   "wind_strength": wind_strength}
+            if round_formats is not None:
+                row["format"] = round_formats[i]
+            round_rows.append(row)
         tid = await db.create_tournament(
             self.bot.db_path,
             str(interaction.guild_id),
@@ -663,12 +757,8 @@ class Tournaments(commands.Cog):
             wind_strength=wind_strength,
             green_speed=green_speed,
             league=league,
-            rounds=[
-                {"tee_position": tee_position,
-                 "pin_position": pin_position,
-                 "wind_strength": wind_strength}
-                for _ in range(rounds)
-            ],
+            rounds=round_rows,
+            team_scoring=team_scoring,
         )
         # Link ONLY the picked season. Failure-safe: never break
         # tournament creation.
@@ -727,6 +817,7 @@ class Tournaments(commands.Cog):
         tee_position="Which tees to play from",
         pin_position="Pin color for the round",
         wind_strength="Wind strength for the round",
+        format="How this round is scored — only for Mixed tournaments",
         start_date="Round start as YYYY-MM-DD (must be inside the tournament's dates)",
         end_date="Round end as YYYY-MM-DD (must be inside the tournament's dates)",
     )
@@ -738,6 +829,7 @@ class Tournaments(commands.Cog):
         tee_position: Optional[Literal["front", "middle", "back"]] = None,
         pin_position: Optional[Literal["black", "white", "red"]] = None,
         wind_strength: Optional[Literal["low", "moderate", "severe"]] = None,
+        format: Optional[Literal["scramble", "strokeplay"]] = None,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
     ):
@@ -749,6 +841,14 @@ class Tournaments(commands.Cog):
         if err:
             await interaction.response.send_message(err, ephemeral=True)
             return
+        # Per-round formats only exist on Mixed tournaments (GGA Teams).
+        if format is not None and t.get("format") != "mixed":
+            await interaction.response.send_message(
+                "❌ Per-round formats are only for Mixed tournaments — "
+                "other formats score every round the same way.",
+                ephemeral=True,
+            )
+            return
         try:
             r_start, r_end = sl.validate_round_dates(
                 start_date, end_date, t.get("start_date"), t.get("end_date"))
@@ -758,7 +858,7 @@ class Tournaments(commands.Cog):
         rnd = await db.update_round(
             self.bot.db_path, t["id"], round_number,
             tee_position=tee_position, pin_position=pin_position,
-            wind_strength=wind_strength,
+            wind_strength=wind_strength, format=format,
             start_date=r_start, end_date=r_end,
         )
         if rnd is None:
@@ -772,7 +872,10 @@ class Tournaments(commands.Cog):
             f"🗓️ {sl.format_date_range(rnd.get('start_date'), rnd.get('end_date'))} • "
             f"{sl.TEE_LABELS[rnd['tee_position']]} tees • "
             f"{sl.PIN_LABELS[rnd['pin_position']]} pins • "
-            f"{sl.WIND_LABELS[rnd['wind_strength']]} wind.",
+            f"{sl.WIND_LABELS[rnd['wind_strength']]} wind"
+            + (f" • {db.ROUND_FORMAT_LABELS[rnd['format']]}"
+               if rnd.get("format") else "")
+            + ".",
             ephemeral=True,
         )
         await ts.maybe_refresh(self.bot, str(interaction.guild_id))

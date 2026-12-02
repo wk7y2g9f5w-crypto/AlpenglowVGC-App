@@ -87,6 +87,12 @@ class TournamentRound {
   final String? course;
   final List<int>? pars;
 
+  /// Scoring format for this round ('scramble' | 'strokeplay'). The API
+  /// sends the EFFECTIVE format — the round's own when set (Mixed
+  /// tournaments), else the tournament's — so this is never null for
+  /// rounds that came from the API.
+  final String? format;
+
   TournamentRound({
     required this.roundNumber,
     this.teePosition,
@@ -96,6 +102,7 @@ class TournamentRound {
     this.endDate,
     this.course,
     this.pars,
+    this.format,
   });
 
   factory TournamentRound.fromJson(Map<String, dynamic> j) => TournamentRound(
@@ -109,7 +116,12 @@ class TournamentRound {
         pars: (j['pars'] as List?)
             ?.map((e) => (e as num).toInt())
             .toList(growable: false),
+        format: j['format']?.toString(),
       );
+
+  /// Display label for this round's scoring format (null when unset).
+  String? get formatLabel =>
+      format == null ? null : (roundFormatLabels[format] ?? format);
 
   /// True when the round's window has opened (or no window is set).
   bool get hasStarted {
@@ -157,6 +169,23 @@ class TournamentRound {
       s.isEmpty ? s : s[0].toUpperCase() + s.substring(1);
 }
 
+/// Per-round formats (GGA Teams Mixed tournaments, Cayden 2026-12-01):
+/// scramble = the team shares one card; strokeplay = each member plays
+/// their own card and the round's team score is the sum.
+const Map<String, String> roundFormatLabels = {
+  'scramble': 'Scramble',
+  'strokeplay': 'Strokeplay',
+};
+const List<String> roundFormatCodes = ['scramble', 'strokeplay'];
+
+/// Team-scoring modes (GGA Teams only). 'cumulative' is the only mode
+/// for now — the team total is the sum of the round team scores. Stored
+/// as a real field so best-ball and other modes can be added later.
+const Map<String, String> teamScoringLabels = {
+  'cumulative': 'Cumulative',
+};
+const List<String> teamScoringCodes = ['cumulative'];
+
 /// Leagues (Cayden 2026-12-01): ProTour / GGAccessible / GGA Teams.
 /// Stored as lowercase codes; display labels for pickers and switchers.
 const Map<String, String> leagueLabels = {
@@ -171,6 +200,10 @@ class Tournament {
   final String name;
   final String? format;
   final String league;
+
+  /// Team-scoring choice ('cumulative'), GGA Teams only; null = no
+  /// choice made (or not a team-scoring event).
+  final String? teamScoring;
   final int? holes;
   final String? course;
   final String status;
@@ -199,6 +232,7 @@ class Tournament {
     required this.name,
     this.format,
     this.league = 'protour',
+    this.teamScoring,
     this.holes,
     this.course,
     required this.status,
@@ -221,6 +255,7 @@ class Tournament {
         name: (j['name'] ?? 'Tournament').toString(),
         format: j['format']?.toString(),
         league: (j['league'] ?? 'protour').toString(),
+        teamScoring: j['team_scoring']?.toString(),
         holes: (j['holes'] as num?)?.toInt(),
         course: j['course']?.toString(),
         status: (j['status'] ?? 'unknown').toString(),
@@ -265,6 +300,19 @@ class Tournament {
   /// Effective pars for a round: the round's own pars, else the
   /// tournament's.
   List<int>? parsForRound(int n) => roundByNumber(n)?.pars ?? pars;
+
+  /// Effective scoring format for a round: the round's own format, else
+  /// the tournament's (the API already sends the effective value per
+  /// round, so this is a safe fallback for locally-built tournaments).
+  String? roundFormat(int n) => roundByNumber(n)?.format ?? format;
+
+  /// True for a Mixed tournament — every round carries its own format.
+  bool get isMixed => format == 'mixed';
+
+  /// Display label for the team-scoring choice (null when unset).
+  String? get teamScoringLabel => teamScoring == null
+      ? null
+      : (teamScoringLabels[teamScoring] ?? teamScoring);
 
   /// True when the tournament has more than one round configured.
   bool get isMultiRound => numRounds > 1 || rounds.length > 1;

@@ -41,13 +41,74 @@ def validate_league(league) -> str:
         raise ValueError(f"Unknown league '{league}'")
     return v
 
+
+# Per-round formats (Cayden 2026-12-01, GGA Teams team scoring): a round
+# of a 'mixed' tournament plays either scramble (the team shares one
+# card) or strokeplay (each team member plays their own solo card and
+# the round's team score is the sum of the members' totals). Stored on
+# rounds.format; NULL = the round inherits the tournament's format.
+# Only 'mixed' tournaments carry explicit per-round formats.
+ROUND_FORMATS = ("scramble", "strokeplay")
+ROUND_FORMAT_LABELS = {
+    "scramble": "Scramble",
+    "strokeplay": "Strokeplay",
+}
+
+
+def validate_round_format(fmt) -> str | None:
+    """Normalize + validate a per-round format; None stays None.
+
+    Raises ValueError when unknown.
+    """
+    if fmt is None:
+        return None
+    v = (fmt or "").strip().lower()
+    if v not in ROUND_FORMATS:
+        raise ValueError(f"Unknown round format '{fmt}'")
+    return v
+
+
+def effective_round_format(t: dict, r: dict) -> str:
+    """A round's play format: its own format when set, else the
+    tournament's. Used everywhere a round's scoring mode matters
+    (leaderboard aggregation, score entry) so 'mixed' tournaments
+    behave per round and every other tournament behaves exactly as
+    before."""
+    return (r or {}).get("format") or t["format"]
+
+
+# Team scoring modes (Cayden 2026-12-01, GGA Teams): how a tournament's
+# team totals are produced. Only 'cumulative' exists for now — the team
+# total is the sum of the round team scores — but it is stored as a real
+# field so best-ball and other modes can be added later without a
+# migration. NULL outside gga_teams, and on gga_teams events that don't
+# need it (single-round scramble).
+TEAM_SCORINGS = ("cumulative",)
+TEAM_SCORING_LABELS = {
+    "cumulative": "Cumulative",
+}
+
+
+def validate_team_scoring(v) -> str | None:
+    """Normalize + validate a team-scoring mode; None stays None.
+
+    Raises ValueError when unknown.
+    """
+    if v is None:
+        return None
+    s = (v or "").strip().lower()
+    if s not in TEAM_SCORINGS:
+        raise ValueError(f"Unknown team scoring '{v}'")
+    return s
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tournaments(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   guild_id TEXT NOT NULL,
   name TEXT NOT NULL,
-  format TEXT NOT NULL CHECK(format IN ('stroke','match','best_ball','alt_shot','scramble')),
+  format TEXT NOT NULL CHECK(format IN ('stroke','match','best_ball','alt_shot','scramble','mixed')),
   league TEXT NOT NULL CHECK(league IN ('protour','ggaccessible','gga_teams')),
+  team_scoring TEXT CHECK(team_scoring IN ('cumulative')),
   holes INTEGER NOT NULL CHECK(holes IN (9,18)),
   course TEXT NOT NULL,
   pars TEXT,
@@ -73,6 +134,7 @@ CREATE TABLE IF NOT EXISTS rounds(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
   round_number INTEGER NOT NULL CHECK(round_number BETWEEN 1 AND 5),
+  format TEXT CHECK(format IN ('scramble','strokeplay')),
   tee_position TEXT NOT NULL DEFAULT 'middle'
     CHECK(tee_position IN ('front','middle','back')),
   pin_position TEXT NOT NULL DEFAULT 'white'
@@ -592,6 +654,13 @@ async def _migrate(db_path: str) -> None:
       DEFAULT 'protour' — pre-league rows backfill to ProTour; the live
       pre-league tournaments/seasons were wiped, but the migration must
       not fail on a non-empty table).
+    - Adds tournaments.team_scoring (NULL = no team-scoring choice) and
+      rounds.format (NULL = the round inherits the tournament's format)
+      when missing (GGA Teams team scoring, Cayden 2026-12-01).
+    - Rebuilds the tournaments table when its format CHECK predates
+      'mixed' (SQLite can't ALTER a CHECK constraint, so the table is
+      copied into the new shape — all rows are preserved, including
+      league and team_scoring).
     - Rebuilds the tournaments table when its format CHECK predates
       'scramble' (SQLite can't ALTER a CHECK constraint, so the table is
       copied into the new shape — all rows are preserved).
@@ -634,6 +703,11 @@ async def _migrate(db_path: str) -> None:
                 "ALTER TABLE tournaments ADD COLUMN league TEXT NOT NULL"
                 " DEFAULT 'protour'"
                 " CHECK(league IN ('protour','ggaccessible','gga_teams'))"
+            )
+        if "team_scoring" not in cols:
+            await con.execute(
+                "ALTER TABLE tournaments ADD COLUMN team_scoring TEXT"
+                " CHECK(team_scoring IN ('cumulative'))"
             )
         await con.commit()
 
@@ -791,6 +865,14 @@ async def _migrate(db_path: str) -> None:
                 await con.execute(
                     f"ALTER TABLE rounds ADD COLUMN {col} TEXT")
                 await con.commit()
+        # rounds.format (GGA Teams team scoring, Cayden 2026-12-01):
+        # NULL = the round inherits the tournament's format.
+        if "format" not in round_cols:
+            await con.execute(
+                "ALTER TABLE rounds ADD COLUMN format TEXT"
+                " CHECK(format IN ('scramble','strokeplay'))"
+            )
+            await con.commit()
         await con.execute(
             "UPDATE rounds SET start_date = "
             " (SELECT start_date FROM tournaments t"
@@ -855,7 +937,7 @@ async def _migrate(db_path: str) -> None:
         )
         row = await cur.fetchone()
         table_sql = row[0] if row else ""
-        if "'scramble'" not in table_sql:
+        if "'mixed'" not in table_sql:
             # Rebuild with the new CHECK constraint, preserving every row.
             # FK enforcement is off in this app (legacy SQLite behavior), so
             # child tables referencing tournaments(id) are unaffected.
@@ -864,8 +946,9 @@ async def _migrate(db_path: str) -> None:
                   id INTEGER PRIMARY KEY AUTOINCREMENT,
                   guild_id TEXT NOT NULL,
                   name TEXT NOT NULL,
-                  format TEXT NOT NULL CHECK(format IN ('stroke','match','best_ball','alt_shot','scramble')),
+                  format TEXT NOT NULL CHECK(format IN ('stroke','match','best_ball','alt_shot','scramble','mixed')),
                   league TEXT NOT NULL CHECK(league IN ('protour','ggaccessible','gga_teams')),
+                  team_scoring TEXT CHECK(team_scoring IN ('cumulative')),
                   holes INTEGER NOT NULL CHECK(holes IN (9,18)),
                   course TEXT NOT NULL,
                   pars TEXT,
@@ -890,11 +973,11 @@ async def _migrate(db_path: str) -> None:
             )
             await con.execute(
                 """INSERT INTO tournaments_new
-                  (id, guild_id, name, format, league, holes, course, pars, description,
+                  (id, guild_id, name, format, league, team_scoring, holes, course, pars, description,
                    status, created_by, created_at, leaderboard_channel_id,
                    leaderboard_message_id, start_date, end_date,
                    tee_position, pin_position, wind_strength, green_speed)
-                SELECT id, guild_id, name, format, league, holes, course, pars, description,
+                SELECT id, guild_id, name, format, league, team_scoring, holes, course, pars, description,
                    status, created_by, created_at, leaderboard_channel_id,
                    leaderboard_message_id, start_date, end_date,
                    tee_position, pin_position, wind_strength, green_speed
@@ -1185,7 +1268,7 @@ async def create_tournament(db_path, guild_id, name, format, holes, course,
                             tee_position="middle", pin_position="white",
                             wind_strength="moderate",
                             green_speed="pro", league="protour",
-                            rounds=None) -> int:
+                            team_scoring=None, rounds=None) -> int:
     """Create a tournament plus its rounds.
 
     ``rounds`` is an optional list of dicts with tee_position/pin_position/
@@ -1194,20 +1277,24 @@ async def create_tournament(db_path, guild_id, name, format, holes, course,
     settings. Round dates left blank default to an even split of the
     tournament's overall date range. A round dict may also carry
     course/pars (per-round course selection); a round without them stores
-    the tournament's course/pars explicitly.
+    the tournament's course/pars explicitly. A round dict may also carry
+    format ('scramble'/'strokeplay') — only 'mixed' tournaments use it;
+    a round without one inherits the tournament's format.
 
     ``league`` is validated (unknown values raise ValueError); the API
     and the bot require the caller to pass it explicitly, while direct
-    db callers (tests, backfills) fall back to 'protour'.
+    db callers (tests, backfills) fall back to 'protour'. ``team_scoring``
+    is validated the same way (None = no team-scoring choice).
     """
     league = validate_league(league)
+    scoring = validate_team_scoring(team_scoring)
     lastrowid, _ = await _execute(
         db_path,
-        "INSERT INTO tournaments (guild_id, name, format, league, holes, course, pars,"
+        "INSERT INTO tournaments (guild_id, name, format, league, team_scoring, holes, course, pars,"
         " description, status, created_by, created_at, start_date, end_date,"
         " tee_position, pin_position, wind_strength, green_speed)"
-        " VALUES (?,?,?,?,?,?,?,?,'registration_open', ?, ?, ?, ?, ?, ?, ?, ?)",
-        (guild_id, name, format, league, holes, course, pars, description,
+        " VALUES (?,?,?,?,?,?,?,?,?,'registration_open', ?, ?, ?, ?, ?, ?, ?, ?)",
+        (guild_id, name, format, league, scoring, holes, course, pars, description,
          created_by, utcnow_iso(), start_date, end_date,
          tee_position, pin_position, wind_strength, green_speed),
     )
@@ -1227,6 +1314,7 @@ async def create_tournament(db_path, guild_id, name, format, holes, course,
             end_date=r.get("end_date") or dflt_end,
             course=r.get("course") or course,
             pars=r.get("pars") or pars,
+            format=r.get("format"),
         )
     return lastrowid
 
@@ -1264,18 +1352,22 @@ async def create_round(db_path, tournament_id: int, round_number: int,
                        start_date: str | None = None,
                        end_date: str | None = None,
                        course: str | None = None,
-                       pars: str | None = None) -> int:
+                       pars: str | None = None,
+                       format: str | None = None) -> int:
     """Insert (or overwrite) one round row.
 
     course/pars default to None = the round inherits the tournament's
-    course/pars wherever an effective value is needed.
+    course/pars wherever an effective value is needed. format defaults
+    to None = the round inherits the tournament's format (only 'mixed'
+    tournaments carry explicit per-round formats).
     """
+    fmt = validate_round_format(format)
     lastrowid, _ = await _execute(
         db_path,
         "INSERT INTO rounds (tournament_id, round_number,"
         " tee_position, pin_position, wind_strength, start_date, end_date,"
-        " course, pars)"
-        " VALUES (?,?,?,?,?,?,?,?,?)"
+        " course, pars, format)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?)"
         " ON CONFLICT(tournament_id, round_number) DO UPDATE SET"
         " tee_position = excluded.tee_position,"
         " pin_position = excluded.pin_position,"
@@ -1283,9 +1375,10 @@ async def create_round(db_path, tournament_id: int, round_number: int,
         " start_date = excluded.start_date,"
         " end_date = excluded.end_date,"
         " course = excluded.course,"
-        " pars = excluded.pars",
+        " pars = excluded.pars,"
+        " format = excluded.format",
         (tournament_id, round_number, tee_position, pin_position,
-         wind_strength, start_date, end_date, course, pars),
+         wind_strength, start_date, end_date, course, pars, fmt),
     )
     return lastrowid
 
@@ -1332,17 +1425,22 @@ async def update_round(db_path, tournament_id: int, round_number: int,
                        start_date: str | None = None,
                        end_date: str | None = None,
                        course: str | None = None,
-                       pars: str | None = None) -> dict | None:
-    """Patch a round's settings/dates/course; returns the updated round
-    (or None). A None argument leaves the stored value untouched."""
+                       pars: str | None = None,
+                       format: str | None = None) -> dict | None:
+    """Patch a round's settings/dates/course/format; returns the updated
+    round (or None). A None argument leaves the stored value untouched.
+    format ('scramble'/'strokeplay') is only meaningful on 'mixed'
+    tournaments — the API and the bot enforce that; here it is just
+    validated and stored."""
     rnd = await get_round(db_path, tournament_id, round_number)
     if rnd is None:
         return None
+    fmt = validate_round_format(format)
     await _execute(
         db_path,
         "UPDATE rounds SET tee_position = ?, pin_position = ?,"
         " wind_strength = ?, start_date = ?, end_date = ?,"
-        " course = ?, pars = ?"
+        " course = ?, pars = ?, format = ?"
         " WHERE tournament_id = ? AND round_number = ?",
         (tee_position or rnd["tee_position"],
          pin_position or rnd["pin_position"],
@@ -1351,6 +1449,7 @@ async def update_round(db_path, tournament_id: int, round_number: int,
          end_date or rnd["end_date"],
          course if course is not None else rnd.get("course"),
          pars if pars is not None else rnd.get("pars"),
+         fmt if fmt is not None else rnd.get("format"),
          tournament_id, round_number),
     )
     return await get_round(db_path, tournament_id, round_number)
@@ -1975,11 +2074,21 @@ async def delete_tee_time(db_path, tee_time_id) -> None:
         db_path, "DELETE FROM tee_times WHERE id = ?", (tee_time_id,))
 
 
+# Sentinel for update_tournament's team_scoring: the parameter's three
+# states are "leave unchanged" (_UNSET), "clear" (None) and "set" (a
+# mode). None alone can't mean both "leave it" and "clear it".
+_UNSET = object()
+
+
 async def update_tournament(db_path, tournament_id, *, name=None,
                             description=None, start_date=None, end_date=None,
-                            course=None, league=None) -> bool:
+                            course=None, league=None, team_scoring=_UNSET) -> bool:
     """Update safe tournament fields (never format/holes/rounds — those
-    would corrupt existing scorecards). Returns True when a row changed."""
+    would corrupt existing scorecards). Returns True when a row changed.
+
+    team_scoring: _UNSET (default) leaves it alone, None clears it
+    (used when a tournament leaves the gga_teams league), a mode sets it.
+    """
     sets, params = [], []
     if name is not None:
         sets.append("name = ?")
@@ -1999,6 +2108,9 @@ async def update_tournament(db_path, tournament_id, *, name=None,
     if league is not None:
         sets.append("league = ?")
         params.append(validate_league(league))
+    if team_scoring is not _UNSET:
+        sets.append("team_scoring = ?")
+        params.append(validate_team_scoring(team_scoring))
     if not sets:
         return False
     params.append(tournament_id)
@@ -2339,13 +2451,20 @@ async def archive_tournament_tee_time_if_complete(db_path, tee_time_id) -> bool:
         return False
     t = await get_tournament(db_path, tt["tournament_id"])
     rn = tt.get("round_number") or 1
-    if t is not None and t.get("format") in ("alt_shot", "scramble"):
+    # Shared-card rounds (alt_shot/scramble — including a Mixed
+    # tournament's scramble rounds) need a verified shared team card per
+    # repped team; every other round needs each player's own verified card.
+    round_fmt = None
+    if t is not None:
+        rnd = await get_round(db_path, t["id"], rn)
+        round_fmt = effective_round_format(t, rnd) if rnd else t["format"]
+    if round_fmt in ("alt_shot", "scramble"):
         team_ids = {p["team_id"] for p in players if p.get("team_id")}
         if not team_ids:
             return False
         for tid in team_ids:
             card = await get_latest_team_card(db_path, tt["tournament_id"],
-                                              tid, rn)
+                                              tid, rn, shared_only=True)
             if card is None or card.get("status") != "verified":
                 return False
     else:
@@ -2440,19 +2559,25 @@ async def find_round_card(db_path, tournament_id, discord_id,
 
 
 async def find_team_round_card(db_path, tournament_id, team_id,
-                               round_number) -> dict | None:
+                               round_number, *, shared_only: bool = False
+                               ) -> dict | None:
     """The team's shared scorecard for a tournament round, in any tee time.
 
     Enforces one team card per round per team for alt-shot/scramble.
+    ``shared_only`` restricts to the shared card (player NULL) — a Mixed
+    tournament's strokeplay rounds file per-member cards under the same
+    team_id, and those must never stand in for the shared card.
     """
     round_number = max(1, min(5, int(round_number or 1)))
+    sql = ("SELECT s.*, tt.label AS tee_time_label"
+           " FROM scorecards s JOIN tee_times tt ON tt.id = s.tee_time_id"
+           " WHERE s.tournament_id = ? AND s.team_id = ?"
+           " AND s.round_number = ?")
+    if shared_only:
+        sql += " AND s.player_discord_id IS NULL"
+    sql += " ORDER BY s.submitted_at DESC LIMIT 1"
     return await _fetchone(
-        db_path,
-        "SELECT s.*, tt.label AS tee_time_label"
-        " FROM scorecards s JOIN tee_times tt ON tt.id = s.tee_time_id"
-        " WHERE s.tournament_id = ? AND s.team_id = ? AND s.round_number = ?"
-        " ORDER BY s.submitted_at DESC LIMIT 1",
-        (tournament_id, team_id, round_number),
+        db_path, sql, (tournament_id, team_id, round_number),
     )
 
 
@@ -2748,9 +2873,9 @@ async def complete_season(db_path, season_id) -> bool:
     return rowcount > 0
 
 
-_UNSET = object()
-
-
+# NOTE: _UNSET is defined once above (update_tournament's sentinel) and
+# shared here — a second `_UNSET = object()` would rebind the name and
+# break every `is not _UNSET` guard evaluated after it.
 async def update_season_dates(db_path, season_id, *, start_date=_UNSET,
                               end_date=_UNSET) -> bool:
     """Update an active season's date window. Only the provided fields are
@@ -3364,9 +3489,19 @@ async def get_latest_player_card(db_path, tournament_id, discord_id,
 
 
 async def get_latest_team_card(db_path, tournament_id, team_id,
-                               round_number: int | None = None) -> dict | None:
-    sql = "SELECT * FROM scorecards WHERE tournament_id = ? AND team_id = ?"
+                               round_number: int | None = None,
+                               *, shared_only: bool = False
+                               ) -> dict | None:
+    """Latest card filed under a team (optionally one round).
+
+    ``shared_only`` restricts to the team's SHARED card (player NULL) —
+    a Mixed tournament's strokeplay rounds file per-member cards under
+    the same team_id, and those must never stand in for the shared card.
+    """
+    sql = ("SELECT * FROM scorecards WHERE tournament_id = ? AND team_id = ?")
     params: list = [tournament_id, team_id]
+    if shared_only:
+        sql += " AND player_discord_id IS NULL"
     if round_number is not None:
         sql += " AND round_number = ?"
         params.append(round_number)

@@ -50,6 +50,7 @@ def _format_label(fmt: str) -> str:
         "best_ball": "Best ball",
         "alt_shot": "Alternate shot",
         "scramble": "Scramble",
+        "mixed": "Mixed (per-round)",
     }.get(fmt, fmt)
 
 
@@ -102,7 +103,7 @@ async def build_leaderboard_embed(db_path: str, tournament_id: int,
     if fmt == "stroke":
         await _render_stroke(embed, t, pars, db_path,
                              include_in_progress=not final)
-    elif fmt in ("best_ball", "alt_shot", "scramble"):
+    elif fmt in ("best_ball", "alt_shot", "scramble", "mixed"):
         await _render_teams(embed, t, pars, db_path,
                             include_in_progress=not final)
     elif fmt == "match":
@@ -431,15 +432,90 @@ def _best_ball_live(all_scores: list[list[int | None]], pars: list[int] | None
     return total, (total - pars_entered) if par_ok else None, len(bests)
 
 
+def _strokeplay_round_sum(pairs, rpars, include_in_progress: bool
+                          ) -> tuple[int, int | None, int, list[dict], bool]:
+    """One strokeplay round's team score: the sum of the members' own
+    card totals (GGA Teams, Cayden 2026-12-01).
+
+    ``pairs`` is [(member, latest card or None)] in team order.
+    Returns (total, to_par, thru, member_rows, partial). member_rows
+    carry each member's total/to_par/thru/status (a member with no
+    counted card has total None). ``partial`` is True when fewer than
+    all members contributed — the round shows as a partial sum, never
+    a crash. Pending (submitted, awaiting verification) cards and
+    missing cards contribute nothing; in-progress cards count only
+    with include_in_progress, like the shared-card path.
+    """
+    total = 0
+    pars_entered = 0
+    pars_complete = True
+    thru = 0
+    counted = 0
+    member_rows: list[dict] = []
+    for m, card in pairs:
+        row = {"discord_id": m["discord_id"],
+               "display_name": m["display_name"],
+               "total": None, "to_par": None, "thru": 0,
+               "status": "not_started"}
+        if card is not None:
+            if card["status"] == "verified":
+                try:
+                    scores = json.loads(card["holes_json"])
+                except (ValueError, TypeError):
+                    scores = None
+                if scores is not None:
+                    mt, mt_par, mthru = _partial_round_score(scores, rpars)
+                    total += mt
+                    if mt_par is not None:
+                        pars_entered += mt - mt_par
+                    else:
+                        pars_complete = False
+                    thru = max(thru, mthru)
+                    counted += 1
+                    row.update({"total": mt, "to_par": mt_par,
+                                "thru": mthru, "status": "verified"})
+            elif card["status"] == "in_progress":
+                try:
+                    scores = json.loads(card["holes_json"])
+                except (ValueError, TypeError):
+                    scores = None
+                if scores is not None and any(s is not None for s in scores):
+                    if include_in_progress:
+                        mt, mt_par, mthru = _partial_round_score(
+                            scores, rpars)
+                        total += mt
+                        if mt_par is not None:
+                            pars_entered += mt - mt_par
+                        else:
+                            pars_complete = False
+                        thru = max(thru, mthru)
+                        counted += 1
+                        row.update({"total": mt, "to_par": mt_par,
+                                    "thru": mthru, "status": "in_progress"})
+                    else:
+                        row["status"] = "in_progress"
+                else:
+                    row["status"] = "in_progress"
+            else:  # pending (submitted, awaiting verification)
+                row["status"] = "pending"
+        member_rows.append(row)
+    partial = counted < len(pairs)
+    to_par = (total - pars_entered) if pars_complete else None
+    return total, to_par, thru, member_rows, partial
+
+
 async def _team_rows(db_path: str, t: dict,
                      include_in_progress: bool = False
                      ) -> tuple[list[dict], list[str]]:
     """Ranked team rows (each includes team_id) plus scoreless team names.
 
     Round-aware: best_ball takes the per-hole best within each round, then
-    sums round totals; alt_shot/scramble sum each round's shared team card.
-    Rows carry total (aggregate), to_par, rounds_played, pending, and a
-    per-round "rounds" breakdown.
+    sums round totals; alt_shot/scramble sum each round's shared team card;
+    strokeplay (GGA Teams 'mixed' tournaments) sums each member's own card
+    total for the round. Rows carry total (aggregate), to_par, rounds_played,
+    pending, and a per-round "rounds" breakdown. A round's breakdown entry
+    carries its effective format and, for strokeplay rounds, a per-member
+    breakdown plus a partial flag when fewer than all members posted.
 
     With include_in_progress=True, in-progress (live hole-by-hole) cards
     join the board with partial totals and a "thru" count; rows carry
@@ -462,11 +538,60 @@ async def _team_rows(db_path: str, t: dict,
         pars_complete = True
         for r in rounds:
             rn = r["round_number"]
+            rfmt = db.effective_round_format(t, r)
+            rpars = pars_by_round.get(rn)
+            if rfmt == "strokeplay":
+                pairs = [(m, await db.get_latest_player_card(
+                    db_path, t["id"], m["discord_id"], rn))
+                    for m in members]
+                try:
+                    rt, rt_par, thru, member_rows, partial = (
+                        _strokeplay_round_sum(pairs, rpars,
+                                              include_in_progress))
+                except ValueError:
+                    mismatch = True
+                    break
+                counted = sum(1 for mr in member_rows
+                              if mr["total"] is not None)
+                if counted == 0:
+                    any_pending = any(
+                        mr["status"] in ("pending", "in_progress")
+                        for mr in member_rows)
+                    detail.append({
+                        "round_number": rn, "total": None,
+                        "to_par": None, "thru": 0,
+                        "status": "pending" if any_pending
+                        else "not_started",
+                        "format": rfmt, "member_scores": member_rows,
+                    })
+                    continue
+                if partial:
+                    has_pending = True
+                live_here = any(
+                    mr["status"] == "in_progress"
+                    and mr["total"] is not None for mr in member_rows)
+                if live_here:
+                    on_course = True
+                round_totals[rn] = rt
+                if rt_par is not None:
+                    pars_entered += rt - rt_par
+                else:
+                    pars_complete = False
+                detail.append({
+                    "round_number": rn, "total": rt, "to_par": rt_par,
+                    "thru": thru,
+                    "status": "in_progress" if live_here else "verified",
+                    "format": rfmt, "member_scores": member_rows,
+                    "partial": partial,
+                })
+                continue
             round_pending = False
-            if t["format"] in ("alt_shot", "scramble"):
-                # One shared team card per round (submitted under the team name).
-                cards = [await db.get_latest_team_card(db_path, t["id"],
-                                                       team["id"], rn)]
+            if rfmt in ("alt_shot", "scramble"):
+                # One shared team card per round (submitted under the team
+                # name). shared_only: a Mixed tournament's strokeplay
+                # rounds file per-member cards under the same team_id.
+                cards = [await db.get_latest_team_card(
+                    db_path, t["id"], team["id"], rn, shared_only=True)]
             else:
                 cards = [await db.get_latest_player_card(
                     db_path, t["id"], m["discord_id"], rn) for m in members]
@@ -498,11 +623,11 @@ async def _team_rows(db_path: str, t: dict,
                 detail.append({"round_number": rn, "total": None,
                                "to_par": None, "thru": 0,
                                "status": "pending" if round_pending
-                               else "not_started"})
+                               else "not_started",
+                               "format": rfmt})
                 continue
-            rpars = pars_by_round.get(rn)
             try:
-                if t["format"] == "best_ball":
+                if rfmt == "best_ball":
                     rt, rt_par, thru = _best_ball_live(
                         verified_scores + live_scores, rpars)
                 else:  # alt_shot / scramble: one shared team card
@@ -523,6 +648,7 @@ async def _team_rows(db_path: str, t: dict,
                 "round_number": rn, "total": rt, "to_par": rt_par,
                 "thru": thru,
                 "status": "in_progress" if counted_live else "verified",
+                "format": rfmt,
             })
         if mismatch:
             scoreless.append(f"{team['name']} (card mismatch)")
@@ -584,9 +710,18 @@ async def _render_teams(embed: discord.Embed, t: dict,
             if multi:
                 bits = []
                 for d in r["rounds"]:
+                    # The round's own to-par is authoritative: a strokeplay
+                    # round's total is the sum of three players' cards, so
+                    # recomputing it against one round's pars would be wrong.
+                    suffix = ""
+                    if d.get("to_par") is not None:
+                        tp = sl.format_to_par(d["to_par"])
+                        suffix = f" ({tp})" if tp else ""
+                    elif d.get("total") is not None:
+                        suffix = _total_suffix(d["total"], pars)
                     if d["status"] == "verified":
                         bits.append(f"R{d['round_number']} {d['total']}"
-                                    f"{_total_suffix(d['total'], pars)}")
+                                    f"{suffix}")
                     elif d["status"] == "in_progress":
                         bits.append(f"R{d['round_number']} {d['total']} "
                                     f"(thru {d['thru']}) ⛳")
@@ -674,16 +809,23 @@ async def get_leader(db_path: str, tournament_id: int) -> dict | None:
                          f"{_agg_suffix(c['total'], pars, c['rounds_played'])}",
             "sort_value": _leader_sort_str(fmt, c["total"]),
         }
-    if fmt in ("best_ball", "alt_shot", "scramble"):
+    if fmt in ("best_ball", "alt_shot", "scramble", "mixed"):
         rows, _ = await _team_rows(db_path, t)
         if not rows:
             return None
         r = rows[0]
+        # The row's own cumulative to-par is authoritative: a strokeplay
+        # round's total sums three players' cards, so recomputing it
+        # against one round's pars would be wrong.
+        if r["to_par"] is not None:
+            tp = sl.format_to_par(r["to_par"])
+            suffix = f" ({tp})" if tp else ""
+        else:
+            suffix = _agg_suffix(r["total"], pars, r["rounds_played"])
         return {
             "key": r["name"],
             "name": r["name"],
-            "scoreline": f"{r['total']}"
-                         f"{_agg_suffix(r['total'], pars, r['rounds_played'])}",
+            "scoreline": f"{r['total']}{suffix}",
             "sort_value": _leader_sort_str(fmt, r["total"]),
         }
     if fmt == "match":
@@ -738,7 +880,7 @@ async def final_standings_points(db_path: str, tournament_id: int) -> list[dict]
     if fmt == "stroke":
         ranked, _ = await _stroke_ranked(db_path, t, include_pending=False)
         award([(_rank_key(c), [c["player_discord_id"]]) for c in ranked])
-    elif fmt in ("best_ball", "alt_shot", "scramble"):
+    elif fmt in ("best_ball", "alt_shot", "scramble", "mixed"):
         team_rows, _ = await _team_rows(db_path, t)
         best: dict[str, tuple[int, int]] = {}
         prev = None

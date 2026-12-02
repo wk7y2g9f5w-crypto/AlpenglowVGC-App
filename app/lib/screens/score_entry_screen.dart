@@ -72,8 +72,14 @@ class _ScoreEntryScreenState extends State<ScoreEntryScreen> {
 
   bool get _isTeamMode => widget.teamId != null;
 
-  bool get _isSharedCard =>
-      const {'alt_shot', 'scramble'}.contains(widget.tournament.format);
+  /// Whether the card for the round being scored is one shared team
+  /// card (alt_shot/scramble — and a Mixed tournament's scramble
+  /// rounds) or one card per team member (best_ball, and a Mixed
+  /// tournament's strokeplay rounds). The round's effective format
+  /// decides, not the tournament's.
+  bool get _isSharedCard => const {'alt_shot', 'scramble'}.contains(
+      widget.tournament.roundFormat(_roundNumber) ??
+          widget.tournament.format);
 
   /// Joined-witness rule (Cayden 2026-10-17): on a witness-rule tee
   /// time played solo, the card waits for the joined witness to

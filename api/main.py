@@ -916,6 +916,8 @@ def _tournament_json(t: dict, registered: bool,
         "name": t["name"],
         "format": t["format"],
         "league": t.get("league"),
+        # Team scoring choice (GGA Teams only); None = no choice made.
+        "team_scoring": t.get("team_scoring"),
         "holes": t["holes"],
         "course": t["course"],
         "status": t["status"],
@@ -947,6 +949,9 @@ def _tournament_json(t: dict, registered: bool,
                 "wind_strength": r["wind_strength"],
                 "start_date": r.get("start_date"),
                 "end_date": r.get("end_date"),
+                # Effective per-round format: the round's own when set
+                # (Mixed tournaments), else the tournament's.
+                "format": r.get("format") or t["format"],
                 # Effective per-round course/pars (the round's own when
                 # set, else the tournament's) so clients never resolve
                 # the fallback themselves.
@@ -1035,6 +1040,20 @@ class TournamentUpdate(BaseModel):
     # unlinked from it first (its points there are removed) — the
     # endpoint reports the seasons it was counting toward afterwards.
     league: str | None = None
+    # Team scoring choice (GGA Teams only): changing it re-computes the
+    # leaderboard and, for completed tournaments, re-awards season
+    # points. None = leave it alone.
+    team_scoring: str | None = None
+
+    @field_validator("team_scoring")
+    @classmethod
+    def _known_team_scoring(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip().lower()
+        if v not in db.TEAM_SCORINGS:
+            raise ValueError(f"Unknown team scoring '{v}'")
+        return v
 
     @field_validator("name", "course")
     @classmethod
@@ -1077,7 +1096,8 @@ class TournamentUpdate(BaseModel):
         if all(
             v is None
             for v in (self.name, self.description, self.start_date,
-                      self.end_date, self.course, self.league)
+                      self.end_date, self.course, self.league,
+                      self.team_scoring)
         ):
             raise ValueError("nothing to change: pass at least one field")
         return self
@@ -1135,6 +1155,21 @@ class RoundCreate(BaseModel):
     # the course database in _validated_round (unknown → 422); when
     # omitted the round plays the tournament course.
     course: str | None = None
+    # Optional per-round format (GGA Teams, Cayden 2026-12-01): only
+    # 'mixed' tournaments carry one — 'scramble' (shared team card) or
+    # 'strokeplay' (each member plays their own card). None = the round
+    # inherits the tournament's format.
+    format: str | None = None
+
+    @field_validator("format")
+    @classmethod
+    def _known_round_format(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip().lower()
+        if v not in db.ROUND_FORMATS:
+            raise ValueError(f"Unknown round format '{v}'")
+        return v
 
     @field_validator("course")
     @classmethod
@@ -1175,6 +1210,10 @@ class TournamentCreate(BaseModel):
     name: str
     format: str  # validated against the bot's FORMAT ids below
     league: str  # required: protour | ggaccessible | gga_teams
+    # Team scoring choice (GGA Teams only, Cayden 2026-12-01): how the
+    # team's totals are produced. 'cumulative' is the only mode for now;
+    # required for multi-round and strokeplay events in the teams league.
+    team_scoring: str | None = None
     holes: int
     course: str
     start_date: str  # YYYY-MM-DD
@@ -1202,6 +1241,41 @@ class TournamentCreate(BaseModel):
                 raise ValueError("match play tournaments are single-round")
             if len(self.rounds) > 1 and self.holes != 18:
                 raise ValueError("multi-round tournaments are 18 holes per round")
+        # Mixed format (GGA Teams per-round formats): only the teams
+        # league, and every round must carry its own format.
+        if self.format == "mixed":
+            if self.league != "gga_teams":
+                raise ValueError(
+                    "Mixed format is only for the GGA Teams league")
+            if not self.rounds:
+                raise ValueError(
+                    "Mixed tournaments need per-round formats — pass rounds"
+                    " with a format ('scramble' or 'strokeplay') for each")
+            if any(r.format is None for r in self.rounds):
+                raise ValueError(
+                    "Every round of a Mixed tournament needs a format"
+                    " ('scramble' or 'strokeplay')")
+        elif self.rounds is not None and any(
+                r.format is not None for r in self.rounds):
+            raise ValueError("Per-round formats need the Mixed format")
+        # Team scoring (GGA Teams only, 'cumulative' the only mode for
+        # now): required when the event is multi-round or plays any
+        # strokeplay round — the events whose team totals are built up
+        # across rounds and members.
+        if self.team_scoring is not None and self.league != "gga_teams":
+            raise ValueError(
+                "Team scoring is only for the GGA Teams league")
+        needs_scoring = (
+            self.league == "gga_teams"
+            and (self.format == "mixed"
+                 or (self.rounds is not None and len(self.rounds) > 1)
+                 or (self.rounds is not None
+                     and any(r.format == "strokeplay" for r in self.rounds)))
+        )
+        if needs_scoring and self.team_scoring is None:
+            raise ValueError(
+                "Team scoring is required for multi-round and strokeplay"
+                " events in the GGA Teams league — pick 'cumulative'")
         return self
 
     @field_validator("name", "course")
@@ -1216,8 +1290,19 @@ class TournamentCreate(BaseModel):
     @classmethod
     def _known_format(cls, v: str) -> str:
         v = (v or "").strip()
-        if v not in ("stroke", "match", "best_ball", "alt_shot", "scramble"):
+        if v not in ("stroke", "match", "best_ball", "alt_shot",
+                     "scramble", "mixed"):
             raise ValueError(f"Unknown format '{v}'")
+        return v
+
+    @field_validator("team_scoring")
+    @classmethod
+    def _known_team_scoring(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip().lower()
+        if v not in db.TEAM_SCORINGS:
+            raise ValueError(f"Unknown team scoring '{v}'")
         return v
 
     @field_validator("league")
@@ -1641,6 +1726,9 @@ def _validated_round(r: "RoundCreate", body: "TournamentCreate") -> dict:
         "end_date": end_iso,
         "course": course,
         "pars": pars_csv,
+        # Per-round format (Mixed tournaments only — validated in the
+        # model; None = the round inherits the tournament's format).
+        "format": r.format,
     }
 
 
@@ -1691,6 +1779,29 @@ async def _validate_season_pick(season_id: int | None,
                                f"league — pick a {db.LEAGUE_LABELS[league]} season."},
         )
     return season
+
+
+async def _reaward_completed_points(t: dict) -> None:
+    """Re-award season points for a completed tournament after a change
+    that can move its ranking (a round's format, the team-scoring
+    choice). Corrections carry their consequences (Cayden 2026-10-18):
+    the recorded points follow the new ranking, exactly as when a
+    tournament moves between seasons. No-op for tournaments that
+    haven't completed.
+    """
+    if t["status"] != "completed":
+        return
+    for s in await db.get_seasons_for_tournament(DB_PATH, t["id"],
+                                                 status=None):
+        if s["status"] != "active":
+            continue
+        await db.delete_season_points(DB_PATH, s["id"], t["id"])
+        rows = await lr.final_standings_points(DB_PATH, t["id"])
+        await db.record_season_points(
+            DB_PATH, s["id"], t["id"],
+            [(r["player_discord_id"], r["position"], r["points"])
+             for r in rows],
+        )
 
 
 async def _apply_tournament_season(t: dict,
@@ -1782,6 +1893,7 @@ async def create_tournament(body: TournamentCreate, user: CrewUser) -> dict:
         wind_strength=body.wind_strength,
         green_speed=body.green_speed,
         league=body.league,
+        team_scoring=body.team_scoring,
         rounds=(
             [_validated_round(r, body) for r in body.rounds]
             if body.rounds
@@ -1837,7 +1949,7 @@ async def unregister(tournament_id: int, user: CurrentUser) -> dict:
 # --------------------------------------------------------------------------
 # Tournament teams (alt-shot / best ball / scramble)
 # --------------------------------------------------------------------------
-TEAM_FORMATS = ("best_ball", "alt_shot", "scramble")
+TEAM_FORMATS = ("best_ball", "alt_shot", "scramble", "mixed")
 
 
 def _require_team_format(t: dict) -> None:
@@ -1846,7 +1958,7 @@ def _require_team_format(t: dict) -> None:
             status_code=status.HTTP_409_CONFLICT,
             detail={
                 "code": "not_team_format",
-                "message": "Teams only apply to best ball / alternate shot / scramble tournaments.",
+                "message": "Teams only apply to best ball / alternate shot / scramble / mixed tournaments.",
             },
         )
 
@@ -1904,6 +2016,13 @@ class TeamCreate(BaseModel):
         p1 = (self.player_discord_id or "").strip()
         self.player_discord_id = p1 or None
         return self
+
+
+class TeamMemberAdd(BaseModel):
+    """Add one registered player to an existing team (GGA Teams squads
+    need a 3rd member — team creation only picks one partner)."""
+
+    player_discord_id: str
 
 
 @app.get("/api/tournaments/{tournament_id}/teams")
@@ -2022,6 +2141,53 @@ async def delete_team(tournament_id: int, team_id: int,
         )
     await db.delete_team(DB_PATH, team_id)
     return {"deleted": True}
+
+
+@app.post("/api/tournaments/{tournament_id}/teams/{team_id}/members")
+async def add_team_member(tournament_id: int, team_id: int,
+                          body: TeamMemberAdd, user: CurrentUser) -> dict:
+    """Add a registered player to a team. The team creator or an admin
+    may add; the per-format cap applies (mixed: exactly 3, alt-shot: 2,
+    best ball / scramble: 4). The team name stays as formed."""
+    t = await _tournament_or_404(tournament_id)
+    _require_team_format(t)
+    team = await db.get_team(DB_PATH, team_id)
+    if team is None or team["tournament_id"] != t["id"]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "team_not_found"},
+        )
+    me = user["discord_id"]
+    is_admin = await fetch_admin_status(me)
+    if team["created_by"] != me and not is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "not_team_creator"},
+        )
+    pid = body.player_discord_id.strip()
+    if not await db.is_registered(DB_PATH, t["id"], pid):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "player_not_registered",
+                    "message": "Only registered players can join a team."},
+        )
+    members = await db.get_team_members(DB_PATH, team_id)
+    if any(m["discord_id"] == pid for m in members):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "already_on_team",
+                    "message": "That player is already on this team."},
+        )
+    cap = (3 if t.get("format") == "mixed"
+           else 2 if t.get("format") == "alt_shot" else 4)
+    if len(members) >= cap:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "team_full",
+                    "message": f"This team is full ({cap})."},
+        )
+    await db.add_team_member(DB_PATH, team_id, pid)
+    return await _team_json(await db.get_team(DB_PATH, team_id))
 
 
 @app.get("/api/tournaments/{tournament_id}/players")
@@ -2800,8 +2966,22 @@ async def edit_tournament(
                 await db.delete_season_points(DB_PATH, s["id"], t["id"])
                 await db.remove_tournament_from_season(
                     DB_PATH, s["id"], t["id"])
-    changed = await db.update_tournament(
-        DB_PATH, t["id"],
+    # Team scoring (GGA Teams only): validate against the effective
+    # league, and clear it when the tournament leaves the teams league
+    # (a ProTour/GGAccessible tournament carries no scoring choice).
+    effective_league = patch.league or t.get("league")
+    if patch.team_scoring is not None and effective_league != "gga_teams":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "team_scoring_league",
+                    "message": "Team scoring is only for the GGA Teams league."},
+        )
+    scoring_changed = (patch.team_scoring is not None
+                       and patch.team_scoring != t.get("team_scoring"))
+    clear_scoring = (patch.league is not None
+                     and patch.league != "gga_teams"
+                     and t.get("team_scoring") is not None)
+    update_kwargs: dict = dict(
         name=patch.name,
         description=patch.description,
         start_date=patch.start_date,
@@ -2809,7 +2989,16 @@ async def edit_tournament(
         course=patch.course,
         league=patch.league,
     )
+    if patch.team_scoring is not None:
+        update_kwargs["team_scoring"] = patch.team_scoring
+    elif clear_scoring:
+        update_kwargs["team_scoring"] = None
+    changed = await db.update_tournament(DB_PATH, t["id"], **update_kwargs)
     t = await db.get_tournament(DB_PATH, t["id"])
+    if scoring_changed or clear_scoring:
+        # A scoring-choice change can move the ranking — completed
+        # tournaments' points follow it.
+        await _reaward_completed_points(t)
     rounds = await db.list_rounds(DB_PATH, t["id"])
     seasons = await db.get_seasons_for_tournament(
         DB_PATH, t["id"], status=None)
@@ -2830,6 +3019,22 @@ class RoundUpdate(BaseModel):
     # re-filled from the new course. Changing it after scores exist is
     # allowed — gross scores stand, pars/to-par follow the new course.
     course: str | None = None
+    # Per-round format (GGA Teams, Cayden 2026-12-01): only Mixed
+    # tournaments carry one — 'scramble' (shared team card) or
+    # 'strokeplay' (each member plays their own card). Changing it
+    # re-computes the leaderboard (and, for completed tournaments,
+    # re-awards season points).
+    format: str | None = None
+
+    @field_validator("format")
+    @classmethod
+    def _known_round_format(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip().lower()
+        if v not in db.ROUND_FORMATS:
+            raise ValueError(f"Unknown round format '{v}'")
+        return v
 
     @field_validator("course")
     @classmethod
@@ -2883,6 +3088,16 @@ async def update_round(
             )
         course = patch.course
         pars_csv = ",".join(str(p) for p in auto)
+    if patch.format is not None and t["format"] != "mixed":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "round_format_needs_mixed",
+                    "message": "Per-round formats are only for Mixed"
+                               " tournaments — this one plays one format"
+                               " for every round."},
+        )
+    format_changed = (patch.format is not None
+                      and patch.format != rnd.get("format"))
     rnd = await db.update_round(
         DB_PATH, t["id"], round_number,
         tee_position=patch.tee_position,
@@ -2890,7 +3105,12 @@ async def update_round(
         wind_strength=patch.wind_strength,
         start_date=start_iso, end_date=end_iso,
         course=course, pars=pars_csv,
+        format=patch.format,
     )
+    if format_changed:
+        # A round's format moves the team ranking — completed
+        # tournaments' points follow it.
+        await _reaward_completed_points(t)
     rounds = await db.list_rounds(DB_PATH, t["id"])
     return _tournament_json(t, registered=False, rounds=rounds)
 
@@ -3563,9 +3783,18 @@ async def put_scorecard(
     tt, t = await _tee_time_or_404(tee_time_id)
     fmt = t.get("format")
     is_team_format = fmt in TEAM_FORMATS
-    # Shared team card (alt_shot/scramble) is filed under the team only;
-    # best_ball files one card per member (player + team).
-    shared_card = fmt in ("alt_shot", "scramble")
+    # The round's effective format decides shared vs per-member cards:
+    # a Mixed tournament's scramble rounds share one team card, its
+    # strokeplay rounds score one card per team member (like best_ball).
+    # The round is resolved up front — every gate below needs it.
+    rnd = await db.get_round(DB_PATH, t["id"], body.round_number)
+    if rnd is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Round {body.round_number} does not exist for this tournament.",
+        )
+    round_fmt = db.effective_round_format(t, rnd)
+    shared_card = round_fmt in ("alt_shot", "scramble")
     team = None
     team_members: list[dict] = []
     if is_team_format:
@@ -3582,11 +3811,22 @@ async def put_scorecard(
                 detail={"code": "team_not_found"},
             )
         team_members = await db.get_team_members(DB_PATH, team["id"])
-        if fmt == "best_ball" and not body.player_discord_id:
+        if not shared_card and not body.player_discord_id:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail={"code": "player_required",
-                        "message": "Best ball scores one card per team member."},
+                        "message": ("Best ball scores one card per team member."
+                                    if round_fmt == "best_ball"
+                                    else "Strokeplay rounds score one card"
+                                         " per team member.")},
+            )
+        # GGA Teams mixed tournaments: squads are exactly 3 players.
+        if fmt == "mixed" and len(team_members) != 3:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={"code": "team_size",
+                        "message": f"GGA Teams squads are exactly 3 players"
+                                   f" ({team['name']} has {len(team_members)})."},
             )
     elif not body.player_discord_id:
         raise HTTPException(
@@ -3657,13 +3897,6 @@ async def put_scorecard(
                 "message": "Every hole needs a score before the card can be submitted.",
             },
         )
-    # Gate 3b: the round must exist on this tournament.
-    rnd = await db.get_round(DB_PATH, t["id"], body.round_number)
-    if rnd is None:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Round {body.round_number} does not exist for this tournament.",
-        )
     # Gate 3c: the round's window must have opened — nobody plays a round
     # that hasn't started yet.
     if not sl.round_has_started(rnd.get("start_date")):
@@ -3703,11 +3936,11 @@ async def put_scorecard(
     # Gate 3e: one scorecard per round per member — a card already submitted
     # for this round in another tee time blocks a second one. Shared team
     # formats check the team's card (a player may still card with their
-    # other teams, up to 3 per round); best_ball checks the member's own
-    # card under that team.
+    # other teams, up to 3 per round); per-member rounds (best_ball,
+    # strokeplay) check the member's own card under that team.
     round_card = None
     round_card_owner = "player"
-    if fmt == "best_ball":
+    if is_team_format and not shared_card:
         bb_card = await db.find_scorecard(
             DB_PATH, t["id"], player_discord_id=body.player_discord_id,
             team_id=team["id"], round_number=body.round_number,
@@ -3719,7 +3952,8 @@ async def put_scorecard(
                                              if label_tt else "another tee time")}
     elif is_team_format:
         round_card = await db.find_team_round_card(
-            DB_PATH, t["id"], team["id"], body.round_number
+            DB_PATH, t["id"], team["id"], body.round_number,
+            shared_only=True,
         )
         round_card_owner = "team"
     else:
@@ -3794,7 +4028,7 @@ async def put_scorecard(
     # first submission, stays open to tee-time members.
     if shared_card:
         card_pid, card_tid = None, team["id"]
-    elif fmt == "best_ball":
+    elif is_team_format:
         card_pid, card_tid = body.player_discord_id, team["id"]
     else:
         card_pid, card_tid = body.player_discord_id, None
@@ -5579,6 +5813,9 @@ async def leaderboard(tournament_id: int, user: CurrentUser) -> dict:
                 "wind_strength": r["wind_strength"],
                 "start_date": r.get("start_date"),
                 "end_date": r.get("end_date"),
+                # Effective per-round format: the round's own when set
+                # (Mixed tournaments), else the tournament's.
+                "format": r.get("format") or t["format"],
                 # Effective per-round course/pars, same resolution as
                 # the tournament JSON.
                 "course": r.get("course") or t["course"],
@@ -5658,7 +5895,7 @@ async def leaderboard(tournament_id: int, user: CurrentUser) -> dict:
                 for d in dnf
             ],
         }
-    if fmt in ("best_ball", "alt_shot", "scramble"):
+    if fmt in ("best_ball", "alt_shot", "scramble", "mixed"):
         # Same ranking the bot uses (lr._team_rows aggregates per round,
         # then sums; to_par is the cumulative value). Live in-progress
         # cards are included so the board moves hole by hole.

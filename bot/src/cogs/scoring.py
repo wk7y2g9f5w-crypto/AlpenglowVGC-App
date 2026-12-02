@@ -28,9 +28,10 @@ from src.cogs.common import (
     viewer_tee_time_when,
 )
 
-TEAM_FORMATS = ("best_ball", "alt_shot", "scramble")
+TEAM_FORMATS = ("best_ball", "alt_shot", "scramble", "mixed")
 # Formats where the team submits ONE shared scorecard (vs. best ball, which
-# aggregates each member's individual card).
+# aggregates each member's individual card). A Mixed tournament's scramble
+# rounds share a card; its strokeplay rounds score one card per member.
 SHARED_CARD_FORMATS = ("alt_shot", "scramble")
 
 
@@ -165,14 +166,28 @@ class ScoreEntryView(discord.ui.View):
         self._build_items()
 
     # ------------------------------ live entry ------------------------------
+    def _round_format(self) -> str:
+        """Effective format for the round being scored.
+
+        A Mixed tournament plays each round as scramble (shared team
+        card) or strokeplay (one card per member) — the round decides,
+        not the tournament.
+        """
+        rnd = next((r for r in self.rounds
+                    if r.get("round_number") == self.round_number), None)
+        if rnd is None:
+            return self.t["format"]
+        return db.effective_round_format(self.t, rnd)
+
     def _card_ids(self) -> tuple[str | None, str | None]:
         """(player_id, team_id) identifying the card being entered.
 
-        Mirrors _save_scorecard: shared formats (alt_shot/scramble) file the
-        card under the team; best_ball files one card per member (player +
-        team); stroke files under the player.
+        Mirrors _save_scorecard: shared rounds (alt_shot/scramble, and a
+        Mixed tournament's scramble rounds) file the card under the team;
+        best_ball and a Mixed tournament's strokeplay rounds file one card
+        per member (player + team); stroke files under the player.
         """
-        pid = (None if self.t["format"] in SHARED_CARD_FORMATS
+        pid = (None if self._round_format() in SHARED_CARD_FORMATS
                else self.card_owner_id)
         return pid, self.team_id
 
@@ -593,7 +608,7 @@ class ScoreEntryView(discord.ui.View):
             # Crew-only edit rule, checked up front so a re-submit attempt
             # gets the refusal instead of a confirm dialog. Mirrors the
             # player/team resolution in _save_scorecard below.
-            owner_id = (None if self.t["format"] in SHARED_CARD_FORMATS
+            owner_id = (None if self._round_format() in SHARED_CARD_FORMATS
                         else self.card_owner_id)
             existing = await db.find_scorecard(
                 self.db_path, self.t["id"],
@@ -777,9 +792,19 @@ async def _save_scorecard(bot: commands.Bot, interaction: discord.Interaction,
                 ephemeral=True,
             )
             return
+        if t["format"] == "mixed" and len(members) != 3:
+            await interaction.followup.send(
+                f"❌ GGA Teams squads need exactly 3 players "
+                f"({team['name']} has {len(members)}).",
+                ephemeral=True,
+            )
+            return
         team_id = team["id"]
         team_name = team["name"]
-        if t["format"] in SHARED_CARD_FORMATS:
+        # Shared vs per-member is decided by the ROUND's effective format:
+        # a Mixed tournament's scramble rounds share one team card, its
+        # strokeplay rounds score one card per member.
+        if db.effective_round_format(t, rnd) in SHARED_CARD_FORMATS:
             card_player_id = None  # one shared team card
 
     # Verification: 2+ players in the tee time = partners present.
@@ -807,9 +832,21 @@ async def _save_scorecard(bot: commands.Bot, interaction: discord.Interaction,
     # this (admin override after the fact).
     if round_number > 1:
         owner_for_gate = card_player_id or submitter_id
-        if not await db.has_completed_round_card(
+        prev_ok = await db.has_completed_round_card(
             db_path, t["id"], owner_for_gate, round_number - 1
-        ):
+        )
+        if not prev_ok and team_id is not None:
+            # A shared card for the previous round covers every team
+            # member — a Mixed tournament's scramble round, or a
+            # shared-format round. Without this, nobody could submit
+            # the strokeplay round that follows a scramble round.
+            prev_rnd = await db.get_round(db_path, t["id"], round_number - 1)
+            prev_fmt = (db.effective_round_format(t, prev_rnd)
+                        if prev_rnd else t["format"])
+            if prev_fmt in SHARED_CARD_FORMATS:
+                prev_ok = await db.has_completed_round_team_card(
+                    db_path, t["id"], team_id, round_number - 1)
+        if not prev_ok:
             if not await is_crew(interaction):
                 await interaction.followup.send(
                     f"❌ Round {round_number - 1} must be submitted before "
@@ -1219,13 +1256,25 @@ class Scoring(commands.Cog):
         tid = str(target.id)
         removed = await db.delete_player_cards(self.bot.db_path, t["id"], tid)
         team_note = ""
-        if t["format"] in SHARED_CARD_FORMATS:
-            # The shared team card can't survive a DQ'd member.
-            for team in await db.get_player_teams(self.bot.db_path, t["id"], tid):
-                card = await db.get_latest_team_card(self.bot.db_path, t["id"], team["id"])
-                if card:
-                    await db.delete_scorecard(self.bot.db_path, card["id"])
-                    team_note = f" Team **{team['name']}**'s card was also removed."
+        if t["format"] in SHARED_CARD_FORMATS or t["format"] == "mixed":
+            # The shared team card can't survive a DQ'd member — remove
+            # it for every shared round (all rounds for alt_shot/
+            # scramble; only the scramble rounds of a Mixed tournament).
+            # A Mixed tournament's strokeplay rounds score per member,
+            # so those cards are untouched.
+            teams = await db.get_player_teams(self.bot.db_path, t["id"], tid)
+            for rnd in await db.list_rounds(self.bot.db_path, t["id"]):
+                if (db.effective_round_format(t, rnd)
+                        not in SHARED_CARD_FORMATS):
+                    continue
+                for team in teams:
+                    card = await db.get_latest_team_card(
+                        self.bot.db_path, t["id"], team["id"],
+                        round_number=rnd["round_number"], shared_only=True)
+                    if card:
+                        await db.delete_scorecard(self.bot.db_path, card["id"])
+                        team_note = (f" Team **{team['name']}**'s card was"
+                                     " also removed.")
         await db.unregister_player(self.bot.db_path, t["id"], tid)
         tt = await db.get_player_tee_time(self.bot.db_path, t["id"], tid)
         if tt:
@@ -1253,7 +1302,7 @@ class Scoring(commands.Cog):
         if t["format"] not in TEAM_FORMATS:
             await interaction.response.send_message(
                 f"❌ **{t['name']}** is {t['format']} — teams only apply to "
-                "best ball / alternate shot / scramble.",
+                "best ball / alternate shot / scramble / mixed.",
                 ephemeral=True,
             )
             return
@@ -1270,7 +1319,12 @@ class Scoring(commands.Cog):
         team_id = await db.create_team(self.bot.db_path, t["id"], name,
                                        str(interaction.user.id))
         await db.add_team_member(self.bot.db_path, team_id, str(interaction.user.id))
-        need = "exactly 2" if t["format"] == "alt_shot" else "2-4"
+        if t["format"] == "alt_shot":
+            need = "exactly 2"
+        elif t["format"] == "mixed":
+            need = "exactly 3"
+        else:
+            need = "2-4"
         await interaction.response.send_message(
             f"✅ Team **{name}** created (you're in). Add teammates with "
             f"`/team add` — {t['format']} needs {need} players.",
@@ -1306,7 +1360,8 @@ class Scoring(commands.Cog):
             )
             return
         members = await db.get_team_members(self.bot.db_path, team["id"])
-        cap = 2 if t["format"] == "alt_shot" else 4
+        # GGA Teams squads are exactly 3; alt-shot pairs exactly 2.
+        cap = 3 if t["format"] == "mixed" else 2 if t["format"] == "alt_shot" else 4
         if len(members) >= cap:
             await interaction.response.send_message(
                 f"❌ Team **{team['name']}** is full ({cap}).", ephemeral=True

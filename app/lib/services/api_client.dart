@@ -198,6 +198,10 @@ class ApiClient {
     String? description,
     List<Map<String, String>>? rounds,
     int? seasonId,
+    // Team-scoring choice for GGA Teams events ('cumulative'); the
+    // per-round formats ride in the rounds payload (each round map may
+    // carry a 'format' key for Mixed tournaments).
+    String? teamScoring,
   }) async {
     final payload = <String, dynamic>{
       'name': name,
@@ -214,6 +218,7 @@ class ApiClient {
       if (description != null && description.isNotEmpty)
         'description': description,
       if (seasonId != null) 'season_id': seasonId,
+      if (teamScoring != null) 'team_scoring': teamScoring,
     };
     if (rounds != null) payload['rounds'] = rounds;
     final body = await _post('/api/tournaments', payload);
@@ -329,6 +334,17 @@ class ApiClient {
 
   Future<void> deleteTeam(String tournamentId, int teamId) async {
     await _delete('/api/tournaments/$tournamentId/teams/$teamId');
+  }
+
+  /// Add a registered player to a team (GGA Teams squads need a 3rd
+  /// member — team creation only picks one partner). The team creator
+  /// or an admin may add; the server enforces the per-format cap.
+  Future<Map<String, dynamic>> addTeamMember(
+      String tournamentId, int teamId, String playerDiscordId) async {
+    final body = await _post(
+        '/api/tournaments/$tournamentId/teams/$teamId/members',
+        {'player_discord_id': playerDiscordId});
+    return (body as Map<String, dynamic>?) ?? {};
   }
 
   /// Edit a tee time (creator or crew). Only include keys that changed:

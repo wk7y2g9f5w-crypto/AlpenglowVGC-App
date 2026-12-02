@@ -38,6 +38,10 @@ class _RoundSettings {
   // follows it until the user picks a different one for this round.
   String? courseName;
   bool courseCustom = false;
+  // Per-round scoring format (Mixed tournaments): 'scramble' = the team
+  // shares one card; 'strokeplay' = each member plays their own card
+  // and the round's team score is the sum.
+  String format = 'scramble';
   _RoundSettings(
       {this.tee = 'middle',
       this.pin = 'white',
@@ -62,6 +66,9 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
 
   String _league = 'protour';
   String _format = 'stroke';
+  // Team-scoring choice for GGA Teams events ('cumulative' is the only
+  // mode for now); sent only when the event needs it.
+  String _teamScoring = 'cumulative';
   int _holes = 18;
   GolfCourse? _course;
   DateTime? _startDate;
@@ -82,7 +89,13 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
     'best_ball': 'Best ball',
     'alt_shot': 'Alternate shot',
     'scramble': 'Scramble',
+    'mixed': 'Mixed (per-round)',
   };
+
+  /// True when this event needs a team-scoring choice — mirrors the
+  /// API rule: GGA Teams + (Mixed format or multi-round).
+  bool get _needsTeamScoring =>
+      _league == 'gga_teams' && (_format == 'mixed' || _numRounds > 1);
   static const _tees = {'front': 'Front', 'middle': 'Middle', 'back': 'Back'};
   static const _pins = {'black': 'Black', 'white': 'White', 'red': 'Red'};
   static const _winds = {'low': 'Low', 'moderate': 'Moderate', 'severe': 'Severe'};
@@ -323,6 +336,8 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
                 'tee_position': _roundSettings[i].tee,
                 'pin_position': _roundSettings[i].pin,
                 'wind_strength': _roundSettings[i].wind,
+                // Mixed tournaments carry a format per round.
+                if (_format == 'mixed') 'format': _roundSettings[i].format,
                 // Always send the round's course: rounds the user
                 // didn't customize carry the tournament course.
                 'course':
@@ -348,6 +363,7 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
             _descCtrl.text.trim().isEmpty ? null : _descCtrl.text.trim(),
         rounds: rounds,
         seasonId: _seasonId,
+        teamScoring: _needsTeamScoring ? _teamScoring : null,
       );
       if (mounted) {
         showSnack(context, 'Tournament created.');
@@ -426,6 +442,11 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
               },
             ),
             const SizedBox(height: 8),
+            if (_format == 'mixed') ...[
+              field('Format', rs.format, roundFormatLabels,
+                  (v) => rs.format = v),
+              const SizedBox(height: 8),
+            ],
             Row(
               children: [
                 Expanded(
@@ -511,23 +532,79 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
                       setState(() {
                         _league = v;
                         _applyLeague();
+                        // Mixed format and team scoring only exist in
+                        // the GGA Teams league — leaving it resets both.
+                        if (_league != 'gga_teams' && _format == 'mixed') {
+                          _format = 'stroke';
+                        }
                       });
                     },
                   ),
                   const SizedBox(height: 12),
                   DropdownButtonFormField<String>(
+                    // Keyed on the league: leaving GGA Teams resets
+                    // Mixed back to Stroke play, and the field must
+                    // show the new value (initialValue alone won't).
+                    key: ValueKey('format-$_league'),
                     initialValue: _format,
                     decoration: const InputDecoration(
                       labelText: 'Format',
                       border: OutlineInputBorder(),
                     ),
                     items: _formats.entries
+                        .where((e) =>
+                            e.key != 'mixed' || _league == 'gga_teams')
                         .map((e) => DropdownMenuItem(
                             value: e.key, child: Text(e.value)))
                         .toList(),
                     onChanged: (v) =>
                         _setFormat(v ?? 'stroke'),
                   ),
+                  if (_needsTeamScoring) ...[
+                    const SizedBox(height: 12),
+                    DropdownButtonFormField<String>(
+                      initialValue: _teamScoring,
+                      decoration: const InputDecoration(
+                        labelText: 'Team scoring',
+                        border: OutlineInputBorder(),
+                        helperText:
+                            'How the round scores combine into the team total',
+                      ),
+                      items: teamScoringCodes
+                          .map((code) => DropdownMenuItem(
+                              value: code,
+                              child: Text(teamScoringLabels[code]!)))
+                          .toList(),
+                      onChanged: (v) {
+                        if (v != null) {
+                          setState(() => _teamScoring = v);
+                        }
+                      },
+                    ),
+                  ],
+                  if (_format == 'mixed' && _numRounds == 1) ...[
+                    const SizedBox(height: 12),
+                    DropdownButtonFormField<String>(
+                      initialValue: _roundSettings.first.format,
+                      decoration: const InputDecoration(
+                        labelText: 'Round 1 format',
+                        border: OutlineInputBorder(),
+                        helperText:
+                            'Scramble shares one team card; Strokeplay sums '
+                            'each member\'s own card',
+                      ),
+                      items: roundFormatCodes
+                          .map((code) => DropdownMenuItem(
+                              value: code,
+                              child: Text(roundFormatLabels[code]!)))
+                          .toList(),
+                      onChanged: (v) {
+                        if (v != null) {
+                          setState(() => _roundSettings.first.format = v);
+                        }
+                      },
+                    ),
+                  ],
                   const SizedBox(height: 12),
                   SeasonPicker(
                     activeSeasons: _activeSeasons,
@@ -651,6 +728,12 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
                       'Green speed applies to all rounds.',
                       style: TextStyle(color: Colors.grey, fontSize: 12),
                     ),
+                    if (_format == 'mixed')
+                      const Text(
+                        'Pick each round\'s format below — Scramble shares '
+                        'one team card, Strokeplay sums each member\'s own card.',
+                        style: TextStyle(color: Colors.grey, fontSize: 12),
+                      ),
                     const SizedBox(height: 8),
                     for (var i = 0; i < _numRounds; i++) _roundCard(i),
                   ],
