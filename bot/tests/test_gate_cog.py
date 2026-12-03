@@ -417,6 +417,10 @@ class TestGateModalPayload(unittest.IsolatedAsyncioTestCase):
         select = payload["components"][3]["component"]
         self.assertEqual(select["min_values"], 0)
         self.assertEqual(select["max_values"], 1)
+        # The select is skippable (the typed box is the alternative) —
+        # required must be False, or Discord rejects the modal: the
+        # form-v2 modal never opened with required=true + min_values=0.
+        self.assertFalse(select["required"])
         self.assertEqual(
             [o["value"] for o in select["options"]],
             [value for value, _label in gc.GATE_TIMEZONE_OPTIONS])

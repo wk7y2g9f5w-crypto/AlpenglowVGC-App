@@ -21,6 +21,7 @@ whenever someone verifies and every 15 minutes.
 """
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
+import logging
 
 import aiohttp
 import discord
@@ -32,6 +33,8 @@ from src import gate_config as gc
 from src import golfplus
 from src.cogs import common
 from src.cogs.profile import MAX_HANDLE_LEN, clean_handle
+
+log = logging.getLogger(__name__)
 
 
 def status_message(status: str, name: str) -> str:
@@ -421,6 +424,11 @@ class GateModal(discord.ui.Modal, title="Verify your Golf+ account"):
             placeholder="Pick your timezone…",
             min_values=0,
             max_values=1,
+            # required=False is what makes the select skippable — without
+            # it the payload says required=true with min_values=0, which
+            # Discord rejects, and the button times out (Cayden, 2026-12-03:
+            # the form-v2 modal never opened until this was set).
+            required=False,
             options=[
                 discord.SelectOption(label=label, value=value)
                 for value, label in gc.GATE_TIMEZONE_OPTIONS
@@ -467,6 +475,10 @@ class GateButton(discord.ui.Button):
         try:
             await interaction.response.send_modal(GateModal())
         except Exception:
+            # Log the real error — Discord's rejection reason (e.g. an
+            # invalid modal field) only shows up here; without this the
+            # button just times out with nothing in the logs.
+            log.exception("Gate modal failed to open")
             # If the modal can't open, say so instead of timing out
             # silently — the member can retry, and the failure is visible.
             try:
