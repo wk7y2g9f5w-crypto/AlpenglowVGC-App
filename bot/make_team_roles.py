@@ -75,17 +75,31 @@ class ApiError(Exception):
         self.method, self.path, self.code, self.body = method, path, code, body
 
 
-def api(method, path, body=None):
+def api(method, path, body=None, _retries=2):
     req = urllib.request.Request(
         API + path, method=method,
         data=json.dumps(body).encode() if body is not None else None,
         headers={"Authorization": "Bot " + load_token(),
-                 "Content-Type": "application/json"})
+                 "Content-Type": "application/json",
+                 # urllib's default User-Agent ("Python-urllib/...") gets
+                 # blocked by Cloudflare (403, error 1010) — the sibling
+                 # scripts set a custom one for the same reason.
+                 "User-Agent": "AlpenglowVC-team-roles/1.0 "
+                               "(discord bot team roles)"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.loads(r.read().decode() or "{}")
     except urllib.error.HTTPError as e:
-        raise ApiError(method, path, e.code, e.read().decode()[:500])
+        body = e.read().decode()[:400]
+        if e.code == 429 and _retries > 0:
+            try:
+                wait = float(json.loads(body).get("retry_after", 1)) + 0.25
+            except Exception:
+                wait = 2.0
+            print(f"  rate-limited, waiting {wait:.1f}s and retrying {method} {path}")
+            time.sleep(wait)
+            return api(method, path, body, _retries - 1)
+        raise ApiError(method, path, e.code, body)
 
 
 def desired_overwrites(guild_id, team_role_id, bot_role_ids):
