@@ -10,7 +10,8 @@ His decisions (read-back answers, 2026-12-02 19:11 MST):
   named).
 - #new-members is verified-only (not one of the 3 open channels).
 - Every verified member gets the Teams role, plus Pro and/or Accessible
-  for the tour(s) they picked. Once verified, a member keeps their roles.
+  by handicap (2026-12-03: 5 or better gets both, anything else gets
+  Accessible). Once verified, a member keeps their roles.
 
 Decisions are one of:
 - "open"   — no overwrite; everyone can see it.
@@ -23,14 +24,121 @@ Decisions are one of:
 The bot's own roles always get an explicit View Channel allow wherever an
 overwrite is written, so the bot never locks itself out.
 """
+
+import difflib
+
+
 # Roles the gate hands out (already in the server, made by Cayden —
 # verified live 2026-12-02: ProTour, Accessible, Teams at position 1).
 GATE_ROLE_NAMES = ("ProTour", "Accessible", "Teams")
 
 # Tour values from the setup form -> role name and display label.
-TOUR_VALUES = ("protour", "ggaccessible")
 TOUR_ROLE = {"protour": "ProTour", "ggaccessible": "Accessible"}
 TOUR_LABEL = {"protour": "ProTour", "ggaccessible": "GGAccessible"}
+
+# Handicap bar for ProTour (Cayden, 2026-12-03): a 5 handicap or
+# better gets both tours. Handicaps here are the Golf+ API's stored
+# values — plus-handicaps come back negative (Alumec's +5.9 is -5.9),
+# so "5 or better" is simply stored <= 5: -5.9, 0, +5 all qualify,
+# +6 and up get Accessible only. No handicap on file also gets
+# Accessible only (the better tour can't be proven).
+PROTOUR_MAX_HANDICAP = 5
+
+
+def tours_for_handicap(handicap) -> list[str]:
+    """Tours a verified member is placed in from their Pro handicap."""
+    if handicap is not None and handicap <= PROTOUR_MAX_HANDICAP:
+        return ["protour", "ggaccessible"]
+    return ["ggaccessible"]
+
+
+# Timezones for the gate form (Cayden, 2026-12-03). The dropdown shows
+# the common ones; the optional "other timezone" box is resolved
+# against the full candidate list below (same list as the companion
+# app's commonTimezones, plus UTC). A Discord select caps at 25
+# options, so the dropdown is a subset of the candidates.
+GATE_TIMEZONE_OPTIONS = [
+    ("America/Denver", "Mountain Time (Denver)"),
+    ("America/Phoenix", "Arizona (Phoenix, no DST)"),
+    ("America/Chicago", "Central Time (Chicago)"),
+    ("America/New_York", "Eastern Time (New York)"),
+    ("America/Los_Angeles", "Pacific Time (Los Angeles)"),
+    ("America/Anchorage", "Alaska Time (Anchorage)"),
+    ("Pacific/Honolulu", "Hawaii Time (Honolulu)"),
+    ("America/Toronto", "Eastern Time (Toronto)"),
+    ("America/Vancouver", "Pacific Time (Vancouver)"),
+    ("America/Mexico_City", "Central Time (Mexico City)"),
+    ("Europe/London", "London (GMT/BST)"),
+    ("Europe/Paris", "Paris (CET)"),
+    ("Europe/Berlin", "Berlin (CET)"),
+    ("Asia/Tokyo", "Tokyo (JST)"),
+    ("Australia/Sydney", "Sydney (AEST)"),
+    ("Pacific/Auckland", "Auckland (NZST)"),
+    ("UTC", "UTC"),
+]
+TIMEZONE_CANDIDATES = [
+    "America/Denver", "America/Phoenix", "America/Chicago",
+    "America/New_York", "America/Los_Angeles", "America/Anchorage",
+    "Pacific/Honolulu", "America/Toronto", "America/Vancouver",
+    "America/Mexico_City", "America/Sao_Paulo", "Europe/London",
+    "Europe/Paris", "Europe/Berlin", "Europe/Amsterdam",
+    "Europe/Madrid", "Europe/Rome", "Europe/Stockholm",
+    "Europe/Athens", "Europe/Moscow", "Africa/Cairo", "Asia/Dubai",
+    "Asia/Karachi", "Asia/Kolkata", "Asia/Bangkok", "Asia/Singapore",
+    "Asia/Tokyo", "Asia/Seoul", "Asia/Shanghai", "Australia/Sydney",
+    "Australia/Melbourne", "Pacific/Auckland", "UTC",
+]
+TIMEZONE_ALIASES = {
+    "est": "America/New_York", "edt": "America/New_York",
+    "cst": "America/Chicago", "cdt": "America/Chicago",
+    "mst": "America/Denver", "mdt": "America/Denver",
+    "pst": "America/Los_Angeles", "pdt": "America/Los_Angeles",
+    "akst": "America/Anchorage", "akdt": "America/Anchorage",
+    "hst": "Pacific/Honolulu",
+    "gmt": "UTC", "utc": "UTC",
+    "bst": "Europe/London",
+    "cet": "Europe/Paris", "cest": "Europe/Paris",
+    "jst": "Asia/Tokyo",
+    "aest": "Australia/Sydney",
+    "ist": "Asia/Kolkata",
+    "nzst": "Pacific/Auckland",
+    "uk": "Europe/London", "england": "Europe/London",
+    "nyc": "America/New_York", "ny": "America/New_York",
+    "la": "America/Los_Angeles",
+}
+
+
+def _norm_zone(text: str) -> str:
+    return " ".join(
+        text.strip().lower()
+        .replace("_", " ").replace("-", " ").replace("/", " ").split())
+
+
+def resolve_timezone(text) -> str | None:
+    """Best-guess IANA timezone for free text, or None.
+
+    Exact IANA names, common abbreviations, city names, then a
+    typo-tolerant close match against the known zones. Pure function.
+    """
+    if not text or not text.strip():
+        return None
+    raw = text.strip()
+    for zone in TIMEZONE_CANDIDATES:
+        if raw.lower() == zone.lower():
+            return zone
+    norm = _norm_zone(raw)
+    if norm in TIMEZONE_ALIASES:
+        return TIMEZONE_ALIASES[norm]
+    by_name = {}
+    for zone in TIMEZONE_CANDIDATES:
+        by_name.setdefault(_norm_zone(zone.split("/")[-1]), zone)
+        by_name.setdefault(_norm_zone(zone), zone)
+    if norm in by_name:
+        return by_name[norm]
+    matches = difflib.get_close_matches(norm, list(by_name), n=1, cutoff=0.8)
+    if matches:
+        return by_name[matches[0]]
+    return None
 
 # Channels a brand-new member can see before verifying.
 OPEN_CHANNEL_NAMES = frozenset({"start-here", "server-rules", "gga-profile-setup"})
@@ -80,9 +188,11 @@ GATE_MESSAGE_TEXT = (
     "To see the rest of the server, verify your Golf+ account:\n"
     "1. Tap **Complete your profile** below.\n"
     "2. Enter your Golf+ username exactly as it appears in-game.\n"
-    "3. Pick your tour — ProTour, GGAccessible, or both.\n\n"
-    "The bot checks the name against Golf+ and hands you your roles. "
-    "No password needed, nothing is posted publicly."
+    "3. Tell us where you heard about us, your age, and your timezone.\n\n"
+    "The bot checks the name against Golf+ and hands you your roles — "
+    "your handicap decides your tours: 5 or better gets ProTour and "
+    "Accessible, anything else gets Accessible. Everyone verified also "
+    "gets Teams. No password needed, nothing is posted publicly."
 )
 
 
@@ -101,17 +211,11 @@ def role_for_channel(channel_name: str, category_decision):
 
 
 def roles_for_tours(tours) -> list[str]:
-    """Roles a verified member gets for the tour(s) they picked.
+    """Roles a verified member gets for the tour(s) they're placed in.
 
     Always includes Teams (every verified member gets it); Pro and/or
-    Accessible for the picked tours, in GATE_ROLE_NAMES order.
+    Accessible for the placed tours, in GATE_ROLE_NAMES order.
     """
     picked = {TOUR_ROLE[t] for t in (tours or []) if t in TOUR_ROLE}
     picked.add("Teams")
     return [r for r in GATE_ROLE_NAMES if r in picked]
-
-
-def validate_tours(tours) -> list[str] | None:
-    """Cleaned tour list (protour/ggaccessible, at least one), or None."""
-    cleaned = [t for t in (tours or []) if t in TOUR_VALUES]
-    return cleaned or None

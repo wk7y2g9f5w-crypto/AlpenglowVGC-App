@@ -101,10 +101,54 @@ class TestRolesForTours(unittest.TestCase):
     def test_unknown_tour_ignored(self):
         self.assertEqual(gc.roles_for_tours(["bogus"]), ["Teams"])
 
-    def test_validate_tours(self):
-        self.assertEqual(gc.validate_tours(["protour", "bogus"]), ["protour"])
-        self.assertIsNone(gc.validate_tours([]))
-        self.assertIsNone(gc.validate_tours(None))
+
+class TestToursForHandicap(unittest.TestCase):
+    """5 or better gets both tours (Cayden, 2026-12-03). Stored values
+    are the Golf+ API's — plus-handicaps come back negative."""
+
+    def test_plus_handicap_gets_both(self):
+        self.assertEqual(gc.tours_for_handicap(-5.9),
+                         ["protour", "ggaccessible"])
+
+    def test_exactly_five_gets_both(self):
+        self.assertEqual(gc.tours_for_handicap(5.0),
+                         ["protour", "ggaccessible"])
+
+    def test_worse_than_five_gets_accessible_only(self):
+        self.assertEqual(gc.tours_for_handicap(5.1), ["ggaccessible"])
+        self.assertEqual(gc.tours_for_handicap(10.0), ["ggaccessible"])
+
+    def test_no_handicap_gets_accessible_only(self):
+        self.assertEqual(gc.tours_for_handicap(None), ["ggaccessible"])
+
+
+class TestResolveTimezone(unittest.TestCase):
+    def test_exact_iana_name(self):
+        self.assertEqual(gc.resolve_timezone("America/Denver"),
+                         "America/Denver")
+
+    def test_case_insensitive(self):
+        self.assertEqual(gc.resolve_timezone("america/denver"),
+                         "America/Denver")
+
+    def test_city_name(self):
+        self.assertEqual(gc.resolve_timezone("denver"), "America/Denver")
+        self.assertEqual(gc.resolve_timezone("New York"), "America/New_York")
+
+    def test_abbreviation(self):
+        self.assertEqual(gc.resolve_timezone("EST"), "America/New_York")
+        self.assertEqual(gc.resolve_timezone("PST"), "America/Los_Angeles")
+        self.assertEqual(gc.resolve_timezone("GMT"), "UTC")
+
+    def test_typo(self):
+        self.assertEqual(gc.resolve_timezone("Denvr"), "America/Denver")
+        self.assertEqual(gc.resolve_timezone("Los Angles"),
+                         "America/Los_Angeles")
+
+    def test_unresolvable(self):
+        self.assertIsNone(gc.resolve_timezone("somewhere made up"))
+        self.assertIsNone(gc.resolve_timezone(""))
+        self.assertIsNone(gc.resolve_timezone(None))
 
 
 class TestButtonConstants(unittest.TestCase):

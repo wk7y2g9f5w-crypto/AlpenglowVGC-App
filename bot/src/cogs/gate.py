@@ -1,15 +1,18 @@
-"""New-member gate for AlpenglowVGC (Cayden, 2026-12-02).
+"""New-member gate for AlpenglowVGC (Cayden, 2026-12-02; form v2 2026-12-03).
 
-A persistent button in #gga-profile-setup opens one form: Golf+ username
-+ tour(s). The bot verifies the name exactly against Golf+ (src/golfplus),
-saves the profile (Golf+ username + Pro handicap + tours) and hands out
-ProTour and/or Accessible plus Teams. New members see only #start-here,
-#server-rules and #gga-profile-setup until verified; the channel locks are
-applied by setup_gate.py (one-time, REST) and the map lives in
-src/gate_config.py.
+A persistent button in #gga-profile-setup opens one form: Golf+ username,
+where they heard about us, age, and timezone (list + optional typed
+other). The bot verifies the name exactly against Golf+ (src/golfplus),
+saves the profile (Golf+ username + Pro handicap + tours + form answers)
+and hands out roles: the handicap places them — 5 or better gets ProTour
+and Accessible, anything else gets Accessible — plus Teams for everyone.
+New members see only #start-here, #server-rules and #gga-profile-setup
+until verified; the channel locks are applied by setup_gate.py (one-time,
+REST) and the map lives in src/gate_config.py.
 
-Re-verifying updates the profile and grants any newly picked tour roles —
-roles are never removed (a member keeps every role once acquired).
+Re-verifying updates the profile (including the form answers) and grants
+any newly placed tour roles — roles are never removed (a member keeps
+every role once acquired).
 
 The live board: /post-gate-status creates #gate-status (admin-only,
 Welcome category) and posts one message the bot keeps updated — new
@@ -51,7 +54,7 @@ def status_message(status: str, name: str) -> str:
 
 def success_message(username: str, handicap: float | None,
                     granted: list[str], already: list[str],
-                    failed: list[str]) -> str:
+                    failed: list[str], tz_note: str | None = None) -> str:
     """User-facing text for a successful verification. Pure function."""
     tours = ", ".join(
         gc.TOUR_LABEL[t] for t in ("protour", "ggaccessible")
@@ -60,7 +63,7 @@ def success_message(username: str, handicap: float | None,
     lines = [
         f"✅ Verified as **{username}** "
         f"(Golf+ Pro handicap {golfplus.display_handicap(handicap)}) — "
-        f"tour(s): {tours}."
+        f"your handicap places you in: {tours}."
     ]
     roles = granted + already
     if roles:
@@ -72,6 +75,8 @@ def success_message(username: str, handicap: float | None,
             + " — an admin should move my role above the gate roles in "
             "Server Settings → Roles, then you can re-verify."
         )
+    if tz_note:
+        lines.append(tz_note)
     lines.append("Welcome to Alpenglow VGC! ⛳")
     return "\n".join(lines)
 
@@ -281,12 +286,29 @@ async def grant_gate_roles(guild: discord.Guild, member: discord.Member,
     return granted, already, failed
 
 
+def parse_age(raw) -> int | None:
+    """Age from the form (a whole number, 13–100), or None. Pure."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text.isdigit():
+        return None
+    age = int(text)
+    return age if 13 <= age <= 100 else None
+
+
 async def handle_verification(interaction: discord.Interaction,
-                              username: str, tours: list[str]) -> None:
+                              username: str, heard_from: str, age: str,
+                              tz_choice: str | None,
+                              tz_text: str) -> None:
     """Verify one member's Golf+ username and grant their roles.
 
     Called by the gate modal; kept separate from the modal so tests can
-    drive it with fake interactions.
+    drive it with fake interactions. The form fields are validated first
+    (cheap, before the Golf+ call): heard-from and age are required, and
+    exactly one of the timezone list / typed box must give a zone. A
+    typed zone the bot can't work out never blocks verification — the
+    member still gets verified and the welcome message says so.
     """
     clean = clean_handle(username)
     if clean is None:
@@ -296,10 +318,34 @@ async def handle_verification(interaction: discord.Interaction,
             ephemeral=True,
         )
         return
-    picked = gc.validate_tours(tours)
-    if picked is None:
+    heard = (heard_from or "").strip()
+    if not heard:
         await interaction.response.send_message(
-            "❌ Pick at least one tour — ProTour, GGAccessible, or both.",
+            "❌ Tell us where you heard about us — one line is enough.",
+            ephemeral=True,
+        )
+        return
+    age_years = parse_age(age)
+    if age_years is None:
+        await interaction.response.send_message(
+            "❌ Age needs to be a whole number between 13 and 100.",
+            ephemeral=True,
+        )
+        return
+    typed = (tz_text or "").strip()
+    tz_note = None
+    if typed:
+        timezone_name = gc.resolve_timezone(typed)
+        if timezone_name is None:
+            tz_note = (
+                f"⚠️ I couldn't match the timezone you typed (\"{typed}\"), "
+                "so it's unset — you can set it in your app Profile."
+            )
+    elif tz_choice:
+        timezone_name = tz_choice
+    else:
+        await interaction.response.send_message(
+            "❌ Pick a timezone from the list or type one in the other box.",
             ephemeral=True,
         )
         return
@@ -316,15 +362,21 @@ async def handle_verification(interaction: discord.Interaction,
                            member.display_name[:80])
     await db.set_golfplus_handle(db_path, str(member.id),
                                  result.user["username"])
+    # Tours are placed by handicap (Cayden, 2026-12-03): 5 or better
+    # gets both, anything else (or no handicap on file) gets Accessible.
+    picked = gc.tours_for_handicap(result.handicap)
     await db.save_gate_profile(
         db_path, str(member.id), result.user["username"],
-        int(result.user["userId"]), result.handicap, picked)
+        int(result.user["userId"]), result.handicap, picked,
+        heard_from=heard, age=age_years, timezone=timezone_name)
+    if timezone_name is not None:
+        await db.set_timezone(db_path, str(member.id), timezone_name)
     role_names = gc.roles_for_tours(picked)
     granted, already, failed = await grant_gate_roles(
         interaction.guild, member, role_names)
     await interaction.followup.send(
         success_message(result.user["username"], result.handicap,
-                        granted, already, failed),
+                        granted, already, failed, tz_note=tz_note),
         ephemeral=True,
     )
     # Live board: a new signup appears on #gate-status right away.
@@ -339,13 +391,16 @@ async def handle_verification(interaction: discord.Interaction,
 
 
 class GateModal(discord.ui.Modal, title="Verify your Golf+ account"):
-    """One form: Golf+ username + tour(s).
+    """One form: Golf+ username + where they heard about us + age +
+    timezone (list + optional typed other).
 
-    Both fields sit inside discord.ui.Label — Discord's current modal
-    rules require selects AND text inputs in a modal to be Label-wrapped,
-    not bare ActionRows. (The first version sent them in ActionRows and
-    Discord rejected the modal, so the button timed out with "The
-    application didn't respond in time" — Cayden, 2026-12-02.)
+    All five fields sit inside discord.ui.Label — Discord's current
+    modal rules require selects AND text inputs in a modal to be
+    Label-wrapped, not bare ActionRows. (The first version sent them in
+    ActionRows and Discord rejected the modal, so the button timed out
+    with "The application didn't respond in time" — Cayden, 2026-12-02.)
+    Five is Discord's per-modal cap, so there's no room for a sixth
+    question without reworking the form.
     """
 
     def __init__(self):
@@ -354,29 +409,50 @@ class GateModal(discord.ui.Modal, title="Verify your Golf+ account"):
             placeholder="Exactly as it appears in-game",
             max_length=MAX_HANDLE_LEN,
         )
-        self.tours = discord.ui.Select(
-            placeholder="Pick your tour(s)…",
-            min_values=1,
-            max_values=2,
+        self.heard_from = discord.ui.TextInput(
+            placeholder="A friend, Discord, YouTube…",
+            max_length=100,
+        )
+        self.age = discord.ui.TextInput(
+            placeholder="e.g. 34",
+            max_length=3,
+        )
+        self.timezone = discord.ui.Select(
+            placeholder="Pick your timezone…",
+            min_values=0,
+            max_values=1,
             options=[
-                discord.SelectOption(
-                    label="ProTour", value="protour",
-                    description="No handicap — the scratch tour"),
-                discord.SelectOption(
-                    label="GGAccessible", value="ggaccessible",
-                    description="Handicap-based — graduate to ProTour when ready"),
+                discord.SelectOption(label=label, value=value)
+                for value, label in gc.GATE_TIMEZONE_OPTIONS
             ],
+        )
+        self.timezone_other = discord.ui.TextInput(
+            placeholder="Only if yours isn't listed",
+            max_length=64,
+            required=False,
         )
         self.add_item(discord.ui.Label(text="Golf+ username",
                                        component=self.username))
         self.add_item(discord.ui.Label(
-            text="Pick your tour(s)",
-            description="ProTour, GGAccessible, or both",
-            component=self.tours))
+            text="Where did you hear about us",
+            component=self.heard_from))
+        self.add_item(discord.ui.Label(text="What's your age",
+                                       component=self.age))
+        self.add_item(discord.ui.Label(
+            text="Timezone",
+            description="Pick from the list, or type yours below",
+            component=self.timezone))
+        self.add_item(discord.ui.Label(
+            text="Other timezone (optional)",
+            description="Only if yours isn't on the list",
+            component=self.timezone_other))
 
     async def on_submit(self, interaction: discord.Interaction):
-        await handle_verification(interaction, self.username.value,
-                                  list(self.tours.values))
+        await handle_verification(
+            interaction, self.username.value, self.heard_from.value,
+            self.age.value,
+            self.timezone.values[0] if self.timezone.values else None,
+            self.timezone_other.value)
 
 
 class GateButton(discord.ui.Button):
@@ -486,9 +562,18 @@ class Gate(commands.Cog):
         lines = [f"**Verified members ({len(profiles)}):**"]
         for p in profiles:
             tours = ", ".join(gc.TOUR_LABEL.get(t, t) for t in p["tours"])
+            details = []
+            if p.get("heard_from"):
+                details.append(f"via {p['heard_from']}")
+            if p.get("age") is not None:
+                details.append(f"age {p['age']}")
+            if p.get("timezone"):
+                details.append(p["timezone"])
+            tail = f" — {' · '.join(details)}" if details else ""
             lines.append(
                 f"• <@{p['discord_id']}> — **{p['golf_username']}** "
                 f"(Pro {golfplus.display_handicap(p['pro_handicap'])}) — {tours}"
+                f"{tail}"
             )
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
 

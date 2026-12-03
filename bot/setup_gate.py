@@ -395,7 +395,8 @@ def main():
             print(f"  Locked {kind} {name} -> "
                   f"{decision if decision else 'closed to all'}")
 
-    # 4. Post the button (when missing).
+    # 4. Post the button (when missing); refresh its text when the
+    # message wording changed (gate form v2, 2026-12-03).
     if gate_msg is None:
         posted = safe("post gate button",
                       lambda: api("POST", f"/channels/{setup_chan['id']}/messages",
@@ -406,6 +407,14 @@ def main():
                                        "custom_id": gc.GATE_BUTTON_CUSTOM_ID}]}]}))
         if posted is not None:
             print("  Posted the profile-setup button in #gga-profile-setup")
+    elif gate_msg.get("content") != gc.GATE_MESSAGE_TEXT:
+        updated = safe(
+            "update gate button text",
+            lambda: api("PATCH",
+                        f"/channels/{setup_chan['id']}/messages/{gate_msg['id']}",
+                        {"content": gc.GATE_MESSAGE_TEXT}))
+        if updated is not None:
+            print("  Updated the profile-setup button text in #gga-profile-setup")
 
     # 5. Verify.
     print("\nVerify:")

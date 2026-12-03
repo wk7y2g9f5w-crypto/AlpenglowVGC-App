@@ -573,6 +573,9 @@ CREATE TABLE IF NOT EXISTS gate_profiles(
   golf_user_id INTEGER NOT NULL,
   pro_handicap REAL,
   tours TEXT NOT NULL DEFAULT '[]',
+  heard_from TEXT,
+  age INTEGER,
+  timezone TEXT,
   verified_at TEXT NOT NULL,
   first_verified_at TEXT
 );
@@ -701,6 +704,8 @@ async def _migrate(db_path: str) -> None:
     - Adds gate_profiles.first_verified_at when missing (backfilled from
       verified_at; the gate-status board's "new signups" window, Cayden
       2026-12-02).
+    - Adds gate_profiles.heard_from / age / timezone when missing (gate
+      form v2, Cayden 2026-12-03).
     - Adds scorecards.submitted_by when missing.
     - Adds tee_time_players.team_id (which tournament team the rep is
       playing for) and teams.partner_name (typed non-app partner) when
@@ -793,6 +798,16 @@ async def _migrate(db_path: str) -> None:
                 "UPDATE gate_profiles SET first_verified_at = verified_at"
                 " WHERE first_verified_at IS NULL")
             await con.commit()
+        # Gate form v2 (Cayden 2026-12-03): where they heard about us,
+        # age, and timezone. Old rows keep NULLs — /gate_status just
+        # omits the fields it doesn't have.
+        for col, ddl in (("heard_from", "TEXT"),
+                         ("age", "INTEGER"),
+                         ("timezone", "TEXT")):
+            if col not in gate_cols:
+                await con.execute(
+                    f"ALTER TABLE gate_profiles ADD COLUMN {col} {ddl}")
+                await con.commit()
         # Witness co-submit (Cayden 2026-10-17): a solo card on a
         # witness-rule tee time waits at awaiting_witness = 1 until a
         # joined witness co-submits; witness_discord_id /
@@ -1601,13 +1616,15 @@ async def set_golfplus_handle(db_path, discord_id: str, handle: str | None) -> N
 # ------------------------------------------------------------ gate profiles
 async def save_gate_profile(db_path, discord_id: str, golf_username: str,
                             golf_user_id: int, pro_handicap: float | None,
-                            tours) -> None:
+                            tours, heard_from=None, age=None,
+                            timezone=None) -> None:
     """Insert or replace a verified gate profile (new-member gate).
 
-    Re-verifying updates the row (username, handicap, tours) and refreshes
-    verified_at. first_verified_at is set on first insert only — it never
-    moves, so the gate-status board's "new signups" window measures from
-    when a member first signed up, not their latest re-verify.
+    Re-verifying updates the row (username, handicap, tours, and the
+    form answers) and refreshes verified_at. first_verified_at is set
+    on first insert only — it never moves, so the gate-status board's
+    "new signups" window measures from when a member first signed up,
+    not their latest re-verify.
     Roles are never removed by re-verifying — a member keeps
     every role once acquired (Cayden, 2026-12-02).
     """
@@ -1616,14 +1633,17 @@ async def save_gate_profile(db_path, discord_id: str, golf_username: str,
         db_path,
         "INSERT INTO gate_profiles"
         " (discord_id, golf_username, golf_user_id, pro_handicap, tours,"
-        " verified_at, first_verified_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        " heard_from, age, timezone, verified_at, first_verified_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         " ON CONFLICT(discord_id) DO UPDATE SET"
         " golf_username = excluded.golf_username,"
         " golf_user_id = excluded.golf_user_id,"
         " pro_handicap = excluded.pro_handicap,"
-        " tours = excluded.tours, verified_at = excluded.verified_at",
+        " tours = excluded.tours, heard_from = excluded.heard_from,"
+        " age = excluded.age, timezone = excluded.timezone,"
+        " verified_at = excluded.verified_at",
         (discord_id, golf_username, golf_user_id, pro_handicap,
-         json.dumps(list(tours)), now, now),
+         json.dumps(list(tours)), heard_from, age, timezone, now, now),
     )
 
 
