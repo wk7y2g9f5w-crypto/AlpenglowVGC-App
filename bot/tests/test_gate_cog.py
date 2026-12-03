@@ -295,6 +295,47 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
             self.db_path, "636300639814549513"))
 
 
+class TestGateModalPayload(unittest.IsolatedAsyncioTestCase):
+    """Regression test (2026-12-02): the first GateModal sent its fields
+    in bare ActionRows and Discord rejected it, so the button timed out
+    with "The application didn't respond in time". Discord's current
+    modal rules require selects AND text inputs to sit inside a Label."""
+
+    def test_modal_fields_are_label_wrapped(self):
+        payload = gate.GateModal().to_dict()
+        self.assertTrue(payload["components"])
+        for row in payload["components"]:
+            # No bare ActionRows in a modal — every field is a Label.
+            self.assertEqual(row["type"], 18, row)
+        inner = [row["component"]["type"] for row in payload["components"]]
+        self.assertEqual(inner, [4, 3])  # text input, then string select
+        select = payload["components"][1]["component"]
+        self.assertEqual(select["min_values"], 1)
+        self.assertEqual(select["max_values"], 2)
+        self.assertEqual(
+            [o["value"] for o in select["options"]],
+            ["protour", "ggaccessible"])
+
+    async def test_button_callback_sends_label_modal(self):
+        class FakeResponse:
+            def __init__(self):
+                self.modals = []
+
+            async def send_modal(self, modal):
+                self.modals.append(modal)
+
+        class FakeInteraction:
+            def __init__(self):
+                self.response = FakeResponse()
+
+        ix = FakeInteraction()
+        await gate.GateButton().callback(ix)
+        self.assertEqual(len(ix.response.modals), 1)
+        modal = ix.response.modals[0]
+        self.assertTrue(all(c["type"] == 18
+                            for c in modal.to_dict()["components"]))
+
+
 class TestGateProfileDb(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()

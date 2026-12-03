@@ -148,24 +148,40 @@ async def handle_verification(interaction: discord.Interaction,
 
 
 class GateModal(discord.ui.Modal, title="Verify your Golf+ account"):
-    username = discord.ui.TextInput(
-        label="Golf+ username",
-        placeholder="Exactly as it appears in-game",
-        max_length=MAX_HANDLE_LEN,
-    )
-    tours = discord.ui.Select(
-        placeholder="Pick your tour(s)…",
-        min_values=1,
-        max_values=2,
-        options=[
-            discord.SelectOption(
-                label="ProTour", value="protour",
-                description="No handicap — the scratch tour"),
-            discord.SelectOption(
-                label="GGAccessible", value="ggaccessible",
-                description="Handicap-based — graduate to ProTour when ready"),
-        ],
-    )
+    """One form: Golf+ username + tour(s).
+
+    Both fields sit inside discord.ui.Label — Discord's current modal
+    rules require selects AND text inputs in a modal to be Label-wrapped,
+    not bare ActionRows. (The first version sent them in ActionRows and
+    Discord rejected the modal, so the button timed out with "The
+    application didn't respond in time" — Cayden, 2026-12-02.)
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.username = discord.ui.TextInput(
+            placeholder="Exactly as it appears in-game",
+            max_length=MAX_HANDLE_LEN,
+        )
+        self.tours = discord.ui.Select(
+            placeholder="Pick your tour(s)…",
+            min_values=1,
+            max_values=2,
+            options=[
+                discord.SelectOption(
+                    label="ProTour", value="protour",
+                    description="No handicap — the scratch tour"),
+                discord.SelectOption(
+                    label="GGAccessible", value="ggaccessible",
+                    description="Handicap-based — graduate to ProTour when ready"),
+            ],
+        )
+        self.add_item(discord.ui.Label(text="Golf+ username",
+                                       component=self.username))
+        self.add_item(discord.ui.Label(
+            text="Pick your tour(s)",
+            description="ProTour, GGAccessible, or both",
+            component=self.tours))
 
     async def on_submit(self, interaction: discord.Interaction):
         await handle_verification(interaction, self.username.value,
@@ -181,7 +197,19 @@ class GateButton(discord.ui.Button):
         )
 
     async def callback(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(GateModal())
+        try:
+            await interaction.response.send_modal(GateModal())
+        except Exception:
+            # If the modal can't open, say so instead of timing out
+            # silently — the member can retry, and the failure is visible.
+            try:
+                await interaction.response.send_message(
+                    "❌ That didn't open — tap the button again. If it keeps "
+                    "failing, tell a crew member.",
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
 
 
 class GateButtonView(discord.ui.View):
