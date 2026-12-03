@@ -567,6 +567,14 @@ CREATE TABLE IF NOT EXISTS team_name_registry(
   pending_claim TEXT,
   created_at TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS gate_profiles(
+  discord_id TEXT PRIMARY KEY,
+  golf_username TEXT NOT NULL,
+  golf_user_id INTEGER NOT NULL,
+  pro_handicap REAL,
+  tours TEXT NOT NULL DEFAULT '[]',
+  verified_at TEXT NOT NULL
+);
 """
 
 
@@ -577,6 +585,15 @@ def _json_list(raw) -> list:
     except (ValueError, TypeError):
         return []
     return [int(x) for x in val] if isinstance(val, list) else []
+
+
+def _json_str_list(raw) -> list:
+    """Decode a JSON-encoded string list column; [] on anything unexpected."""
+    try:
+        val = json.loads(raw or "[]")
+    except (ValueError, TypeError):
+        return []
+    return [str(x) for x in val] if isinstance(val, list) else []
 
 
 def utcnow_iso() -> str:    return datetime.now(timezone.utc).isoformat()
@@ -1557,6 +1574,51 @@ async def set_golfplus_handle(db_path, discord_id: str, handle: str | None) -> N
         "UPDATE players SET golfplus_handle = ? WHERE discord_id = ?",
         (handle, discord_id),
     )
+
+
+# ------------------------------------------------------------ gate profiles
+async def save_gate_profile(db_path, discord_id: str, golf_username: str,
+                            golf_user_id: int, pro_handicap: float | None,
+                            tours) -> None:
+    """Insert or replace a verified gate profile (new-member gate).
+
+    Re-verifying updates the row (username, handicap, tours) and refreshes
+    verified_at. Roles are never removed by re-verifying — a member keeps
+    every role once acquired (Cayden, 2026-12-02).
+    """
+    await _execute(
+        db_path,
+        "INSERT INTO gate_profiles"
+        " (discord_id, golf_username, golf_user_id, pro_handicap, tours,"
+        " verified_at) VALUES (?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(discord_id) DO UPDATE SET"
+        " golf_username = excluded.golf_username,"
+        " golf_user_id = excluded.golf_user_id,"
+        " pro_handicap = excluded.pro_handicap,"
+        " tours = excluded.tours, verified_at = excluded.verified_at",
+        (discord_id, golf_username, golf_user_id, pro_handicap,
+         json.dumps(list(tours)), utcnow_iso()),
+    )
+
+
+async def get_gate_profile(db_path, discord_id: str) -> dict | None:
+    row = await _fetchone(
+        db_path, "SELECT * FROM gate_profiles WHERE discord_id = ?",
+        (discord_id,),
+    )
+    if row is not None:
+        row["tours"] = _json_str_list(row.get("tours"))
+    return row
+
+
+async def list_gate_profiles(db_path) -> list[dict]:
+    rows = await _fetchall(
+        db_path,
+        "SELECT * FROM gate_profiles ORDER BY verified_at ASC",
+    )
+    for row in rows:
+        row["tours"] = _json_str_list(row.get("tours"))
+    return rows
 
 
 async def set_timezone(db_path, discord_id: str, tz_name: str | None) -> None:

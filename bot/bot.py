@@ -24,6 +24,7 @@ COGS = [
     "src.cogs.teesheet",
     "src.cogs.profile",
     "src.cogs.onboarding",
+    "src.cogs.gate",
     "src.cogs.seasons",
     "src.cogs.stats",
     "src.cogs.guides",
