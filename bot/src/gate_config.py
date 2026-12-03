@@ -59,7 +59,18 @@ CATEGORY_DECISIONS = {
 CHANNEL_EXCEPTIONS = {
     "new-members": "Teams",        # in open Welcome, but verified-only
     "moderator-only": None,        # in Teams-gated Announcements, mods-only
+    "gate-status": "skip",         # the gate cog manages its own admin locks
 }
+
+# The live gate-status board: a #gate-status channel the bot posts and
+# keeps updated (Cayden, 2026-12-02). Admins only — the cog writes its own
+# locks (see gate.py); setup_gate.py leaves the channel alone ("skip").
+GATE_STATUS_CHANNEL_NAME = "gate-status"
+GATE_STATUS_CATEGORY_NAME = "⛳ Welcome"
+# A signup counts as "new" for this many days after first verifying.
+GATE_STATUS_NEW_DAYS = 3
+# Roles that can see the board channel (when the role exists in the guild).
+GATE_STATUS_ADMIN_ROLES = ("Tournament Admin", "Admin", "Tournament Director")
 
 GATE_BUTTON_CUSTOM_ID = "gate:verify"
 GATE_BUTTON_LABEL = "Complete your profile"

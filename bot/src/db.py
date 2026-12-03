@@ -573,7 +573,13 @@ CREATE TABLE IF NOT EXISTS gate_profiles(
   golf_user_id INTEGER NOT NULL,
   pro_handicap REAL,
   tours TEXT NOT NULL DEFAULT '[]',
-  verified_at TEXT NOT NULL
+  verified_at TEXT NOT NULL,
+  first_verified_at TEXT
+);
+CREATE TABLE IF NOT EXISTS gate_board(
+  guild_id TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL,
+  message_id TEXT NOT NULL
 );
 """
 
@@ -692,6 +698,9 @@ async def _migrate(db_path: str) -> None:
       altshot_tee_times.casual_tee_time_id when missing (back-references so
       linked games stay out of the dedicated tabs).
     - Adds players.golfplus_handle / timezone / stats_private when missing.
+    - Adds gate_profiles.first_verified_at when missing (backfilled from
+      verified_at; the gate-status board's "new signups" window, Cayden
+      2026-12-02).
     - Adds scorecards.submitted_by when missing.
     - Adds tee_time_players.team_id (which tournament team the rep is
       playing for) and teams.partner_name (typed non-app partner) when
@@ -770,6 +779,19 @@ async def _migrate(db_path: str) -> None:
         if "hole_times_json" not in card_cols:
             await con.execute(
                 "ALTER TABLE scorecards ADD COLUMN hole_times_json TEXT")
+            await con.commit()
+        # Gate-status board (Cayden 2026-12-02): first_verified_at never
+        # moves on re-verify, so "new signups" measures from first signup.
+        # Pre-existing rows backfill to their verified_at.
+        cur = await con.execute("PRAGMA table_info(gate_profiles)")
+        gate_cols = [r[1] for r in await cur.fetchall()]
+        if "first_verified_at" not in gate_cols:
+            await con.execute(
+                "ALTER TABLE gate_profiles ADD COLUMN first_verified_at TEXT")
+            await con.commit()
+            await con.execute(
+                "UPDATE gate_profiles SET first_verified_at = verified_at"
+                " WHERE first_verified_at IS NULL")
             await con.commit()
         # Witness co-submit (Cayden 2026-10-17): a solo card on a
         # witness-rule tee time waits at awaiting_witness = 1 until a
@@ -1583,21 +1605,25 @@ async def save_gate_profile(db_path, discord_id: str, golf_username: str,
     """Insert or replace a verified gate profile (new-member gate).
 
     Re-verifying updates the row (username, handicap, tours) and refreshes
-    verified_at. Roles are never removed by re-verifying — a member keeps
+    verified_at. first_verified_at is set on first insert only — it never
+    moves, so the gate-status board's "new signups" window measures from
+    when a member first signed up, not their latest re-verify.
+    Roles are never removed by re-verifying — a member keeps
     every role once acquired (Cayden, 2026-12-02).
     """
+    now = utcnow_iso()
     await _execute(
         db_path,
         "INSERT INTO gate_profiles"
         " (discord_id, golf_username, golf_user_id, pro_handicap, tours,"
-        " verified_at) VALUES (?, ?, ?, ?, ?, ?)"
+        " verified_at, first_verified_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
         " ON CONFLICT(discord_id) DO UPDATE SET"
         " golf_username = excluded.golf_username,"
         " golf_user_id = excluded.golf_user_id,"
         " pro_handicap = excluded.pro_handicap,"
         " tours = excluded.tours, verified_at = excluded.verified_at",
         (discord_id, golf_username, golf_user_id, pro_handicap,
-         json.dumps(list(tours)), utcnow_iso()),
+         json.dumps(list(tours)), now, now),
     )
 
 
@@ -1619,6 +1645,32 @@ async def list_gate_profiles(db_path) -> list[dict]:
     for row in rows:
         row["tours"] = _json_str_list(row.get("tours"))
     return rows
+
+
+async def get_gate_board(db_path, guild_id) -> dict | None:
+    """Recorded location of the live gate-status board message."""
+    return await _fetchone(
+        db_path, "SELECT * FROM gate_board WHERE guild_id = ?",
+        (str(guild_id),),
+    )
+
+
+async def set_gate_board(db_path, guild_id, channel_id, message_id) -> None:
+    await _execute(
+        db_path,
+        "INSERT INTO gate_board (guild_id, channel_id, message_id)"
+        " VALUES (?,?,?)"
+        " ON CONFLICT(guild_id) DO UPDATE SET"
+        " channel_id = excluded.channel_id, message_id = excluded.message_id",
+        (str(guild_id), str(channel_id), str(message_id)),
+    )
+
+
+async def clear_gate_board(db_path, guild_id) -> None:
+    await _execute(
+        db_path, "DELETE FROM gate_board WHERE guild_id = ?",
+        (str(guild_id),),
+    )
 
 
 async def set_timezone(db_path, discord_id: str, tz_name: str | None) -> None:

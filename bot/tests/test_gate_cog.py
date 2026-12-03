@@ -370,5 +370,286 @@ class TestGateProfileDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(await db.list_gate_profiles(self.db_path)), 1)
 
 
+class TestFirstVerifiedDb(unittest.IsolatedAsyncioTestCase):
+    """first_verified_at never moves on re-verify (board "new" window)."""
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "test.db")
+        await db.init_db(self.db_path)
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+
+    async def test_resave_keeps_first_verified(self):
+        await db.save_gate_profile(self.db_path, "111", "Alumec", 1341525,
+                                   -5.9, ["protour"])
+        first = (await db.get_gate_profile(self.db_path, "111"))[
+            "first_verified_at"]
+        self.assertIsNotNone(first)
+        await db.save_gate_profile(self.db_path, "111", "Alumec", 1341525,
+                                   -6.1, ["protour", "ggaccessible"])
+        row = await db.get_gate_profile(self.db_path, "111")
+        self.assertEqual(row["first_verified_at"], first)
+        self.assertNotEqual(row["verified_at"], first)
+
+    async def test_gate_board_round_trip(self):
+        self.assertIsNone(await db.get_gate_board(self.db_path, "1"))
+        await db.set_gate_board(self.db_path, "1", "10", "20")
+        row = await db.get_gate_board(self.db_path, "1")
+        self.assertEqual((row["channel_id"], row["message_id"]), ("10", "20"))
+        await db.set_gate_board(self.db_path, "1", "11", "21")
+        self.assertEqual(
+            (await db.get_gate_board(self.db_path, "1"))["channel_id"], "11")
+        await db.clear_gate_board(self.db_path, "1")
+        self.assertIsNone(await db.get_gate_board(self.db_path, "1"))
+
+
+def _profile(name, days_ago, now, handicap=-5.9, tours=("protour",)):
+    from datetime import timedelta
+    first = (now - timedelta(days=days_ago)).isoformat()
+    return {"discord_id": name, "golf_username": name, "golf_user_id": 1,
+            "pro_handicap": handicap, "tours": list(tours),
+            "verified_at": first, "first_verified_at": first}
+
+
+class TestGateBoardRender(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timezone
+        self.now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+
+    def test_empty(self):
+        self.assertIn("Nobody has verified",
+                      gate.render_gate_status([], self.now))
+
+    def test_new_old_split_and_order(self):
+        profiles = [
+            _profile("zebra", 5, self.now),
+            _profile("Alumec", 1, self.now),
+            _profile("banana", 0, self.now),
+            _profile("Mango", 4, self.now),
+        ]
+        new, old = gate.split_gate_profiles(profiles, self.now)
+        self.assertEqual([p["golf_username"] for p in new],
+                         ["banana", "Alumec"])  # newest first
+        self.assertEqual([p["golf_username"] for p in old],
+                         ["Mango", "zebra"])  # alphabetical
+        text = gate.render_gate_status(profiles, self.now)
+        self.assertIn("🆕 **New signups (last 3 days)**", text)
+        self.assertIn("**All members**", text)
+        self.assertLess(text.index("banana"), text.index("Alumec"))
+        self.assertLess(text.index("Mango"), text.index("zebra"))
+
+    def test_exactly_three_days_is_old(self):
+        profiles = [_profile("edge", 3, self.now)]
+        new, old = gate.split_gate_profiles(profiles, self.now)
+        self.assertEqual(new, [])
+        self.assertEqual(len(old), 1)
+
+    def test_unparseable_date_is_old(self):
+        profiles = [_profile("broken", 0, self.now)]
+        profiles[0]["first_verified_at"] = "not-a-date"
+        profiles[0]["verified_at"] = "not-a-date"
+        new, old = gate.split_gate_profiles(profiles, self.now)
+        self.assertEqual(new, [])
+        self.assertEqual(len(old), 1)
+
+    def test_board_stays_under_message_limit(self):
+        profiles = [_profile(f"Player{i:03d}", 10, self.now)
+                    for i in range(60)]
+        text = gate.render_gate_status(profiles, self.now)
+        self.assertLessEqual(len(text), 2000)
+        self.assertIn("more verified members", text)
+
+
+class FakeBoardRole:
+    def __init__(self, name):
+        self.name = name
+
+
+class FakeBoardMember:
+    def __init__(self, id):
+        self.id = id
+        self.name = f"Member{id}"
+
+
+class FakeBoardMessage:
+    def __init__(self, id, content=""):
+        self.id = id
+        self.content = content
+        self.edited = []
+
+    async def edit(self, content=None):
+        self.content = content
+        self.edited.append(content)
+
+
+class FakeBoardChannel:
+    def __init__(self, id, name, overwrites=None):
+        self.id = id
+        self.name = name
+        self.overwrites = dict(overwrites or {})
+        self.sent = []
+        self.messages = {}
+        self.edited = []
+
+    @property
+    def mention(self):
+        return f"<#{self.id}>"
+
+    async def edit(self, overwrites=None, reason=None):
+        self.overwrites = dict(overwrites or {})
+        self.edited.append(reason)
+
+    async def send(self, content):
+        msg = FakeBoardMessage(len(self.sent) + 100, content)
+        self.sent.append(msg)
+        self.messages[msg.id] = msg
+        return msg
+
+    async def fetch_message(self, message_id):
+        if message_id not in self.messages:
+            resp = Mock()
+            resp.status = 404
+            resp.reason = "Not Found"
+            raise discord.NotFound(resp, {})
+        return self.messages[message_id]
+
+
+class FakeBoardGuild:
+    def __init__(self, roles=None):
+        self.id = 1552784688576466994
+        self.roles = list(roles or [])
+        self.text_channels = []
+        self.categories = []
+        self.default_role = FakeBoardRole("@everyone")
+        self.me = FakeBoardMember(1552734026069053510)
+        self._channels_by_id = {}
+
+    def get_channel(self, channel_id):
+        return self._channels_by_id.get(channel_id)
+
+    async def fetch_channel(self, channel_id):
+        if channel_id not in self._channels_by_id:
+            resp = Mock()
+            resp.status = 404
+            resp.reason = "Not Found"
+            raise discord.NotFound(resp, {})
+        return self._channels_by_id[channel_id]
+
+    async def create_text_channel(self, name, category=None, overwrites=None,
+                                  topic=None, reason=None):
+        chan = FakeBoardChannel(len(self._channels_by_id) + 1, name,
+                                overwrites)
+        chan.category = category
+        self.text_channels.append(chan)
+        self._channels_by_id[chan.id] = chan
+        return chan
+
+    async def create_role(self, name, permissions=None, reason=None):
+        role = FakeBoardRole(name)
+        self.roles.append(role)
+        return role
+
+
+class FakeBoardCategory:
+    def __init__(self, name):
+        self.name = name
+
+
+class FakeBoardBot:
+    def __init__(self, db_path, guilds=None):
+        self.db_path = db_path
+        self.guilds = list(guilds or [])
+
+
+class TestGateBoardOverwrites(unittest.TestCase):
+    def test_admins_only(self):
+        guild = FakeBoardGuild(roles=[FakeBoardRole("Admin"),
+                                      FakeBoardRole("Tournament Director"),
+                                      FakeBoardRole("Mod")])
+        overwrites = gate.gate_status_overwrites(guild)
+        self.assertFalse(overwrites[guild.default_role].view_channel)
+        self.assertTrue(overwrites[guild.roles[0]].view_channel)
+        self.assertTrue(overwrites[guild.roles[1]].view_channel)
+        self.assertNotIn(guild.roles[2], overwrites)  # Mods can't see it
+        self.assertTrue(overwrites[guild.me].view_channel)
+        self.assertTrue(overwrites[guild.me].send_messages)
+
+    def test_missing_admin_roles_skipped(self):
+        guild = FakeBoardGuild(roles=[])
+        overwrites = gate.gate_status_overwrites(guild)
+        self.assertEqual(len(overwrites), 2)  # @everyone + the bot
+
+
+class TestGateBoardChannel(unittest.IsolatedAsyncioTestCase):
+    async def test_creates_in_welcome_category(self):
+        guild = FakeBoardGuild(roles=[FakeBoardRole("Admin")])
+        guild.categories.append(FakeBoardCategory("⛳ Welcome"))
+        channel = await gate.ensure_gate_status_channel(guild)
+        self.assertEqual(channel.name, "gate-status")
+        self.assertEqual(channel.category.name, "⛳ Welcome")
+        self.assertFalse(
+            channel.overwrites[guild.default_role].view_channel)
+
+    async def test_existing_channel_reused_and_relocked(self):
+        guild = FakeBoardGuild(roles=[FakeBoardRole("Admin")])
+        channel = FakeBoardChannel(7, "gate-status")
+        guild.text_channels.append(channel)
+        guild._channels_by_id[7] = channel
+        found = await gate.ensure_gate_status_channel(guild)
+        self.assertIs(found, channel)
+        self.assertFalse(
+            channel.overwrites[guild.default_role].view_channel)
+        self.assertTrue(
+            channel.overwrites[guild.roles[0]].view_channel)
+
+
+class TestGateBoardRefresh(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "test.db")
+        await db.init_db(self.db_path)
+        await db.save_gate_profile(self.db_path, "111", "Alumec", 1341525,
+                                   -5.9, ["protour"])
+        self.guild = FakeBoardGuild()
+        self.bot = FakeBoardBot(self.db_path, [self.guild])
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+
+    async def test_no_board_yet(self):
+        self.assertEqual(await gate.refresh_gate_board(self.bot, self.guild),
+                         "no board posted yet")
+
+    async def test_edits_existing_message(self):
+        channel = FakeBoardChannel(10, "gate-status")
+        msg = FakeBoardMessage(20, "old")
+        channel.messages[20] = msg
+        self.guild._channels_by_id[10] = channel
+        await db.set_gate_board(self.db_path, self.guild.id, 10, 20)
+        status = await gate.refresh_gate_board(self.bot, self.guild)
+        self.assertIn("board updated", status)
+        self.assertEqual(len(msg.edited), 1)
+        self.assertIn("Alumec", msg.edited[0])
+
+    async def test_deleted_message_is_reposted(self):
+        channel = FakeBoardChannel(10, "gate-status")
+        self.guild._channels_by_id[10] = channel
+        await db.set_gate_board(self.db_path, self.guild.id, 10, 20)
+        status = await gate.refresh_gate_board(self.bot, self.guild)
+        self.assertIn("board re-posted", status)
+        self.assertEqual(len(channel.sent), 1)
+        row = await db.get_gate_board(self.db_path, self.guild.id)
+        self.assertEqual(row["message_id"], str(channel.sent[0].id))
+
+    async def test_deleted_channel_clears_board(self):
+        await db.set_gate_board(self.db_path, self.guild.id, 99, 20)
+        status = await gate.refresh_gate_board(self.bot, self.guild)
+        self.assertIn("run /post-gate-status again", status)
+        self.assertIsNone(await db.get_gate_board(self.db_path,
+                                                   self.guild.id))
+
+
 if __name__ == "__main__":
     unittest.main()

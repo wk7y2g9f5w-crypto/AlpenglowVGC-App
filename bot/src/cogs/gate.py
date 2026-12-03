@@ -10,11 +10,19 @@ src/gate_config.py.
 
 Re-verifying updates the profile and grants any newly picked tour roles —
 roles are never removed (a member keeps every role once acquired).
+
+The live board: /post-gate-status creates #gate-status (admin-only,
+Welcome category) and posts one message the bot keeps updated — new
+signups on top for 3 days, then the alphabetical list. The board refreshes
+whenever someone verifies and every 15 minutes.
 """
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
 import aiohttp
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from src import db
 from src import gate_config as gc
@@ -66,6 +74,180 @@ def success_message(username: str, handicap: float | None,
         )
     lines.append("Welcome to Alpenglow VGC! ⛳")
     return "\n".join(lines)
+
+
+# ------------------------- gate-status board -------------------------------
+# Pure rendering for the live #gate-status board (Cayden, 2026-12-02):
+# new signups (first verified within GATE_STATUS_NEW_DAYS) sit in their
+# own section, newest first; everyone past that joins the alphabetical
+# list. A re-verify never moves a member back to "new" — the split uses
+# first_verified_at, not verified_at.
+
+_BOARD_TZ = ZoneInfo("America/Denver")
+_BOARD_LIMIT = 1900  # stay under Discord's 2000-char message cap
+
+
+def _parse_gate_time(raw) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(raw)
+    except (ValueError, TypeError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _first_verified(profile: dict) -> datetime | None:
+    return (_parse_gate_time(profile.get("first_verified_at"))
+            or _parse_gate_time(profile.get("verified_at")))
+
+
+def split_gate_profiles(profiles, now: datetime):
+    """(new, old) verified profiles for the board.
+
+    new: first verified within GATE_STATUS_NEW_DAYS, newest first.
+    old: everyone else, alphabetical by Golf+ username.
+    Profiles with an unparseable date land in old (they never sit in
+    "new" forever).
+    """
+    new, old = [], []
+    cutoff = now - timedelta(days=gc.GATE_STATUS_NEW_DAYS)
+    for p in profiles:
+        first = _first_verified(p)
+        if first is not None and first > cutoff:
+            new.append(p)
+        else:
+            old.append(p)
+    new.sort(key=lambda p: _first_verified(p) or now, reverse=True)
+    old.sort(key=lambda p: (p.get("golf_username") or "").casefold())
+    return new, old
+
+
+def _board_row(profile: dict) -> str:
+    tours = ", ".join(gc.TOUR_LABEL.get(t, t) for t in profile["tours"])
+    first = _first_verified(profile)
+    when = ""
+    if first is not None:
+        local = first.astimezone(_BOARD_TZ)
+        when = f" — {local.strftime('%b')} {local.day}"
+    return (
+        f"• **{profile['golf_username']}** "
+        f"(Pro {golfplus.display_handicap(profile.get('pro_handicap'))})"
+        f" — {tours}{when}"
+    )
+
+
+def render_gate_status(profiles, now: datetime) -> str:
+    """Board text for the live #gate-status message. Pure function."""
+    if not profiles:
+        return (
+            "**Gate status — verified members (0)**\n\n"
+            "Nobody has verified through the gate yet."
+        )
+    new, old = split_gate_profiles(profiles, now)
+    lines = [f"**Gate status — verified members ({len(profiles)})**"]
+    if new:
+        lines.append("")
+        lines.append("🆕 **New signups (last 3 days)**")
+        lines.extend(_board_row(p) for p in new)
+    if old:
+        lines.append("")
+        lines.append("**All members**")
+        for i, p in enumerate(old):
+            row = _board_row(p)
+            if sum(len(x) + 1 for x in lines) + len(row) > _BOARD_LIMIT:
+                lines.append(f"…and {len(old) - i} more verified members")
+                break
+            lines.append(row)
+    return "\n".join(lines)
+
+
+def gate_status_overwrites(guild):
+    """Channel overwrites for #gate-status: admins only.
+
+    @everyone denied; each admin-ish role present in the guild allowed to
+    view; the bot itself allowed to view and send. Returns a dict keyed by
+    role/member (discord objects), ready for create_text_channel / edit.
+    """
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+    }
+    for name in gc.GATE_STATUS_ADMIN_ROLES:
+        role = discord.utils.get(guild.roles, name=name)
+        if role is not None:
+            overwrites[role] = discord.PermissionOverwrite(view_channel=True)
+    me = getattr(guild, "me", None)
+    if me is not None:
+        overwrites[me] = discord.PermissionOverwrite(
+            view_channel=True, send_messages=True)
+    return overwrites
+
+
+async def ensure_gate_status_channel(guild):
+    """Find or create the admin-only #gate-status channel.
+
+    Creates it in the Welcome category when it exists, top-level when it
+    doesn't. When the channel already exists, merges the board's locks
+    into its current overwrites (only the managed entries change).
+    """
+    channel = discord.utils.get(guild.text_channels,
+                                name=gc.GATE_STATUS_CHANNEL_NAME)
+    want = gate_status_overwrites(guild)
+    if channel is not None:
+        current = dict(channel.overwrites)
+        changed = False
+        for target, overwrite in want.items():
+            cur = current.get(target)
+            if (cur is None
+                    or cur.view_channel != overwrite.view_channel
+                    or (overwrite.send_messages is not None
+                        and cur.send_messages != overwrite.send_messages)):
+                current[target] = overwrite
+                changed = True
+        if changed:
+            await channel.edit(overwrites=current,
+                               reason="Gate-status board locks")
+        return channel
+    category = discord.utils.get(guild.categories,
+                                 name=gc.GATE_STATUS_CATEGORY_NAME)
+    return await guild.create_text_channel(
+        gc.GATE_STATUS_CHANNEL_NAME,
+        category=category,
+        overwrites=want,
+        topic="Live gate-status board — admins only.",
+        reason="Gate-status board (admin-only)",
+    )
+
+
+async def refresh_gate_board(bot, guild) -> str:
+    """Re-render the board in guild, posting it when it isn't posted yet.
+
+    Returns a short status line for the caller (command reply / log).
+    Never raises for a missing channel/message: a deleted message is
+    re-posted, a deleted channel clears the stored location so
+    /post-gate-status can post it again.
+    """
+    db_path = bot.db_path
+    row = await db.get_gate_board(db_path, guild.id)
+    if row is None:
+        return "no board posted yet"
+    profiles = await db.list_gate_profiles(db_path)
+    text = render_gate_status(profiles, datetime.now(timezone.utc))
+    channel = guild.get_channel(int(row["channel_id"]))
+    if channel is None:
+        try:
+            channel = await guild.fetch_channel(int(row["channel_id"]))
+        except (discord.NotFound, discord.Forbidden):
+            await db.clear_gate_board(db_path, guild.id)
+            return "board channel is gone — run /post-gate-status again"
+    try:
+        message = await channel.fetch_message(int(row["message_id"]))
+    except (discord.NotFound, discord.Forbidden):
+        message = await channel.send(text)
+        await db.set_gate_board(db_path, guild.id, channel.id, message.id)
+        return f"board re-posted in {channel.mention}"
+    await message.edit(content=text)
+    return f"board updated in {channel.mention}"
 
 
 async def grant_gate_roles(guild: discord.Guild, member: discord.Member,
@@ -145,6 +327,15 @@ async def handle_verification(interaction: discord.Interaction,
                         granted, already, failed),
         ephemeral=True,
     )
+    # Live board: a new signup appears on #gate-status right away.
+    # Best-effort — a board failure must never break a verification.
+    try:
+        bot = getattr(interaction, "client", None)
+        guild = getattr(interaction, "guild", None)
+        if bot is not None and guild is not None:
+            await refresh_gate_board(bot, guild)
+    except Exception:
+        pass
 
 
 class GateModal(discord.ui.Modal, title="Verify your Golf+ account"):
@@ -227,6 +418,58 @@ class Gate(commands.Cog):
     async def cog_load(self):
         # Re-attach the persistent profile-setup button after a restart.
         self.bot.add_view(GateButtonView())
+        if not self.gate_status_loop.is_running():
+            self.gate_status_loop.start()
+
+    async def cog_unload(self):
+        self.gate_status_loop.cancel()
+
+    @tasks.loop(minutes=15)
+    async def gate_status_loop(self):
+        """Keep every posted gate-status board current."""
+        for guild in self.bot.guilds:
+            try:
+                if await db.get_gate_board(self.bot.db_path, guild.id) is None:
+                    continue
+                await refresh_gate_board(self.bot, guild)
+            except Exception:
+                continue
+
+    @gate_status_loop.before_loop
+    async def _gate_status_wait(self):
+        await self.bot.wait_until_ready()
+
+    @app_commands.command(
+        name="post-gate-status",
+        description="Post the live gate-status board (admins only)",
+    )
+    async def post_gate_status(self, interaction: discord.Interaction):
+        if not await common.require_admin(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            channel = await ensure_gate_status_channel(interaction.guild)
+        except discord.Forbidden:
+            await interaction.followup.send(
+                "❌ I can't create the channel — I need Manage Channels.",
+                ephemeral=True)
+            return
+        profiles = await db.list_gate_profiles(self.bot.db_path)
+        text = render_gate_status(
+            profiles, datetime.now(timezone.utc))
+        row = await db.get_gate_board(self.bot.db_path, interaction.guild.id)
+        if row is not None:
+            status = await refresh_gate_board(self.bot, interaction.guild)
+            await interaction.followup.send(
+                f"✅ Gate-status board is live — {status}.",
+                ephemeral=True)
+            return
+        message = await channel.send(text)
+        await db.set_gate_board(self.bot.db_path, interaction.guild.id,
+                                channel.id, message.id)
+        await interaction.followup.send(
+            f"✅ Gate-status board posted in {channel.mention}.",
+            ephemeral=True)
 
     @app_commands.command(
         name="gate_status",
