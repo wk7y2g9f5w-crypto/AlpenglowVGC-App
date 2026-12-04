@@ -39,7 +39,6 @@ from discord.ext import commands, tasks
 from src import db
 from src import gate_config as gc
 from src import golfplus
-from src.cogs import common
 from src.cogs.profile import MAX_HANDLE_LEN, clean_handle
 
 log = logging.getLogger(__name__)
@@ -54,6 +53,36 @@ def _guild_config(guild) -> dict:
     if guild is None:
         raise ValueError("gate used outside a guild")
     return gc.get_config(guild.id)
+
+
+async def _is_gate_admin(interaction, cfg) -> bool:
+    """True if the user may run the gate's admin commands in this guild.
+
+    Manage Server passes everywhere; otherwise the user must hold one of
+    the guild's board admin roles (Alpenglow: Tournament Admin / Admin /
+    Tournament Director; GGA: admin). Deliberately NOT common.require_admin:
+    that looks for Alpenglow's "Tournament Admin" role and auto-CREATES it
+    when missing — in GGA that would plant a stray role in someone else's
+    server, and GGA's "admin" role wouldn't count.
+    """
+    member = interaction.user
+    # A User (DM context) has no guild_permissions; a Member does. Use
+    # getattr instead of isinstance so the check stays testable with
+    # lightweight fakes.
+    perms = getattr(member, "guild_permissions", None)
+    if perms is None:
+        return False
+    if perms.manage_guild:
+        return True
+    if any(r.name in cfg["gate_status_admin_roles"] for r in member.roles):
+        return True
+    roles = " / ".join(f"**{r}**" for r in cfg["gate_status_admin_roles"])
+    await interaction.response.send_message(
+        f"⛔ You need the {roles} role, or the Manage Server permission "
+        "to use that command.",
+        ephemeral=True,
+    )
+    return False
 
 
 def status_message(status: str, name: str) -> str:
@@ -587,9 +616,9 @@ class Gate(commands.Cog):
         description="Post the live gate-status board (admins only)",
     )
     async def post_gate_status(self, interaction: discord.Interaction):
-        if not await common.require_admin(interaction):
-            return
         cfg = _guild_config(interaction.guild)
+        if not await _is_gate_admin(interaction, cfg):
+            return
         await interaction.response.defer(ephemeral=True)
         try:
             channel = await ensure_gate_status_channel(
@@ -622,9 +651,9 @@ class Gate(commands.Cog):
         description="Show who's verified through the new-member gate",
     )
     async def gate_status(self, interaction: discord.Interaction):
-        if not await common.require_admin(interaction):
-            return
         cfg = _guild_config(interaction.guild)
+        if not await _is_gate_admin(interaction, cfg):
+            return
         profiles = await db.list_gate_profiles(
             self.bot.db_path, interaction.guild.id)
         if not profiles:

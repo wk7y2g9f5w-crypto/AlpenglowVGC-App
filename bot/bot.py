@@ -53,6 +53,24 @@ class TournamentBot(commands.Bot):
             self.tree.copy_global_to(guild=guild)
             synced = await self.tree.sync(guild=guild)
             print(f"Synced {len(synced)} commands to guild {config.GUILD_ID}")
+            # The gate also lives in GGA — but ONLY the two gate commands.
+            # A guild sync sends just that guild's mapping (global commands
+            # are not included), so the rest of the tree stays
+            # Alpenglow-only. If GGA sync fails the bot still starts;
+            # /post-gate-status just won't exist there until it's fixed.
+            try:
+                from src import gate_config as gc
+
+                gga = discord.Object(id=int(gc.GGA_GUILD_ID))
+                for name in ("gate_status", "post-gate-status"):
+                    cmd = self.tree.get_command(name)
+                    if cmd is not None:
+                        self.tree.add_command(cmd, guild=gga)
+                synced_gga = await self.tree.sync(guild=gga)
+                print(f"Synced {len(synced_gga)} gate commands to guild "
+                      f"{gc.GGA_GUILD_ID}")
+            except Exception as e:  # noqa: BLE001 - GGA sync is best-effort
+                print(f"GGA gate sync failed: {e}")
         else:
             synced = await self.tree.sync()
             print(f"Synced {len(synced)} commands globally")

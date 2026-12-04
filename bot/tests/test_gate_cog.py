@@ -23,11 +23,17 @@ class FakeRole:
         self.name = name
 
 
+class FakePermissions:
+    def __init__(self, manage_guild=False):
+        self.manage_guild = manage_guild
+
+
 class FakeMember:
-    def __init__(self, id, roles=None, forbid_add=False):
+    def __init__(self, id, roles=None, forbid_add=False, manage_guild=False):
         self.id = id
         self.display_name = f"Member{id}"
         self.roles = list(roles or [])
+        self.guild_permissions = FakePermissions(manage_guild)
         self.added = []
         self._forbid_add = forbid_add
 
@@ -1000,6 +1006,66 @@ class TestGateBoardRefreshMultiGuild(unittest.IsolatedAsyncioTestCase):
         self.assertIn("board updated", status)
         self.assertIn("Stoogetime", gga_msg.edited[0])
         self.assertIn("GGAccessible", gga_msg.edited[0])
+
+
+class TestGateAdmin(unittest.IsolatedAsyncioTestCase):
+    """_is_gate_admin: per-guild admin roles, never common.require_admin.
+
+    common.require_admin looks for Alpenglow's "Tournament Admin" role and
+    auto-CREATES it when missing — in GGA that would plant a stray role in
+    someone else's server, and GGA's "admin" role wouldn't count.
+    """
+
+    def _interaction(self, member, guild):
+        return FakeInteraction(member, guild, ":memory:")
+
+    async def test_alpenglow_tournament_admin_passes(self):
+        guild = FakeGuild([FakeRole("Tournament Admin")])
+        member = FakeMember(1, roles=[FakeRole("Tournament Admin")])
+        ix = self._interaction(member, guild)
+        self.assertTrue(await gate._is_gate_admin(ix, gc.ALPENGLOW_CONFIG))
+        self.assertEqual(ix.response.sent, [])
+
+    async def test_gga_admin_role_passes(self):
+        guild = FakeGuild([FakeRole("admin")], id=int(gc.GGA_GUILD_ID))
+        member = FakeMember(1, roles=[FakeRole("admin")])
+        ix = self._interaction(member, guild)
+        self.assertTrue(await gate._is_gate_admin(ix, gc.GGA_CONFIG))
+        self.assertEqual(ix.response.sent, [])
+
+    async def test_gga_tournament_admin_does_not_count(self):
+        # Alpenglow's admin role name means nothing in GGA.
+        guild = FakeGuild([FakeRole("Tournament Admin")],
+                          id=int(gc.GGA_GUILD_ID))
+        member = FakeMember(1, roles=[FakeRole("Tournament Admin")])
+        ix = self._interaction(member, guild)
+        self.assertFalse(await gate._is_gate_admin(ix, gc.GGA_CONFIG))
+        self.assertEqual(len(ix.response.sent), 1)
+        self.assertIn("admin", ix.response.sent[0][0])
+
+    async def test_manage_guild_passes_anywhere(self):
+        guild = FakeGuild(id=int(gc.GGA_GUILD_ID))
+        member = FakeMember(1, manage_guild=True)
+        ix = self._interaction(member, guild)
+        self.assertTrue(await gate._is_gate_admin(ix, gc.GGA_CONFIG))
+
+    async def test_plain_member_denied_and_told_which_role(self):
+        guild = FakeGuild()
+        member = FakeMember(1)
+        ix = self._interaction(member, guild)
+        self.assertFalse(
+            await gate._is_gate_admin(ix, gc.ALPENGLOW_CONFIG))
+        self.assertEqual(len(ix.response.sent), 1)
+        self.assertIn("Tournament Admin", ix.response.sent[0][0])
+
+    async def test_user_without_guild_permissions_denied(self):
+        # A DM user has no guild_permissions attribute at all.
+        guild = FakeGuild()
+        member = FakeMember(1)
+        del member.guild_permissions
+        ix = self._interaction(member, guild)
+        self.assertFalse(
+            await gate._is_gate_admin(ix, gc.ALPENGLOW_CONFIG))
 
 
 if __name__ == "__main__":
