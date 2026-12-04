@@ -1,4 +1,10 @@
-fastapi>=0.115
+# Pinned 2026-12-04: fastapi>=0.115 floated to a version whose native
+# telemetry (fastapi/telemetry/_asgi.py) calls _logs.get_logger with 3
+# args, while get_logger takes 1 — every API request 500'd from the first
+# request after the 2026-12-04 deploy. 0.141.1 has no telemetry module and
+# is the version the local API venv runs. Do NOT unpin without checking
+# that /api/health still returns 200 after a deploy.
+fastapi==0.141.1
 uvicorn[standard]>=0.30
 aiosqlite>=0.20
 httpx>=0.27
