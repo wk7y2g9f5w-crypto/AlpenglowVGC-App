@@ -196,26 +196,130 @@ GATE_MESSAGE_TEXT = (
 )
 
 
-def role_for_category(category_name: str):
-    """Gate decision for a category: "open", a role name, None, or "skip"."""
-    return CATEGORY_DECISIONS.get(category_name, "skip")
+# Guilds the gate serves (Cayden, 2026-12-04: GGA dry run). The module-level
+# names above are the Alpenglow config — the cog and the existing tests
+# keep using them unchanged. A guild's config is one dict (see
+# _alpenglow_config); setup_gate.py picks it with --guild, and the cog
+# will pick it by interaction.guild.id before the GGA button goes live.
+ALPENGLOW_GUILD_ID = "1552784688576466994"
+GGA_GUILD_ID = "1494041887022121023"
 
 
-def role_for_channel(channel_name: str, category_decision):
-    """Gate decision for a channel, given its category's decision."""
-    if channel_name in TEAM_CHANNEL_NAMES:
+def _alpenglow_config():
+    """The Alpenglow values above, as one dict — the shape get_config
+    returns for every guild."""
+    return {
+        "guild_id": ALPENGLOW_GUILD_ID,
+        "guild_name": "AlpenglowVGC",
+        "gate_role_names": GATE_ROLE_NAMES,
+        "tour_role": TOUR_ROLE,
+        "tour_label": TOUR_LABEL,
+        "category_decisions": CATEGORY_DECISIONS,
+        "channel_exceptions": CHANNEL_EXCEPTIONS,
+        "open_channel_names": OPEN_CHANNEL_NAMES,
+        "team_channel_names": TEAM_CHANNEL_NAMES,
+        "gate_button_label": GATE_BUTTON_LABEL,
+        "gate_button_custom_id": GATE_BUTTON_CUSTOM_ID,
+        "gate_message_text": GATE_MESSAGE_TEXT,
+        "gate_status_channel_name": GATE_STATUS_CHANNEL_NAME,
+        "gate_status_category_name": GATE_STATUS_CATEGORY_NAME,
+        "gate_status_new_days": GATE_STATUS_NEW_DAYS,
+        "gate_status_admin_roles": GATE_STATUS_ADMIN_ROLES,
+    }
+
+
+ALPENGLOW_CONFIG = _alpenglow_config()
+
+# GGA's gate map (Cayden, 2026-12-04 — same map as Alpenglow, but the
+# ProTour role is named "Pro" here, and the board's admin role is "admin"
+# (lowercase — GGA has no Tournament Admin / Tournament Director roles).
+# Category names are the API listing's exact strings (2026-12-03); the dry
+# run validates them — a name that doesn't match shows as "skip" in the
+# plan. The locked channels (clubhouse, moderator-only, the 12 team
+# channels) are "skip": the bot can't see them, so the setup never
+# touches them.
+GGA_CONFIG = {
+    "guild_id": GGA_GUILD_ID,
+    "guild_name": "Golf Geeks Association",
+    "gate_role_names": ("Pro", "Accessible", "Teams"),
+    "tour_role": {"protour": "Pro", "ggaccessible": "Accessible"},
+    "tour_label": {"protour": "Pro", "ggaccessible": "GGAccessible"},
+    "category_decisions": {
+        "🏢 Clubhouse": None,
+        "⛳ Welcome": "open",
+        "🏌️ProTour": "Pro",
+        "📝 Text channels": "Teams",
+        "🎙️Voice Channels": "Teams",
+        "📣 Announcements": "Teams",
+        "🏌️♂️ GGAccessible": "Accessible",
+        "⛳ GGA Teams": "Teams",
+        "GGA Qualifier Tour": "Teams",
+    },
+    "channel_exceptions": {
+        "new-members": "Teams",
+        "moderator-only": None,
+        "gate-status": "skip",
+    },
+    "open_channel_names": OPEN_CHANNEL_NAMES,
+    "team_channel_names": TEAM_CHANNEL_NAMES,
+    "gate_button_label": GATE_BUTTON_LABEL,
+    "gate_button_custom_id": GATE_BUTTON_CUSTOM_ID,
+    "gate_message_text": (
+        "**Welcome to GGA!** ⛳\n\n"
+        "To see the rest of the server, verify your Golf+ account:\n"
+        "1. Tap **Complete your profile** below.\n"
+        "2. Enter your Golf+ username exactly as it appears in-game.\n"
+        "3. Tell us where you heard about us, your age, and your timezone.\n\n"
+        "The bot checks the name against Golf+ and hands you your roles — "
+        "your handicap decides your tours: 5 or better gets Pro and "
+        "Accessible, anything else gets Accessible. Everyone verified also "
+        "gets Teams. No password needed, nothing is posted publicly."
+    ),
+    "gate_status_channel_name": GATE_STATUS_CHANNEL_NAME,
+    "gate_status_category_name": GATE_STATUS_CATEGORY_NAME,
+    "gate_status_new_days": GATE_STATUS_NEW_DAYS,
+    "gate_status_admin_roles": ("admin",),
+}
+
+GATE_CONFIGS = {ALPENGLOW_GUILD_ID: ALPENGLOW_CONFIG,
+                GGA_GUILD_ID: GGA_CONFIG}
+
+
+def get_config(guild_id):
+    """The gate config for a guild id (str or int). Raises ValueError for
+    a guild the gate doesn't serve — the cog must not run the gate there."""
+    try:
+        return GATE_CONFIGS[str(guild_id)]
+    except KeyError:
+        raise ValueError(f"no gate config for guild {guild_id}")
+
+
+def role_for_category(category_name: str, config=None):
+    """Gate decision for a category: "open", a role name, None, or "skip".
+    config is a get_config() dict; None means the Alpenglow config."""
+    cfg = config or ALPENGLOW_CONFIG
+    return cfg["category_decisions"].get(category_name, "skip")
+
+
+def role_for_channel(channel_name: str, category_decision, config=None):
+    """Gate decision for a channel, given its category's decision.
+    config is a get_config() dict; None means the Alpenglow config."""
+    cfg = config or ALPENGLOW_CONFIG
+    if channel_name in cfg["team_channel_names"]:
         return "skip"
-    if channel_name in CHANNEL_EXCEPTIONS:
-        return CHANNEL_EXCEPTIONS[channel_name]
+    if channel_name in cfg["channel_exceptions"]:
+        return cfg["channel_exceptions"][channel_name]
     return category_decision
 
 
-def roles_for_tours(tours) -> list[str]:
+def roles_for_tours(tours, config=None):
     """Roles a verified member gets for the tour(s) they're placed in.
 
     Always includes Teams (every verified member gets it); Pro and/or
     Accessible for the placed tours, in GATE_ROLE_NAMES order.
+    config is a get_config() dict; None means the Alpenglow config.
     """
-    picked = {TOUR_ROLE[t] for t in (tours or []) if t in TOUR_ROLE}
+    cfg = config or ALPENGLOW_CONFIG
+    picked = {cfg["tour_role"][t] for t in (tours or []) if t in cfg["tour_role"]}
     picked.add("Teams")
-    return [r for r in GATE_ROLE_NAMES if r in picked]
+    return [r for r in cfg["gate_role_names"] if r in picked]

@@ -158,5 +158,62 @@ class TestButtonConstants(unittest.TestCase):
         self.assertIn("Complete your profile", gc.GATE_MESSAGE_TEXT)
 
 
+class TestGGAConfig(unittest.TestCase):
+    """The GGA gate map (Cayden, 2026-12-04): same map as Alpenglow, but
+    the ProTour role is named "Pro" and the board's admin role is "admin".
+    Category names are the API listing's exact strings (2026-12-03) —
+    the live dry run is what proves them against the real server."""
+
+    GGA_CATEGORIES = [
+        "🏢 Clubhouse", "⛳ Welcome", "🏌️ProTour", "📝 Text channels",
+        "🎙️Voice Channels", "📣 Announcements", "🏌️♂️ GGAccessible",
+        "⛳ GGA Teams", "GGA Qualifier Tour",
+    ]
+
+    def test_every_gga_category_resolves(self):
+        for name in self.GGA_CATEGORIES:
+            decision = gc.role_for_category(name, gc.GGA_CONFIG)
+            self.assertNotEqual(decision, "skip", name)
+
+    def test_gga_pro_role(self):
+        self.assertEqual(
+            gc.role_for_category("🏌️ProTour", gc.GGA_CONFIG), "Pro")
+        self.assertEqual(
+            gc.role_for_category("🏌️♂️ GGAccessible", gc.GGA_CONFIG),
+            "Accessible")
+
+    def test_gga_clubhouse_closed_and_welcome_open(self):
+        self.assertIsNone(
+            gc.role_for_category("🏢 Clubhouse", gc.GGA_CONFIG))
+        self.assertEqual(
+            gc.role_for_category("⛳ Welcome", gc.GGA_CONFIG), "open")
+
+    def test_gga_roles_for_tours(self):
+        self.assertEqual(gc.roles_for_tours(["protour"], gc.GGA_CONFIG),
+                         ["Pro", "Teams"])
+        self.assertEqual(
+            gc.roles_for_tours(["protour", "ggaccessible"], gc.GGA_CONFIG),
+            ["Pro", "Accessible", "Teams"])
+        self.assertEqual(gc.roles_for_tours(["ggaccessible"], gc.GGA_CONFIG),
+                         ["Accessible", "Teams"])
+
+    def test_get_config(self):
+        self.assertIs(gc.get_config(gc.ALPENGLOW_GUILD_ID),
+                      gc.ALPENGLOW_CONFIG)
+        self.assertIs(gc.get_config(gc.GGA_GUILD_ID), gc.GGA_CONFIG)
+        self.assertIs(gc.get_config(1494041887022121023), gc.GGA_CONFIG)
+        with self.assertRaises(ValueError):
+            gc.get_config("123")
+
+    def test_gga_message_text(self):
+        text = gc.GGA_CONFIG["gate_message_text"]
+        self.assertIn("GGA", text)
+        self.assertIn("5 or better gets Pro and", text)
+        self.assertIn("Complete your profile", text)
+
+    def test_gga_board_admin_role(self):
+        self.assertEqual(gc.GGA_CONFIG["gate_status_admin_roles"], ("admin",))
+
+
 if __name__ == "__main__":
     unittest.main()

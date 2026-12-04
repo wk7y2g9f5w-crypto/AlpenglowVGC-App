@@ -1,19 +1,22 @@
-"""One-time setup for the AlpenglowVGC new-member gate (Cayden, 2026-12-02).
+"""One-time setup for the new-member gate (Cayden, 2026-12-02 AlpenglowVGC;
+2026-12-04 GGA).
 
 Usage (from the Render Shell, where DISCORD_TOKEN is an env var):
-    python3 setup_gate.py            # dry run: prints the plan, changes nothing
-    python3 setup_gate.py --apply    # applies the gate for real
+    python3 setup_gate.py                 # dry run, AlpenglowVGC
+    python3 setup_gate.py --apply         # applies the gate for real
+    python3 setup_gate.py --guild gga     # dry run for GGA instead
+    python3 setup_gate.py --guild gga --apply
 
 Pure REST (no gateway), same style as remap_server.py / make_team_roles.py.
 Idempotent: rerunning reuses existing roles, skips locks that already
 match, and skips posting the button when it is already there. The token is
 read from the environment (or .env for local use) and never printed.
 
-SAFETY: refuses to touch any guild other than AlpenglowVGC
-(1552784688576466994).
+SAFETY: refuses to touch any guild other than the one named by --guild
+(AlpenglowVGC 1552784688576466994 or GGA 1494041887022121023).
 
 What it does:
-- Reuses the ProTour / Accessible / Teams roles (creates any that are
+- Reuses the gate roles (creates any that are
   missing, plain roles with no permissions).
 - Applies the channel locks from src/gate_config.py, at the CATEGORY level
   (channels inherit), plus channel-level entries only for the exceptions
@@ -27,7 +30,7 @@ What it does:
   button message is already there).
 - Probes whether the bot can hand out the gate roles (adds then removes
   Teams on its own member record) and warns if its role sits too low —
-  the bot's role must sit above ProTour / Accessible / Teams.
+  the bot's role must sit above the gate roles.
 
 The verification flow itself (button -> form -> Golf+ check -> roles) is
 handled by the bot's gate cog (src/cogs/gate.py); this script only sets
@@ -45,7 +48,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from src import gate_config as gc  # noqa: E402
 
 API = "https://discord.com/api/v10"  # api.discord.com is blocked; discord.com/api works
-TARGET_GUILD_ID = "1552784688576466994"  # AlpenglowVGC — the ONLY guild this touches
+# --guild names the guild this touches; anything else is refused.
+GUILD_CHOICES = {"alpenglow": gc.ALPENGLOW_GUILD_ID, "gga": gc.GGA_GUILD_ID}
+TARGET_GUILD_ID = gc.ALPENGLOW_GUILD_ID  # default; main() reassigns it
 
 VIEW_CHANNEL = 1 << 10
 MANAGE_CHANNELS = 1 << 4
@@ -203,13 +208,13 @@ def check_permissions(gid):
     return me["id"], member["roles"], roles
 
 
-def find_gate_message(chan_id):
+def find_gate_message(chan_id, custom_id=gc.GATE_BUTTON_CUSTOM_ID):
     """The already-posted gate button message in a channel, or None."""
     msgs = api("GET", f"/channels/{chan_id}/messages?limit=20")
     for m in msgs:
         for row in m.get("components", []):
             for comp in row.get("components", []):
-                if comp.get("custom_id") == gc.GATE_BUTTON_CUSTOM_ID:
+                if comp.get("custom_id") == custom_id:
                     return m
     return None
 
@@ -231,13 +236,20 @@ def probe_role_assignment(gid, bot_user_id, role_id, role_name):
 
 
 def main():
+    global TARGET_GUILD_ID
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true",
                     help="actually make changes (default is dry run)")
+    ap.add_argument("--guild", choices=sorted(GUILD_CHOICES),
+                    default="alpenglow",
+                    help="which server to gate (default alpenglow)")
     args = ap.parse_args()
 
-    print("Gate setup: ProTour / Accessible / Teams roles + channel locks "
-          "+ profile button")
+    cfg = gc.get_config(GUILD_CHOICES[args.guild])
+    TARGET_GUILD_ID = cfg["guild_id"]
+    role_names = " / ".join(cfg["gate_role_names"])
+    print(f"Gate setup: {role_names} roles + channel locks "
+          f"+ profile button")
     print(f"Mode: {'APPLY' if args.apply else 'DRY RUN (no changes)'}")
 
     guilds = api("GET", "/users/@me/guilds")
@@ -245,7 +257,7 @@ def main():
     if not guild:
         raise SystemExit(
             f"Target guild {TARGET_GUILD_ID} not found. Is the bot still in it?")
-    print(f"Guild: {guild['name']} ({guild['id']}) — AlpenglowVGC only, "
+    print(f"Guild: {guild['name']} ({guild['id']}) — {cfg['guild_name']} only, "
           f"refusing any other guild by design.")
 
     bot_user_id, bot_role_ids, roles = check_permissions(TARGET_GUILD_ID)
@@ -271,7 +283,7 @@ def main():
 
     # --- Roles -----------------------------------------------------------
     print("\nRoles:")
-    for name in gc.GATE_ROLE_NAMES:
+    for name in cfg["gate_role_names"]:
         role = role_by_name.get(name)
         if role is None:
             print(f"  CREATE role '{name}' (missing)")
@@ -284,7 +296,7 @@ def main():
     # --- Channel plan ----------------------------------------------------
     plan = []  # (kind, name, id, decision, desired, current, status)
     for cat in categories:
-        decision = gc.role_for_category(cat["name"])
+        decision = gc.role_for_category(cat["name"], cfg)
         if decision in ("open", "skip"):
             plan.append(("category", cat["name"], cat["id"], decision,
                          None, cat.get("permission_overwrites", []),
@@ -307,15 +319,15 @@ def main():
         if chan["type"] == TYPE_CATEGORY:
             continue
         parent = cat_by_id.get(chan.get("parent_id") or "")
-        cat_decision = gc.role_for_category(parent["name"]) if parent else "skip"
-        decision = gc.role_for_channel(chan["name"], cat_decision)
+        cat_decision = gc.role_for_category(parent["name"], cfg) if parent else "skip"
+        decision = gc.role_for_channel(chan["name"], cat_decision, cfg)
         if decision in ("open", "skip"):
             continue  # inherits the open category / untouched team channel
         role = role_by_name.get(decision) if decision else None
         role_id = role["id"] if role else None
         want = desired_overwrites(TARGET_GUILD_ID, role_id, bot_role_ids)
         current = chan.get("permission_overwrites", [])
-        if chan["name"] in gc.CHANNEL_EXCEPTIONS:
+        if chan["name"] in cfg["channel_exceptions"]:
             status = "already locked" if overwrites_satisfy(current, want) else "set"
             plan.append(("channel", chan["name"], chan["id"], decision, want,
                          current, status))
@@ -343,7 +355,8 @@ def main():
         else:
             print(f"  {label}: -> '{decision}' — {status}")
 
-    gate_msg = find_gate_message(setup_chan["id"])
+    gate_msg = find_gate_message(setup_chan["id"],
+                                 cfg["gate_button_custom_id"])
     print(f"\nButton: {'already posted in #gga-profile-setup' if gate_msg else 'to post in #gga-profile-setup'}")
 
     if not args.apply:
@@ -363,7 +376,7 @@ def main():
             return None
 
     # 1. Create missing roles.
-    for name in gc.GATE_ROLE_NAMES:
+    for name in cfg["gate_role_names"]:
         if name in role_by_name:
             continue
         created = safe(f"create role '{name}'",
@@ -400,19 +413,19 @@ def main():
     if gate_msg is None:
         posted = safe("post gate button",
                       lambda: api("POST", f"/channels/{setup_chan['id']}/messages",
-                                  {"content": gc.GATE_MESSAGE_TEXT,
+                                  {"content": cfg["gate_message_text"],
                                    "components": [{"type": 1, "components": [{
                                        "type": 2, "style": 1,
-                                       "label": gc.GATE_BUTTON_LABEL,
-                                       "custom_id": gc.GATE_BUTTON_CUSTOM_ID}]}]}))
+                                       "label": cfg["gate_button_label"],
+                                       "custom_id": cfg["gate_button_custom_id"]}]}]}))
         if posted is not None:
             print("  Posted the profile-setup button in #gga-profile-setup")
-    elif gate_msg.get("content") != gc.GATE_MESSAGE_TEXT:
+    elif gate_msg.get("content") != cfg["gate_message_text"]:
         updated = safe(
             "update gate button text",
             lambda: api("PATCH",
                         f"/channels/{setup_chan['id']}/messages/{gate_msg['id']}",
-                        {"content": gc.GATE_MESSAGE_TEXT}))
+                        {"content": cfg["gate_message_text"]}))
         if updated is not None:
             print("  Updated the profile-setup button text in #gga-profile-setup")
 
@@ -427,8 +440,8 @@ def main():
         if chan["type"] == TYPE_CATEGORY:
             continue
         parent = cat_by_id.get(chan.get("parent_id") or "")
-        cat_decision = gc.role_for_category(parent["name"]) if parent else "skip"
-        decision = gc.role_for_channel(chan["name"], cat_decision)
+        cat_decision = gc.role_for_category(parent["name"], cfg) if parent else "skip"
+        decision = gc.role_for_channel(chan["name"], cat_decision, cfg)
         if decision in ("open", "skip"):
             continue
         role = role_by_name.get(decision) if decision else None
@@ -441,7 +454,8 @@ def main():
         else:
             bad += 1
             print(f"  !! #{chan['name']}: NOT gated as expected")
-    gate_msg = find_gate_message(setup_chan["id"])
+    gate_msg = find_gate_message(setup_chan["id"],
+                                 cfg["gate_button_custom_id"])
     if gate_msg:
         print("  Button: present in #gga-profile-setup")
     else:
@@ -454,7 +468,7 @@ def main():
               "verified members get their tours.")
     if not probe_ok:
         print("\n  !! WARNING: the bot could not hand out the Teams role — "
-              "drag its role (TourGuide) above ProTour / Accessible / Teams "
+              f"drag its role (TourGuide) above {role_names} "
               "in Server Settings → Roles, then members' verifications will "
               "fail to grant roles until that is fixed.")
     if errors:
