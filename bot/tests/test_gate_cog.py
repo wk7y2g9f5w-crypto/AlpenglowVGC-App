@@ -4,6 +4,7 @@ granting, and the gate profile DB helpers.
 Run with:  .venv/bin/python -m unittest discover -s tests
 """
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -41,7 +42,10 @@ class FakeMember:
 
 
 class FakeGuild:
-    def __init__(self, roles=None, forbid_create=False):
+    def __init__(self, roles=None, forbid_create=False, id=None):
+        # Default is the Alpenglow guild; pass id=int(gc.GGA_GUILD_ID)
+        # for GGA (the cog resolves config from the guild id).
+        self.id = id if id is not None else int(gc.ALPENGLOW_GUILD_ID)
         self.roles = list(roles or [])
         self._forbid_create = forbid_create
         self.created = []
@@ -146,6 +150,13 @@ class TestSuccessMessage(unittest.TestCase):
         self.assertIn(note, msg)
         self.assertIn("your handicap places you in: ProTour", msg)
 
+    def test_gga_labels(self):
+        msg = gate.success_message("Alumec", -5.9, ["Pro"], ["Teams"], [],
+                                   config=gc.GGA_CONFIG)
+        self.assertIn("your handicap places you in: Pro", msg)
+        self.assertIn("Welcome to Golf Geeks Association!", msg)
+        self.assertNotIn("ProTour", msg)
+
 
 class TestGrantGateRoles(unittest.IsolatedAsyncioTestCase):
     async def test_creates_missing_and_grants(self):
@@ -215,7 +226,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
                       content)
         self.assertTrue(ephemeral)
         profile = await db.get_gate_profile(
-            self.db_path, "636300639814549513")
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
         self.assertIsNotNone(profile)
         self.assertEqual(profile["golf_username"], "Alumec")
         self.assertEqual(profile["golf_user_id"], 1341525)
@@ -243,7 +254,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
             await gate.handle_verification(
                 ix, "Alumec", "Discord", "41", "America/New_York", "")
         profile = await db.get_gate_profile(
-            self.db_path, "636300639814549513")
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
         self.assertEqual(profile["tours"], ["ggaccessible"])
         self.assertEqual(
             sorted(r.name for r in ix.user.roles),
@@ -260,7 +271,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
             await gate.handle_verification(
                 ix, "Alumec", "YouTube", "28", None, "Denvr")
         profile = await db.get_gate_profile(
-            self.db_path, "636300639814549513")
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
         self.assertEqual(profile["timezone"], "America/Denver")
         content, _ = ix.followup.sent[0]
         self.assertNotIn("couldn't match the timezone", content)
@@ -276,7 +287,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
             await gate.handle_verification(
                 ix, "Alumec", "YouTube", "28", None, "somewhere made up")
         profile = await db.get_gate_profile(
-            self.db_path, "636300639814549513")
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
         self.assertIsNotNone(profile)
         self.assertIsNone(profile["timezone"])
         content, _ = ix.followup.sent[0]
@@ -293,7 +304,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         content, _ = ix.followup.sent[0]
         self.assertIn("No Golf+ player named **Nobody**", content)
         self.assertIsNone(await db.get_gate_profile(
-            self.db_path, "636300639814549513"))
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513"))
         self.assertEqual(ix.user.roles, [])
 
     async def test_unavailable_saves_nothing(self):
@@ -306,7 +317,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
                 ix, "Alumec", "A friend", "34", "America/Denver", "")
         self.assertIn("Golf+ didn't answer", ix.followup.sent[0][0])
         self.assertIsNone(await db.get_gate_profile(
-            self.db_path, "636300639814549513"))
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513"))
 
     async def test_ambiguous(self):
         ix = self._interaction()
@@ -339,7 +350,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Age needs to be a whole number",
                           ix.response.sent[-1][0])
         self.assertIsNone(await db.get_gate_profile(
-            self.db_path, "636300639814549513"))
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513"))
 
     async def test_empty_heard_from_rejected_before_verify(self):
         ix = self._interaction()
@@ -364,7 +375,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         member = FakeMember(636300639814549513, roles=[teams, accessible])
         ix = self._interaction(member=member, guild=guild)
         # First verified with a bad handicap: Accessible only.
-        await db.save_gate_profile(self.db_path, "636300639814549513",
+        await db.save_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513",
                                    "Alumec", 1341525, 10.0, ["ggaccessible"])
         async def _verify(session, name):
             return ok_verification()
@@ -373,7 +384,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
             await gate.handle_verification(
                 ix, "Alumec", "A friend", "34", "America/Denver", "")
         profile = await db.get_gate_profile(
-            self.db_path, "636300639814549513")
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
         self.assertEqual(profile["tours"], ["protour", "ggaccessible"])
         # ProTour was created and granted; Accessible/Teams were already held.
         self.assertIn("ProTour", [r.name for r in member.roles])
@@ -396,7 +407,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         self.assertIn("couldn't hand out", content)
         # Profile still saved even though roles failed.
         self.assertIsNotNone(await db.get_gate_profile(
-            self.db_path, "636300639814549513"))
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513"))
 
 
 class TestGateModalPayload(unittest.IsolatedAsyncioTestCase):
@@ -457,13 +468,13 @@ class TestGateProfileDb(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     async def test_save_get_list_round_trip(self):
-        await db.save_gate_profile(self.db_path, "111", "Alumec", 1341525,
+        await db.save_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "111", "Alumec", 1341525,
                                    -5.9, ["protour"],
                                    heard_from="Discord", age=34,
                                    timezone="America/Denver")
-        await db.save_gate_profile(self.db_path, "222", "Stoogetime", 999,
+        await db.save_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "222", "Stoogetime", 999,
                                    2.5, ["ggaccessible"])
-        row = await db.get_gate_profile(self.db_path, "111")
+        row = await db.get_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "111")
         self.assertEqual(row["golf_username"], "Alumec")
         self.assertEqual(row["golf_user_id"], 1341525)
         self.assertEqual(row["pro_handicap"], -5.9)
@@ -471,19 +482,19 @@ class TestGateProfileDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["heard_from"], "Discord")
         self.assertEqual(row["age"], 34)
         self.assertEqual(row["timezone"], "America/Denver")
-        rows = await db.list_gate_profiles(self.db_path)
+        rows = await db.list_gate_profiles(self.db_path, gc.ALPENGLOW_GUILD_ID)
         self.assertEqual(len(rows), 2)
-        self.assertIsNone(await db.get_gate_profile(self.db_path, "999"))
+        self.assertIsNone(await db.get_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "999"))
 
     async def test_resave_updates_in_place(self):
-        await db.save_gate_profile(self.db_path, "111", "Alumec", 1341525,
+        await db.save_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "111", "Alumec", 1341525,
                                    -5.9, ["protour"])
-        await db.save_gate_profile(self.db_path, "111", "Alumec", 1341525,
+        await db.save_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "111", "Alumec", 1341525,
                                    -6.1, ["protour", "ggaccessible"])
-        row = await db.get_gate_profile(self.db_path, "111")
+        row = await db.get_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "111")
         self.assertEqual(row["pro_handicap"], -6.1)
         self.assertEqual(row["tours"], ["protour", "ggaccessible"])
-        self.assertEqual(len(await db.list_gate_profiles(self.db_path)), 1)
+        self.assertEqual(len(await db.list_gate_profiles(self.db_path, gc.ALPENGLOW_GUILD_ID)), 1)
 
 
 class TestFirstVerifiedDb(unittest.IsolatedAsyncioTestCase):
@@ -498,14 +509,14 @@ class TestFirstVerifiedDb(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     async def test_resave_keeps_first_verified(self):
-        await db.save_gate_profile(self.db_path, "111", "Alumec", 1341525,
+        await db.save_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "111", "Alumec", 1341525,
                                    -5.9, ["protour"])
-        first = (await db.get_gate_profile(self.db_path, "111"))[
+        first = (await db.get_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "111"))[
             "first_verified_at"]
         self.assertIsNotNone(first)
-        await db.save_gate_profile(self.db_path, "111", "Alumec", 1341525,
+        await db.save_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "111", "Alumec", 1341525,
                                    -6.1, ["protour", "ggaccessible"])
-        row = await db.get_gate_profile(self.db_path, "111")
+        row = await db.get_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "111")
         self.assertEqual(row["first_verified_at"], first)
         self.assertNotEqual(row["verified_at"], first)
 
@@ -633,8 +644,8 @@ class FakeBoardChannel:
 
 
 class FakeBoardGuild:
-    def __init__(self, roles=None):
-        self.id = 1552784688576466994
+    def __init__(self, roles=None, id=None):
+        self.id = id if id is not None else 1552784688576466994
         self.roles = list(roles or [])
         self.text_channels = []
         self.categories = []
@@ -697,6 +708,15 @@ class TestGateBoardOverwrites(unittest.TestCase):
         overwrites = gate.gate_status_overwrites(guild)
         self.assertEqual(len(overwrites), 2)  # @everyone + the bot
 
+    def test_gga_admin_role(self):
+        # GGA's admin role is lowercase "admin"; "Admin" is not it.
+        guild = FakeBoardGuild(id=int(gc.GGA_GUILD_ID),
+                               roles=[FakeBoardRole("admin"),
+                                      FakeBoardRole("Admin")])
+        overwrites = gate.gate_status_overwrites(guild, gc.GGA_CONFIG)
+        self.assertTrue(overwrites[guild.roles[0]].view_channel)
+        self.assertNotIn(guild.roles[1], overwrites)
+
 
 class TestGateBoardChannel(unittest.IsolatedAsyncioTestCase):
     async def test_creates_in_welcome_category(self):
@@ -720,13 +740,23 @@ class TestGateBoardChannel(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             channel.overwrites[guild.roles[0]].view_channel)
 
+    async def test_creates_with_gga_config(self):
+        guild = FakeBoardGuild(id=int(gc.GGA_GUILD_ID),
+                               roles=[FakeBoardRole("admin")])
+        guild.categories.append(FakeBoardCategory("⛳ Welcome"))
+        channel = await gate.ensure_gate_status_channel(guild, gc.GGA_CONFIG)
+        self.assertEqual(channel.name, "gate-status")
+        self.assertEqual(channel.category.name, "⛳ Welcome")
+        self.assertTrue(
+            channel.overwrites[guild.roles[0]].view_channel)
+
 
 class TestGateBoardRefresh(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self.tmp.name, "test.db")
         await db.init_db(self.db_path)
-        await db.save_gate_profile(self.db_path, "111", "Alumec", 1341525,
+        await db.save_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "111", "Alumec", 1341525,
                                    -5.9, ["protour"])
         self.guild = FakeBoardGuild()
         self.bot = FakeBoardBot(self.db_path, [self.guild])
@@ -765,6 +795,211 @@ class TestGateBoardRefresh(unittest.IsolatedAsyncioTestCase):
         self.assertIn("run /post-gate-status again", status)
         self.assertIsNone(await db.get_gate_board(self.db_path,
                                                    self.guild.id))
+
+
+class TestGateGuildScoping(unittest.IsolatedAsyncioTestCase):
+    """Profiles are keyed per guild (Cayden, 2026-12-04): a member in
+    both guilds holds one profile per guild, and neither guild's board
+    ever lists the other's verifiers."""
+
+    ALP = gc.ALPENGLOW_GUILD_ID
+    GGA = gc.GGA_GUILD_ID
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "test.db")
+        await db.init_db(self.db_path)
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+
+    async def test_same_member_two_guilds_no_leak(self):
+        await db.save_gate_profile(self.db_path, self.ALP, "111", "Alumec",
+                                   1341525, -5.9, ["protour"])
+        await db.save_gate_profile(self.db_path, self.GGA, "111", "Alumec",
+                                   1341525, 10.0, ["ggaccessible"])
+        alp = await db.get_gate_profile(self.db_path, self.ALP, "111")
+        gga = await db.get_gate_profile(self.db_path, self.GGA, "111")
+        self.assertEqual(alp["pro_handicap"], -5.9)
+        self.assertEqual(alp["tours"], ["protour"])
+        self.assertEqual(gga["pro_handicap"], 10.0)
+        self.assertEqual(gga["tours"], ["ggaccessible"])
+        alp_rows = await db.list_gate_profiles(self.db_path, self.ALP)
+        gga_rows = await db.list_gate_profiles(self.db_path, self.GGA)
+        self.assertEqual(len(alp_rows), 1)
+        self.assertEqual(len(gga_rows), 1)
+        self.assertEqual(alp_rows[0]["pro_handicap"], -5.9)
+        self.assertEqual(gga_rows[0]["pro_handicap"], 10.0)
+
+    async def test_resave_in_one_guild_leaves_the_other(self):
+        await db.save_gate_profile(self.db_path, self.ALP, "111", "Alumec",
+                                   1341525, -5.9, ["protour"])
+        await db.save_gate_profile(self.db_path, self.GGA, "111", "Alumec",
+                                   1341525, -5.9, ["protour"])
+        await db.save_gate_profile(self.db_path, self.ALP, "111", "Alumec",
+                                   1341525, -6.1,
+                                   ["protour", "ggaccessible"])
+        self.assertEqual(
+            (await db.get_gate_profile(self.db_path, self.ALP, "111"))[
+                "pro_handicap"],
+            -6.1)
+        self.assertEqual(
+            (await db.get_gate_profile(self.db_path, self.GGA, "111"))[
+                "pro_handicap"],
+            -5.9)
+
+    async def test_migration_backfills_legacy_rows_to_alpenglow(self):
+        # A database from before guild scoping: gate_profiles keyed on
+        # discord_id alone, no guild_id column. init_db must rebuild
+        # the table and backfill every row to Alpenglow — the live DB
+        # only ever held Alpenglow profiles.
+        path = os.path.join(self.tmp.name, "old.db")
+        con = sqlite3.connect(path)
+        con.execute(
+            "CREATE TABLE gate_profiles("
+            " discord_id TEXT PRIMARY KEY,"
+            " golf_username TEXT NOT NULL,"
+            " golf_user_id INTEGER NOT NULL,"
+            " pro_handicap REAL,"
+            " tours TEXT NOT NULL DEFAULT '[]',"
+            " heard_from TEXT, age INTEGER, timezone TEXT,"
+            " verified_at TEXT NOT NULL,"
+            " first_verified_at TEXT)")
+        con.execute(
+            "INSERT INTO gate_profiles (discord_id, golf_username,"
+            " golf_user_id, pro_handicap, tours, verified_at,"
+            " first_verified_at)"
+            " VALUES ('111', 'Alumec', 1341525, -5.9, '[\"protour\"]',"
+            " '2026-12-02T00:00:00+00:00', '2026-12-02T00:00:00+00:00')")
+        con.commit()
+        con.close()
+        await db.init_db(path)
+        row = await db.get_gate_profile(path, self.ALP, "111")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["golf_username"], "Alumec")
+        self.assertEqual(row["guild_id"], self.ALP)
+        self.assertEqual(row["pro_handicap"], -5.9)
+        self.assertEqual(row["tours"], ["protour"])
+        self.assertEqual(await db.list_gate_profiles(path, self.GGA), [])
+        # A later GGA verify of the same member doesn't clobber it.
+        await db.save_gate_profile(path, self.GGA, "111", "Alumec", 1341525,
+                                   10.0, ["ggaccessible"])
+        self.assertEqual(
+            (await db.get_gate_profile(path, self.ALP, "111"))[
+                "pro_handicap"],
+            -5.9)
+
+
+class TestHandleVerificationGGA(unittest.IsolatedAsyncioTestCase):
+    """The same button flow in GGA hands out GGA's role names."""
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "test.db")
+        await db.init_db(self.db_path)
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+
+    def _interaction(self, member=None, guild=None):
+        return FakeInteraction(
+            member or FakeMember(636300639814549513),
+            guild or FakeGuild(id=int(gc.GGA_GUILD_ID)), self.db_path)
+
+    async def test_gga_grants_pro_not_protour(self):
+        ix = self._interaction()
+
+        async def _verify(session, name):
+            return ok_verification()
+
+        with patch.object(golfplus, "verify_username",
+                          side_effect=_verify):
+            await gate.handle_verification(
+                ix, "Alumec", "A friend", "34", "America/Denver", "")
+        content, _ = ix.followup.sent[0]
+        self.assertIn("Verified as **Alumec**", content)
+        self.assertIn("your handicap places you in: Pro, GGAccessible",
+                      content)
+        self.assertIn("Welcome to Golf Geeks Association!", content)
+        self.assertNotIn("ProTour", content)
+        self.assertEqual(sorted(r.name for r in ix.user.roles),
+                         ["Accessible", "Pro", "Teams"])
+        profile = await db.get_gate_profile(
+            self.db_path, gc.GGA_GUILD_ID, "636300639814549513")
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile["tours"], ["protour", "ggaccessible"])
+        # Nothing landed in Alpenglow.
+        self.assertIsNone(await db.get_gate_profile(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513"))
+
+    async def test_unknown_guild_raises_not_falls_back(self):
+        ix = self._interaction(guild=FakeGuild(id=123))
+        with self.assertRaises(ValueError):
+            await gate.handle_verification(
+                ix, "Alumec", "A friend", "34", "America/Denver", "")
+        self.assertIsNone(await db.get_gate_profile(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513"))
+        self.assertEqual(ix.user.roles, [])
+
+
+class TestGateBoardRefreshMultiGuild(unittest.IsolatedAsyncioTestCase):
+    """The 15-minute refresh covers every guild with a board, each
+    with its own profiles and tour labels."""
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "test.db")
+        await db.init_db(self.db_path)
+        await db.save_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID,
+                                   "111", "Alumec", 1341525, -5.9,
+                                   ["protour"])
+        await db.save_gate_profile(self.db_path, gc.GGA_GUILD_ID,
+                                   "222", "Stoogetime", 999, 10.0,
+                                   ["ggaccessible"])
+        self.alp = FakeBoardGuild(id=int(gc.ALPENGLOW_GUILD_ID))
+        self.gga = FakeBoardGuild(id=int(gc.GGA_GUILD_ID))
+        self.bot = FakeBoardBot(self.db_path, [self.alp, self.gga])
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+
+    def _post_board(self, guild, channel_id, message_id):
+        channel = FakeBoardChannel(channel_id, "gate-status")
+        msg = FakeBoardMessage(message_id, "old")
+        channel.messages[message_id] = msg
+        guild._channels_by_id[channel_id] = channel
+        return channel, msg
+
+    async def test_refresh_all_updates_each_guilds_board(self):
+        _, alp_msg = self._post_board(self.alp, 10, 20)
+        _, gga_msg = self._post_board(self.gga, 11, 21)
+        await db.set_gate_board(self.db_path, self.alp.id, 10, 20)
+        await db.set_gate_board(self.db_path, self.gga.id, 11, 21)
+        await gate.refresh_all_gate_boards(self.bot)
+        self.assertEqual(len(alp_msg.edited), 1)
+        self.assertEqual(len(gga_msg.edited), 1)
+        self.assertIn("Alumec", alp_msg.edited[0])
+        self.assertNotIn("Stoogetime", alp_msg.edited[0])
+        self.assertIn("Stoogetime", gga_msg.edited[0])
+        self.assertNotIn("Alumec", gga_msg.edited[0])
+        # Each board uses its own guild's tour labels.
+        self.assertIn("ProTour", alp_msg.edited[0])
+        self.assertIn("GGAccessible", gga_msg.edited[0])
+        self.assertNotIn("ProTour", gga_msg.edited[0])
+
+    async def test_guild_without_board_is_skipped(self):
+        _, alp_msg = self._post_board(self.alp, 10, 20)
+        await db.set_gate_board(self.db_path, self.alp.id, 10, 20)
+        await gate.refresh_all_gate_boards(self.bot)
+        self.assertEqual(len(alp_msg.edited), 1)
+
+    async def test_refresh_gga_board_uses_gga_labels(self):
+        _, gga_msg = self._post_board(self.gga, 11, 21)
+        await db.set_gate_board(self.db_path, self.gga.id, 11, 21)
+        status = await gate.refresh_gate_board(self.bot, self.gga)
+        self.assertIn("board updated", status)
+        self.assertIn("Stoogetime", gga_msg.edited[0])
+        self.assertIn("GGAccessible", gga_msg.edited[0])
 
 
 if __name__ == "__main__":

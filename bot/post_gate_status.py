@@ -29,12 +29,14 @@ TARGET_GUILD_ID = 1552784688576466994  # AlpenglowVGC
 
 async def apply_board(bot, guild) -> str:
     """Ensure the channel and post/refresh the board. Returns a status line."""
-    channel = await gate.ensure_gate_status_channel(guild)
+    cfg = gc.get_config(guild.id)
+    channel = await gate.ensure_gate_status_channel(guild, cfg)
     row = await db.get_gate_board(bot.db_path, guild.id)
     if row is not None:
         return await gate.refresh_gate_board(bot, guild)
-    profiles = await db.list_gate_profiles(bot.db_path)
-    text = gate.render_gate_status(profiles, datetime.now(timezone.utc))
+    profiles = await db.list_gate_profiles(bot.db_path, guild.id)
+    text = gate.render_gate_status(
+        profiles, datetime.now(timezone.utc), cfg)
     message = await channel.send(text)
     await db.set_gate_board(bot.db_path, guild.id, channel.id, message.id)
     return f"board posted in {channel.mention}"

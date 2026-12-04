@@ -568,7 +568,8 @@ CREATE TABLE IF NOT EXISTS team_name_registry(
   created_at TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS gate_profiles(
-  discord_id TEXT PRIMARY KEY,
+  guild_id TEXT NOT NULL,
+  discord_id TEXT NOT NULL,
   golf_username TEXT NOT NULL,
   golf_user_id INTEGER NOT NULL,
   pro_handicap REAL,
@@ -577,7 +578,8 @@ CREATE TABLE IF NOT EXISTS gate_profiles(
   age INTEGER,
   timezone TEXT,
   verified_at TEXT NOT NULL,
-  first_verified_at TEXT
+  first_verified_at TEXT,
+  PRIMARY KEY (guild_id, discord_id)
 );
 CREATE TABLE IF NOT EXISTS gate_board(
   guild_id TEXT PRIMARY KEY,
@@ -706,6 +708,10 @@ async def _migrate(db_path: str) -> None:
       2026-12-02).
     - Adds gate_profiles.heard_from / age / timezone when missing (gate
       form v2, Cayden 2026-12-03).
+    - Rebuilds gate_profiles with a (guild_id, discord_id) primary key
+      when guild_id is missing (gate goes live in GGA too, Cayden
+      2026-12-04): pre-existing rows backfill to the Alpenglow guild id
+      — a member in both guilds now holds one profile per guild.
     - Adds scorecards.submitted_by when missing.
     - Adds tee_time_players.team_id (which tournament team the rep is
       playing for) and teams.partner_name (typed non-app partner) when
@@ -808,6 +814,45 @@ async def _migrate(db_path: str) -> None:
                 await con.execute(
                     f"ALTER TABLE gate_profiles ADD COLUMN {col} {ddl}")
                 await con.commit()
+        # Gate goes guild-scoped (Cayden, 2026-12-04 — the gate goes
+        # live in GGA too). The old table keyed on discord_id alone, so
+        # a member in both guilds could only hold one profile; the new
+        # key is (guild_id, discord_id). SQLite can't ALTER a primary
+        # key, so the table is rebuilt (copy-preserve, same pattern as
+        # the tournaments/scorecards rebuilds above). Pre-existing rows
+        # backfill to Alpenglow — every profile in the live DB came
+        # from there; GGA profiles start empty.
+        if "guild_id" not in gate_cols:
+            await con.execute(
+                """CREATE TABLE gate_profiles_new(
+                  guild_id TEXT NOT NULL,
+                  discord_id TEXT NOT NULL,
+                  golf_username TEXT NOT NULL,
+                  golf_user_id INTEGER NOT NULL,
+                  pro_handicap REAL,
+                  tours TEXT NOT NULL DEFAULT '[]',
+                  heard_from TEXT,
+                  age INTEGER,
+                  timezone TEXT,
+                  verified_at TEXT NOT NULL,
+                  first_verified_at TEXT,
+                  PRIMARY KEY (guild_id, discord_id)
+                )"""
+            )
+            await con.execute(
+                """INSERT INTO gate_profiles_new
+                  (guild_id, discord_id, golf_username, golf_user_id,
+                   pro_handicap, tours, heard_from, age, timezone,
+                   verified_at, first_verified_at)
+                SELECT '1552784688576466994', discord_id, golf_username,
+                   golf_user_id, pro_handicap, tours, heard_from, age,
+                   timezone, verified_at, first_verified_at
+                FROM gate_profiles"""
+            )
+            await con.execute("DROP TABLE gate_profiles")
+            await con.execute(
+                "ALTER TABLE gate_profiles_new RENAME TO gate_profiles")
+            await con.commit()
         # Witness co-submit (Cayden 2026-10-17): a solo card on a
         # witness-rule tee time waits at awaiting_witness = 1 until a
         # joined witness co-submits; witness_discord_id /
@@ -1614,11 +1659,17 @@ async def set_golfplus_handle(db_path, discord_id: str, handle: str | None) -> N
 
 
 # ------------------------------------------------------------ gate profiles
-async def save_gate_profile(db_path, discord_id: str, golf_username: str,
+async def save_gate_profile(db_path, guild_id, discord_id: str,
+                            golf_username: str,
                             golf_user_id: int, pro_handicap: float | None,
                             tours, heard_from=None, age=None,
                             timezone=None) -> None:
     """Insert or replace a verified gate profile (new-member gate).
+
+    Keyed on (guild_id, discord_id) — a member verified in both guilds
+    holds one profile per guild, and re-verifying in one never touches
+    the other. guild_id is required (no default): a forgotten guild
+    must fail loudly, not silently land in Alpenglow.
 
     Re-verifying updates the row (username, handicap, tours, and the
     form answers) and refreshes verified_at. first_verified_at is set
@@ -1632,35 +1683,41 @@ async def save_gate_profile(db_path, discord_id: str, golf_username: str,
     await _execute(
         db_path,
         "INSERT INTO gate_profiles"
-        " (discord_id, golf_username, golf_user_id, pro_handicap, tours,"
-        " heard_from, age, timezone, verified_at, first_verified_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        " ON CONFLICT(discord_id) DO UPDATE SET"
+        " (guild_id, discord_id, golf_username, golf_user_id, pro_handicap,"
+        " tours, heard_from, age, timezone, verified_at, first_verified_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(guild_id, discord_id) DO UPDATE SET"
         " golf_username = excluded.golf_username,"
         " golf_user_id = excluded.golf_user_id,"
         " pro_handicap = excluded.pro_handicap,"
         " tours = excluded.tours, heard_from = excluded.heard_from,"
         " age = excluded.age, timezone = excluded.timezone,"
         " verified_at = excluded.verified_at",
-        (discord_id, golf_username, golf_user_id, pro_handicap,
-         json.dumps(list(tours)), heard_from, age, timezone, now, now),
+        (str(guild_id), discord_id, golf_username, golf_user_id,
+         pro_handicap, json.dumps(list(tours)), heard_from, age, timezone,
+         now, now),
     )
 
 
-async def get_gate_profile(db_path, discord_id: str) -> dict | None:
+async def get_gate_profile(db_path, guild_id, discord_id: str) -> dict | None:
     row = await _fetchone(
-        db_path, "SELECT * FROM gate_profiles WHERE discord_id = ?",
-        (discord_id,),
+        db_path,
+        "SELECT * FROM gate_profiles WHERE guild_id = ? AND discord_id = ?",
+        (str(guild_id), discord_id),
     )
     if row is not None:
         row["tours"] = _json_str_list(row.get("tours"))
     return row
 
 
-async def list_gate_profiles(db_path) -> list[dict]:
+async def list_gate_profiles(db_path, guild_id) -> list[dict]:
+    """Verified profiles for one guild only — a GGA board never lists
+    Alpenglow verifiers, and vice versa."""
     rows = await _fetchall(
         db_path,
-        "SELECT * FROM gate_profiles ORDER BY verified_at ASC",
+        "SELECT * FROM gate_profiles WHERE guild_id = ?"
+        " ORDER BY verified_at ASC",
+        (str(guild_id),),
     )
     for row in rows:
         row["tours"] = _json_str_list(row.get("tours"))
