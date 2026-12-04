@@ -196,6 +196,15 @@ class TestGGAConfig(unittest.TestCase):
                 "protour-hall-of-fame", "Pro", gc.GGA_CONFIG),
             "open")
 
+    def test_gga_onboarding_channels_stay_open(self):
+        # Cayden 2026-12-04 (reversing the remove-from-onboarding call):
+        # the other three onboarding channels stay open too.
+        for name in ("protour-settings", "protour-schedule",
+                     "protour-trophy-case"):
+            self.assertEqual(
+                gc.role_for_channel(name, "Pro", gc.GGA_CONFIG),
+                "open", name)
+
     def test_gga_roles_for_tours(self):
         self.assertEqual(gc.roles_for_tours(["protour"], gc.GGA_CONFIG),
                          ["Pro", "Teams"])

@@ -267,6 +267,11 @@ GGA_CONFIG = {
         # Discord refuses to hide it (onboarding channel, code 350003),
         # so the gate leaves it alone instead of failing on it.
         "protour-hall-of-fame": "open",
+        # Cayden 2026-12-04 (reversing the remove-from-onboarding call):
+        # these three are onboarding channels too — leave them open.
+        "protour-settings": "open",
+        "protour-schedule": "open",
+        "protour-trophy-case": "open",
     },
     "open_channel_names": OPEN_CHANNEL_NAMES,
     "team_channel_names": TEAM_CHANNEL_NAMES,
