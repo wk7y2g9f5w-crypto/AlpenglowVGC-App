@@ -188,6 +188,14 @@ class TestGGAConfig(unittest.TestCase):
         self.assertEqual(
             gc.role_for_category("⛳ Welcome", gc.GGA_CONFIG), "open")
 
+    def test_gga_hall_of_fame_stays_open(self):
+        # Cayden 2026-12-04: protour-hall-of-fame stays open to everyone
+        # (Discord won't hide an onboarding channel, code 350003).
+        self.assertEqual(
+            gc.role_for_channel(
+                "protour-hall-of-fame", "Pro", gc.GGA_CONFIG),
+            "open")
+
     def test_gga_roles_for_tours(self):
         self.assertEqual(gc.roles_for_tours(["protour"], gc.GGA_CONFIG),
                          ["Pro", "Teams"])
