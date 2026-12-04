@@ -250,8 +250,12 @@ GGA_CONFIG = {
         "🏌️ProTour": "Pro",
         "📝 Text channels": "Teams",
         "🎙️Voice Channels": "Teams",
-        "📣 Announcements": "Teams",
-        "🏌️♂️ GGAccessible": "Accessible",
+        # Exact bytes from the API (2026-12-04 repr): Announcements is the
+        # LOUDSPEAKER U+1F4E2, not the megaphone U+1F4E3; GGAccessible's
+        # golfer is the ZWJ sequence U+1F3CC U+FE0F U+200D U+2642 U+FE0F.
+        # Both look identical to the wrong ones — don't "fix" by eye.
+        "📢 Announcements": "Teams",
+        "🏌️‍♂️ GGAccessible": "Accessible",
         "⛳ GGA Teams": "Teams",
         "GGA Qualifier Tour": "Teams",
     },

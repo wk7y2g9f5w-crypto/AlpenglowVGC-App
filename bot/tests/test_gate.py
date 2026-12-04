@@ -166,7 +166,7 @@ class TestGGAConfig(unittest.TestCase):
 
     GGA_CATEGORIES = [
         "🏢 Clubhouse", "⛳ Welcome", "🏌️ProTour", "📝 Text channels",
-        "🎙️Voice Channels", "📣 Announcements", "🏌️♂️ GGAccessible",
+        "🎙️Voice Channels", "📢 Announcements", "🏌️‍♂️ GGAccessible",
         "⛳ GGA Teams", "GGA Qualifier Tour",
     ]
 
@@ -179,7 +179,7 @@ class TestGGAConfig(unittest.TestCase):
         self.assertEqual(
             gc.role_for_category("🏌️ProTour", gc.GGA_CONFIG), "Pro")
         self.assertEqual(
-            gc.role_for_category("🏌️♂️ GGAccessible", gc.GGA_CONFIG),
+            gc.role_for_category("🏌️‍♂️ GGAccessible", gc.GGA_CONFIG),
             "Accessible")
 
     def test_gga_clubhouse_closed_and_welcome_open(self):
