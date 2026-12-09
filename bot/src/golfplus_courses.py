@@ -174,11 +174,12 @@ COURSE_PARS = {
     # Note: the ladies' card plays holes 3 and 13 as par 5 (total 73); men's standard is 72.
     "Royal Portrush Valley Links": [5, 3, 4, 5, 4, 3, 4, 5, 3, 4, 4, 5, 4, 5, 3, 4, 3, 4],
 
-    # "Cliffs" (Golf+ fictional original; total par 71): NO entry yet.
-    # Front 9 verified from Golf+ Tour pages: [4, 5, 4, 3, 4, 4, 4, 3, 4]
-    # = 35, so the back 9 sums to 36 — but the individual back-9 hole
-    # pars are not published anywhere. Read them from inside the game
-    # and add the full 18 here; until then Cliffs pars stay manual.
+    # Source: Golf+ in-game scorecard (golfplusvr.com "Scramble Round at
+    # Cliffs", Cayden 2026-12-08): front 9 [4, 5, 4, 3, 4, 4, 4, 3, 4] =
+    # 35, back 9 [4, 4, 4, 3, 5, 3, 4, 5, 4] = 36, total par 71.
+    # Front 9 corroborated by Golf+ Tour pages; the back 9 was unpublished
+    # anywhere until Cayden sent the in-game scorecard.
+    "Cliffs": [4, 5, 4, 3, 4, 4, 4, 3, 4, 4, 4, 4, 3, 5, 3, 4, 5, 4],
 }
 
 
