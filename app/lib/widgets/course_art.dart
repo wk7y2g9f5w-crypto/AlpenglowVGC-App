@@ -26,6 +26,9 @@ const _courseArt = {
   'lofoten-links': 'Lofoten Links',
   'muirfield-village': 'Muirfield Village',
   'spyglass-hill': 'Spyglass Hill',
+  'buffalo-ridge': 'Buffalo Ridge',
+  'cliffs': 'Cliffs',
+  'fields-ranch-west': 'Fields Ranch West',
 };
 
 /// Asset path for a course's background art, or null when the course has
