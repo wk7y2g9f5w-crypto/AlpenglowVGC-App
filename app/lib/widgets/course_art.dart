@@ -24,6 +24,8 @@ const _courseArt = {
   'bay-hill-club-lodge': 'Bay Hill Club & Lodge',
   'castle-pines-golf-club': 'Castle Pines Golf Club',
   'lofoten-links': 'Lofoten Links',
+  'muirfield-village': 'Muirfield Village',
+  'spyglass-hill': 'Spyglass Hill',
 };
 
 /// Asset path for a course's background art, or null when the course has
