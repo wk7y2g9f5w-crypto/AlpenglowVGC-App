@@ -54,6 +54,8 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
   final _formKey = GlobalKey<FormState>();
   final _nameCtrl = TextEditingController();
   final _descCtrl = TextEditingController();
+  // Purse in credits (Cayden 2026-12-09): blank = no purse.
+  final _purseCtrl = TextEditingController();
 
   List<GolfCourse> _courses = [];
   bool _loadingCourses = true;
@@ -166,6 +168,7 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
   void dispose() {
     _nameCtrl.dispose();
     _descCtrl.dispose();
+    _purseCtrl.dispose();
     super.dispose();
   }
 
@@ -403,6 +406,9 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
         rounds: rounds,
         seasonId: _seasonId,
         teamScoring: _needsTeamScoring ? _teamScoring : null,
+        purse: _purseCtrl.text.trim().isEmpty
+            ? null
+            : int.tryParse(_purseCtrl.text.trim()),
       );
       if (mounted) {
         showSnack(context, 'Tournament created.');
@@ -645,6 +651,27 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
                       },
                     ),
                   ],
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    controller: _purseCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Purse (credits)',
+                      border: OutlineInputBorder(),
+                      helperText: 'Optional. Split by finishing position '
+                          '(PGA percentages, top 20) when the tournament '
+                          'completes. Leave blank for no purse.',
+                    ),
+                    validator: (v) {
+                      final text = v?.trim() ?? '';
+                      if (text.isEmpty) return null;
+                      final n = int.tryParse(text);
+                      if (n == null || n < 0) {
+                        return 'Enter a whole number of credits (0 or more)';
+                      }
+                      return null;
+                    },
+                  ),
                   const SizedBox(height: 12),
                   SeasonPicker(
                     activeSeasons: _activeSeasons,

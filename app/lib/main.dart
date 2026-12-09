@@ -8,6 +8,7 @@ import 'screens/login_screen.dart';
 import 'screens/profile_screen.dart';
 import 'screens/settings_screen.dart';
 import 'screens/tournaments_screen.dart';
+import 'screens/wallet_screen.dart';
 import 'services/api_client.dart';
 import 'services/auth.dart';
 import 'services/push.dart';
@@ -171,7 +172,8 @@ class _HomeShellState extends State<HomeShell> {
   bool _gated = false;
 
   static const int _profileTab = 1;
-  static const int _settingsTab = 2;
+  static const int _walletTab = 2;
+  static const int _settingsTab = 3;
 
   @override
   void initState() {
@@ -204,7 +206,10 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   void _onTabSelected(int i) {
-    if (_gated && i != _profileTab && i != _settingsTab) {
+    if (_gated &&
+        i != _profileTab &&
+        i != _walletTab &&
+        i != _settingsTab) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
           content: Text(
               'Add your Golf+ username on the Profile tab to continue.')));
@@ -225,6 +230,7 @@ class _HomeShellState extends State<HomeShell> {
           settings: widget.settings,
           gateActive: _gated,
           onHandleSaved: _onHandleSaved),
+      WalletScreen(auth: widget.auth, settings: widget.settings),
       SettingsScreen(auth: widget.auth, settings: widget.settings),
     ];
     return Scaffold(
@@ -235,6 +241,7 @@ class _HomeShellState extends State<HomeShell> {
         items: const [
           _NavItem(icon: Icons.emoji_events, label: 'Home'),
           _NavItem(icon: Icons.person, label: 'Profile'),
+          _NavItem(icon: Icons.account_balance_wallet, label: 'Wallet'),
           _NavItem(icon: Icons.settings, label: 'Settings'),
         ],
       ),

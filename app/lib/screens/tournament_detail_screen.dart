@@ -260,6 +260,11 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
   Future<void> _editDetails() async {
     final nameCtrl = TextEditingController(text: _tournament.name);
     final courseCtrl = TextEditingController(text: _tournament.course ?? '');
+    // Purse in credits (Cayden 2026-12-09): blank = no purse. A wrong
+    // purse is correctable here — on a completed event the server
+    // re-pays the new purse (or removes the payout when cleared).
+    final purseCtrl = TextEditingController(
+        text: _tournament.purse?.toString() ?? '');
     DateTime? start = _parseDate(_tournament.startDate);
     DateTime? end = _parseDate(_tournament.endDate);
 
@@ -316,6 +321,16 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                 TextField(
                   controller: courseCtrl,
                   decoration: const InputDecoration(labelText: 'Course'),
+                ),
+                TextField(
+                  controller: purseCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Purse (credits)',
+                    helperText: 'Optional. Split by finishing position '
+                        '(PGA percentages, top 20) when the tournament '
+                        'completes. Blank = no purse.',
+                  ),
                 ),
                 const SizedBox(height: 8),
                 DropdownButtonFormField<String>(
@@ -427,6 +442,19 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
     );
     if (saved != true || !mounted) return;
 
+    // Purse: blank clears it, a whole number sets it. Invalid input
+    // aborts the save (the dialog has no form validation of its own).
+    final purseText = purseCtrl.text.trim();
+    int? pursePick;
+    if (purseText.isNotEmpty) {
+      pursePick = int.tryParse(purseText);
+      if (pursePick == null || pursePick < 0) {
+        showSnack(context, 'Purse must be a whole number of credits (0 or more).',
+            error: true);
+        return;
+      }
+    }
+
     final fields = <String, dynamic>{};
     final name = nameCtrl.text.trim();
     if (name.isNotEmpty && name != _tournament.name) fields['name'] = name;
@@ -434,6 +462,7 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
     if (course.isNotEmpty && course != (_tournament.course ?? '')) {
       fields['course'] = course;
     }
+    if (pursePick != _tournament.purse) fields['purse'] = pursePick;
     final startIso = start == null ? null : _iso(start!);
     if (startIso != _tournament.startDate) fields['start_date'] = startIso;
     final endIso = end == null ? null : _iso(end!);
@@ -810,6 +839,17 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
   String _iso(DateTime d) =>
       '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
 
+  /// "10,000" — thousands separator for a purse in credits.
+  String _formatPurse(int purse) {
+    final s = purse.toString();
+    final buf = StringBuffer();
+    for (var i = 0; i < s.length; i++) {
+      if (i > 0 && (s.length - i) % 3 == 0) buf.write(',');
+      buf.write(s[i]);
+    }
+    return buf.toString();
+  }
+
   Widget _header(Tournament t) {
     final art = courseArtAsset(t.course);
     const overlay = LinearGradient(
@@ -873,6 +913,10 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                     : '🏆 No season',
                 style: const TextStyle(
                     color: Colors.white70, fontSize: 14)),
+            if (t.purse != null)
+              Text('💰 Purse: ${_formatPurse(t.purse!)} credits',
+                  style: const TextStyle(
+                      color: Colors.white70, fontSize: 14)),
             if (t.isMultiRound) ...[
               const SizedBox(height: 4),
               const Text('Follow settings below for round setup in Golf+',

@@ -213,6 +213,10 @@ class Tournament {
   final String? pinPosition;
   final String? windStrength;
   final String? greenSpeed;
+
+  /// Purse in credits (Cayden 2026-12-09): split by finishing position
+  /// at completion (PGA percentages, top 20). Null = no purse.
+  final int? purse;
   final bool registered;
   final List<int>? pars;
   final int numRounds;
@@ -242,6 +246,7 @@ class Tournament {
     this.pinPosition,
     this.windStrength,
     this.greenSpeed,
+    this.purse,
     required this.registered,
     this.pars,
     this.numRounds = 1,
@@ -265,6 +270,7 @@ class Tournament {
         pinPosition: j['pin_position']?.toString(),
         windStrength: j['wind_strength']?.toString(),
         greenSpeed: j['green_speed']?.toString(),
+        purse: (j['purse'] as num?)?.toInt(),
         registered: j['registered'] == true,
         pars: (j['pars'] as List?)
             ?.map((e) => (e as num).toInt())

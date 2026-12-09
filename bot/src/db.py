@@ -87,6 +87,14 @@ def effective_round_format(t: dict, r: dict) -> str:
 # migration. NULL outside gga_teams, and on gga_teams events that don't
 # need it (single-round scramble).
 TEAM_SCORINGS = ("cumulative",)
+
+# Wallet (Cayden 2026-12-09): in-app credits. Every player gets this
+# one-time starting balance (a 'starting_balance' ledger entry) when
+# their player row is created, and pre-existing players backfill it in
+# _migrate. Never granted twice to the same player.
+WALLET_STARTING_BALANCE = 1000
+WALLET_ENTRY_TYPES = ("starting_balance", "purse_earning", "bet_stake",
+                      "bet_payout", "adjustment")
 TEAM_SCORING_LABELS = {
     "cumulative": "Cumulative",
 }
@@ -131,7 +139,8 @@ CREATE TABLE IF NOT EXISTS tournaments(
   wind_strength TEXT NOT NULL DEFAULT 'moderate'
     CHECK(wind_strength IN ('low','moderate','severe')),
   green_speed TEXT NOT NULL DEFAULT 'pro'
-    CHECK(green_speed IN ('veryfast','pro'))
+    CHECK(green_speed IN ('veryfast','pro')),
+  purse INTEGER CHECK(purse IS NULL OR purse >= 0)
 );
 CREATE TABLE IF NOT EXISTS rounds(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -342,6 +351,24 @@ CREATE TABLE IF NOT EXISTS tournament_leaders(
   leader_key TEXT NOT NULL,
   leader_sort TEXT NOT NULL
 );
+-- Wallet (Cayden 2026-12-09): in-app credits ledger. amount > 0 is a
+-- credit, < 0 a debit. type is one of 'starting_balance' (the one-time
+-- 1,000-credit welcome grant), 'purse_earning' (tournament purse payout),
+-- 'bet_stake' / 'bet_payout' (reserved for betting — not built yet),
+-- 'adjustment' (crew correction). Balance is SUM(amount) per player.
+CREATE TABLE IF NOT EXISTS wallet_ledger(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  player_discord_id TEXT NOT NULL,
+  amount INTEGER NOT NULL,
+  type TEXT NOT NULL CHECK(type IN ('starting_balance','purse_earning',
+    'bet_stake','bet_payout','adjustment')),
+  tournament_id INTEGER REFERENCES tournaments(id) ON DELETE SET NULL,
+  round_id INTEGER,
+  description TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wallet_player ON wallet_ledger(player_discord_id);
+CREATE INDEX IF NOT EXISTS idx_wallet_tournament ON wallet_ledger(tournament_id);
 CREATE INDEX IF NOT EXISTS idx_seasons_guild ON seasons(guild_id);
 CREATE INDEX IF NOT EXISTS idx_season_points_season ON season_points(season_id);
 CREATE TABLE IF NOT EXISTS outbox(
@@ -805,6 +832,11 @@ async def _migrate(db_path: str) -> None:
                 "ALTER TABLE tournaments ADD COLUMN team_scoring TEXT"
                 " CHECK(team_scoring IN ('cumulative'))"
             )
+        if "purse" not in cols:
+            await con.execute(
+                "ALTER TABLE tournaments ADD COLUMN purse INTEGER"
+                " CHECK(purse IS NULL OR purse >= 0)"
+            )
         await con.commit()
 
         cur = await con.execute("PRAGMA table_info(players)")
@@ -1138,7 +1170,8 @@ async def _migrate(db_path: str) -> None:
                   wind_strength TEXT NOT NULL DEFAULT 'moderate'
                     CHECK(wind_strength IN ('low','moderate','severe')),
                   green_speed TEXT NOT NULL DEFAULT 'pro'
-                    CHECK(green_speed IN ('veryfast','pro'))
+                    CHECK(green_speed IN ('veryfast','pro')),
+                  purse INTEGER CHECK(purse IS NULL OR purse >= 0)
                 )"""
             )
             await con.execute(
@@ -1146,11 +1179,11 @@ async def _migrate(db_path: str) -> None:
                   (id, guild_id, name, format, league, team_scoring, holes, course, pars, description,
                    status, created_by, created_at, leaderboard_channel_id,
                    leaderboard_message_id, start_date, end_date,
-                   tee_position, pin_position, wind_strength, green_speed)
+                   tee_position, pin_position, wind_strength, green_speed, purse)
                 SELECT id, guild_id, name, format, league, team_scoring, holes, course, pars, description,
                    status, created_by, created_at, leaderboard_channel_id,
                    leaderboard_message_id, start_date, end_date,
-                   tee_position, pin_position, wind_strength, green_speed
+                   tee_position, pin_position, wind_strength, green_speed, purse
                 FROM tournaments"""
             )
             await con.execute("DROP TABLE tournaments")
@@ -1403,6 +1436,24 @@ async def _migrate(db_path: str) -> None:
                   UNIQUE (format, discord_id))""")
             await con.commit()
 
+        # Wallet (Cayden 2026-12-09): every player gets the one-time
+        # 1,000-credit starting balance. The wallet_ledger table is
+        # created by the SCHEMA executescript above, so pre-existing
+        # databases backfill here; new players get it in upsert_player.
+        # Single INSERT...SELECT, idempotent — the NOT EXISTS guard
+        # means a re-run grants nothing twice.
+        await con.execute(
+            "INSERT INTO wallet_ledger (player_discord_id, amount, type,"
+            " description, created_at)"
+            " SELECT p.discord_id, ?, 'starting_balance',"
+            " 'Welcome bonus — 1,000 starting credits', ?"
+            " FROM players p WHERE NOT EXISTS (SELECT 1 FROM wallet_ledger w"
+            " WHERE w.player_discord_id = p.discord_id"
+            " AND w.type = 'starting_balance')",
+            (WALLET_STARTING_BALANCE, utcnow_iso()),
+        )
+        await con.commit()
+
 
 def _dicts(rows) -> list[dict]:
     return [dict(r) for r in rows]
@@ -1438,7 +1489,8 @@ async def create_tournament(db_path, guild_id, name, format, holes, course,
                             tee_position="middle", pin_position="white",
                             wind_strength="moderate",
                             green_speed="pro", league="protour",
-                            team_scoring=None, rounds=None) -> int:
+                            team_scoring=None, rounds=None,
+                            purse=None) -> int:
     """Create a tournament plus its rounds.
 
     ``rounds`` is an optional list of dicts with tee_position/pin_position/
@@ -1458,15 +1510,17 @@ async def create_tournament(db_path, guild_id, name, format, holes, course,
     """
     league = validate_league(league)
     scoring = validate_team_scoring(team_scoring)
+    if purse is not None and (not isinstance(purse, int) or purse < 0):
+        raise ValueError("purse must be a non-negative integer of credits")
     lastrowid, _ = await _execute(
         db_path,
         "INSERT INTO tournaments (guild_id, name, format, league, team_scoring, holes, course, pars,"
         " description, status, created_by, created_at, start_date, end_date,"
-        " tee_position, pin_position, wind_strength, green_speed)"
-        " VALUES (?,?,?,?,?,?,?,?,?,'registration_open', ?, ?, ?, ?, ?, ?, ?, ?)",
+        " tee_position, pin_position, wind_strength, green_speed, purse)"
+        " VALUES (?,?,?,?,?,?,?,?,?,'registration_open', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (guild_id, name, format, league, scoring, holes, course, pars, description,
          created_by, utcnow_iso(), start_date, end_date,
-         tee_position, pin_position, wind_strength, green_speed),
+         tee_position, pin_position, wind_strength, green_speed, purse),
     )
     if not rounds:
         rounds = [{"tee_position": tee_position,
@@ -1702,6 +1756,10 @@ async def upsert_player(db_path, discord_id, display_name) -> None:
         " ON CONFLICT(discord_id) DO UPDATE SET display_name = excluded.display_name",
         (discord_id, display_name),
     )
+    # Wallet (Cayden 2026-12-09): a new player gets the one-time
+    # 1,000-credit starting balance at creation/verification; the grant
+    # is idempotent, so re-upserts (every login) are a no-op.
+    await ensure_starting_balance(db_path, discord_id)
 
 
 async def get_player(db_path, discord_id) -> dict | None:
@@ -2694,12 +2752,15 @@ _UNSET = object()
 
 async def update_tournament(db_path, tournament_id, *, name=None,
                             description=None, start_date=None, end_date=None,
-                            course=None, league=None, team_scoring=_UNSET) -> bool:
+                            course=None, league=None, team_scoring=_UNSET,
+                            purse=_UNSET) -> bool:
     """Update safe tournament fields (never format/holes/rounds — those
     would corrupt existing scorecards). Returns True when a row changed.
 
     team_scoring: _UNSET (default) leaves it alone, None clears it
     (used when a tournament leaves the gga_teams league), a mode sets it.
+    purse: _UNSET leaves it alone, None clears it (no purse), a
+    non-negative integer sets it (credits).
     """
     sets, params = [], []
     if name is not None:
@@ -2723,6 +2784,11 @@ async def update_tournament(db_path, tournament_id, *, name=None,
     if team_scoring is not _UNSET:
         sets.append("team_scoring = ?")
         params.append(validate_team_scoring(team_scoring))
+    if purse is not _UNSET:
+        if purse is not None and (not isinstance(purse, int) or purse < 0):
+            raise ValueError("purse must be a non-negative integer of credits")
+        sets.append("purse = ?")
+        params.append(purse)
     if not sets:
         return False
     params.append(tournament_id)
@@ -3629,6 +3695,115 @@ async def get_season_standings(db_path, season_id) -> list[dict]:
         " ORDER BY total_points DESC, tournaments_played DESC, discord_id ASC",
         (season_id,),
     )
+
+
+# ------------------------------------------------------------------- wallet
+# In-app credits (Cayden 2026-12-09). The ledger is append-only in
+# spirit: balances are SUM(amount) per player, and purse payouts are
+# corrected by deleting + re-paying (never by editing an entry in
+# place) so a wrong purse stays fixable. bet_stake / bet_payout are
+# reserved types for the betting step — no betting logic writes them yet.
+async def ensure_starting_balance(db_path, discord_id) -> bool:
+    """Grant the one-time 1,000-credit starting balance. Returns True
+    when a new entry was created, False when the player already has one."""
+    _, rowcount = await _execute(
+        db_path,
+        "INSERT INTO wallet_ledger (player_discord_id, amount, type,"
+        " description, created_at)"
+        " SELECT ?, ?, 'starting_balance',"
+        " 'Welcome bonus — 1,000 starting credits', ?"
+        " WHERE NOT EXISTS (SELECT 1 FROM wallet_ledger"
+        " WHERE player_discord_id = ? AND type = 'starting_balance')",
+        (discord_id, WALLET_STARTING_BALANCE, utcnow_iso(), discord_id),
+    )
+    return rowcount > 0
+
+
+async def add_wallet_entry(db_path, discord_id, amount, type,
+                           tournament_id=None, round_id=None,
+                           description=None) -> int:
+    """Append one ledger entry. Returns the entry id."""
+    if type not in WALLET_ENTRY_TYPES:
+        raise ValueError(f"Unknown wallet entry type '{type}'")
+    lastrowid, _ = await _execute(
+        db_path,
+        "INSERT INTO wallet_ledger (player_discord_id, amount, type,"
+        " tournament_id, round_id, description, created_at)"
+        " VALUES (?,?,?,?,?,?,?)",
+        (discord_id, amount, type, tournament_id, round_id, description,
+         utcnow_iso()),
+    )
+    return lastrowid
+
+
+async def get_wallet_balance(db_path, discord_id) -> int:
+    """Current credit balance: SUM(amount) over the player's ledger."""
+    row = await _fetchone(
+        db_path,
+        "SELECT COALESCE(SUM(amount), 0) AS balance FROM wallet_ledger"
+        " WHERE player_discord_id = ?",
+        (discord_id,),
+    )
+    return int(row["balance"]) if row else 0
+
+
+async def get_wallet_entries(db_path, discord_id, limit=50,
+                             offset=0) -> list[dict]:
+    """Most-recent-first ledger entries, with the tournament name when
+    the entry is tied to one."""
+    return await _fetchall(
+        db_path,
+        "SELECT w.*, t.name AS tournament_name FROM wallet_ledger w"
+        " LEFT JOIN tournaments t ON t.id = w.tournament_id"
+        " WHERE w.player_discord_id = ?"
+        " ORDER BY w.created_at DESC, w.id DESC LIMIT ? OFFSET ?",
+        (discord_id, limit, offset),
+    )
+
+
+async def get_wallet_earnings(db_path, discord_id) -> list[dict]:
+    """Per-tournament purse earnings: tournament, total credits, and
+    the event's end date. Most recent first. The finishing position is
+    NOT here — season_points only records it when the event counts
+    toward a season, so the API looks it up from the final standings
+    instead (see api/main.py get_my_earnings)."""
+    return await _fetchall(
+        db_path,
+        "SELECT w.tournament_id, t.name AS tournament_name,"
+        " SUM(w.amount) AS amount, t.end_date AS date,"
+        " MAX(w.created_at) AS earned_at"
+        " FROM wallet_ledger w"
+        " JOIN tournaments t ON t.id = w.tournament_id"
+        " WHERE w.player_discord_id = ? AND w.type = 'purse_earning'"
+        " GROUP BY w.tournament_id"
+        " ORDER BY earned_at DESC",
+        (discord_id,),
+    )
+
+
+async def has_purse_payout(db_path, tournament_id) -> bool:
+    """True when this tournament already has purse_earning entries —
+    the idempotency guard for finalization (a re-run must not double-pay)."""
+    row = await _fetchone(
+        db_path,
+        "SELECT COUNT(*) AS c FROM wallet_ledger"
+        " WHERE tournament_id = ? AND type = 'purse_earning'",
+        (tournament_id,),
+    )
+    return bool(row and row["c"])
+
+
+async def delete_purse_payout(db_path, tournament_id) -> int:
+    """Remove a tournament's purse_earning entries (purse correction:
+    a wrong purse is fixed by deleting the old payout and re-paying).
+    Returns the number of rows deleted."""
+    _, rowcount = await _execute(
+        db_path,
+        "DELETE FROM wallet_ledger WHERE tournament_id = ?"
+        " AND type = 'purse_earning'",
+        (tournament_id,),
+    )
+    return rowcount
 
 
 # ------------------------------------------------------------------- leaders

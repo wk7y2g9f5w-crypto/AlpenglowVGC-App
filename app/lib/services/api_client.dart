@@ -203,6 +203,9 @@ class ApiClient {
     // per-round formats ride in the rounds payload (each round map may
     // carry a 'format' key for Mixed tournaments).
     String? teamScoring,
+    // Purse in credits (Cayden 2026-12-09): split by finishing position
+    // at completion. Null = no purse.
+    int? purse,
   }) async {
     final payload = <String, dynamic>{
       'name': name,
@@ -220,6 +223,7 @@ class ApiClient {
         'description': description,
       if (seasonId != null) 'season_id': seasonId,
       if (teamScoring != null) 'team_scoring': teamScoring,
+      if (purse != null) 'purse': purse,
     };
     if (rounds != null) payload['rounds'] = rounds;
     final body = await _post('/api/tournaments', payload);
@@ -254,6 +258,25 @@ class ApiClient {
   /// Finalize a tournament: posts final standings + awards season points (crew).
   Future<void> completeTournament(String tournamentId) async {
     await _post('/api/tournaments/$tournamentId/complete');
+  }
+
+  // --- Wallet (Cayden 2026-12-09): in-app credits -------------------------
+  // The wallet belongs to the logged-in player: current balance +
+  // recent ledger entries, and per-tournament earnings.
+
+  Future<Map<String, dynamic>> getWallet() async {
+    final body = await _get('/api/wallet/me');
+    return (body as Map<String, dynamic>? ?? {});
+  }
+
+  Future<List<Map<String, dynamic>>> getWalletEarnings() async {
+    final body = await _get('/api/wallet/me/earnings');
+    final list = body is Map
+        ? (body['earnings'] as List? ?? [])
+        : (body as List? ?? []);
+    return list
+        .map((e) => (e as Map<String, dynamic>? ?? {}))
+        .toList(growable: false);
   }
 
   /// Close a tournament immediately, no standings or points (crew).

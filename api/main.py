@@ -928,6 +928,8 @@ def _tournament_json(t: dict, registered: bool,
         "pin_position": t.get("pin_position"),
         "wind_strength": t.get("wind_strength"),
         "green_speed": t.get("green_speed"),
+        # Purse in credits (Cayden 2026-12-09); None = no purse.
+        "purse": t.get("purse"),
         "pars": pars,
         "registered": registered,
         # Season(s) this tournament counts toward (Cayden 2026-10-18:
@@ -1045,6 +1047,20 @@ class TournamentUpdate(BaseModel):
     # leaderboard and, for completed tournaments, re-awards season
     # points. None = leave it alone.
     team_scoring: str | None = None
+    # Purse (Cayden 2026-12-09): credits split by finishing position.
+    # Absent = leave it alone; a value sets it; explicit null clears it
+    # (no purse). The endpoint reads model_fields_set to tell an
+    # explicit null from an absent field.
+    purse: int | None = None
+
+    @field_validator("purse")
+    @classmethod
+    def _purse_nonnegative(cls, v: int | None) -> int | None:
+        if v is None:
+            return None
+        if v < 0:
+            raise ValueError("purse must be a non-negative number of credits")
+        return v
 
     @field_validator("team_scoring")
     @classmethod
@@ -1099,7 +1115,10 @@ class TournamentUpdate(BaseModel):
             for v in (self.name, self.description, self.start_date,
                       self.end_date, self.course, self.league,
                       self.team_scoring)
-        ):
+        ) and "purse" not in self.model_fields_set:
+            # An explicit purse counts as a change even when it is null
+            # (clearing the purse) — model_fields_set tells an explicit
+            # null from an absent field.
             raise ValueError("nothing to change: pass at least one field")
         return self
 
@@ -1225,6 +1244,9 @@ class TournamentCreate(BaseModel):
     green_speed: str = "pro"
     pars: str | None = None  # comma-separated override; auto-filled when omitted
     description: str | None = None
+    # Purse (Cayden 2026-12-09): in-app credits split by finishing
+    # position at completion (PGA percentages, top 20). None = no purse.
+    purse: int | None = None
     # Which season's standings this tournament feeds (Cayden
     # 2026-10-18: seasons run side by side; the creator picks).
     # None = counts for no season.
@@ -1319,6 +1341,15 @@ class TournamentCreate(BaseModel):
     def _nine_or_eighteen(cls, v: int) -> int:
         if v not in (9, 18):
             raise ValueError("holes must be 9 or 18")
+        return v
+
+    @field_validator("purse")
+    @classmethod
+    def _purse_nonnegative(cls, v: int | None) -> int | None:
+        if v is None:
+            return None
+        if v < 0:
+            raise ValueError("purse must be a non-negative number of credits")
         return v
 
     @field_validator("tee_position")
@@ -1816,6 +1847,106 @@ async def _refresh_card_rarities(guild_id, discord_ids) -> None:
         pass
 
 
+# --------------------------------------------------------------------------
+# Wallet / purse (Cayden 2026-12-09): in-app credits. A tournament's
+# purse is split by finishing position using PGA Tour percentages for
+# positions 1-20, normalized so the full purse is distributed among
+# the paid finishers. No real money anywhere.
+# --------------------------------------------------------------------------
+PGA_PAYOUT_PCT = [
+    18.0, 10.9, 6.9, 4.9, 4.1, 3.7, 3.45, 3.2, 3.0, 2.8,
+    2.6, 2.4, 2.2, 2.0, 1.9, 1.8, 1.7, 1.6, 1.5, 1.4,
+]
+_PGA_MAX_PAID_POSITION = len(PGA_PAYOUT_PCT)  # 20
+
+
+def split_purse(purse: int, rows: list[dict]) -> list[dict]:
+    """Split a purse (credits) across final-standings rows.
+
+    rows: [{"player_discord_id", "position"}] in standing order — the
+    same positions as season_points / the leaderboard.
+    Returns [{"player_discord_id", "position", "amount"}].
+
+    - Only positions 1-20 are paid (a whole tie group at the cut is
+      included, PGA-style).
+    - Ties split the combined percentages for the tied positions
+      equally (PGA rule).
+    - Percentages are normalized to the paid finishers so the full
+      purse is distributed.
+    - Amounts round to whole credits (half-up); any rounding remainder
+      goes to the winner.
+    """
+    if purse <= 0 or not rows:
+        return []
+    ordered = sorted(rows, key=lambda r: r["position"])
+    groups: list[tuple[int, list[dict]]] = []
+    for r in ordered:
+        pos = int(r["position"])
+        if groups and groups[-1][0] == pos:
+            groups[-1][1].append(r)
+        else:
+            groups.append((pos, [r]))
+    raw: list[tuple[dict, float]] = []
+    for pos, members in groups:
+        if pos > _PGA_MAX_PAID_POSITION:
+            continue
+        k = len(members)
+        combined = sum(
+            PGA_PAYOUT_PCT[pos - 1 + i]
+            for i in range(k)
+            if pos - 1 + i < _PGA_MAX_PAID_POSITION
+        )
+        each = combined / k if k else 0.0
+        for m in members:
+            raw.append((m, each))
+    total_raw = sum(p for _, p in raw)
+    if total_raw <= 0:
+        return []
+    out = []
+    for m, pct in raw:
+        amount = int((pct / total_raw * purse) + 0.5)
+        out.append({"player_discord_id": m["player_discord_id"],
+                    "position": int(m["position"]), "amount": amount})
+    # Rounding remainder goes to the winner (first finisher).
+    remainder = purse - sum(o["amount"] for o in out)
+    if remainder and out:
+        out[0]["amount"] += remainder
+    return out
+
+
+async def award_purse(db_path, tournament_id) -> dict:
+    """Pay a tournament's purse from its final standings. Idempotent:
+    a tournament with purse_earning entries already recorded is never
+    paid twice. Returns {"paid": n, "total": credits} (n = players
+    paid) or {"paid": 0, "reason": ...} when nothing was paid."""
+    t = await db.get_tournament(db_path, tournament_id)
+    if t is None:
+        return {"paid": 0, "reason": "no_tournament"}
+    purse = t.get("purse")
+    if not purse or purse <= 0:
+        return {"paid": 0, "reason": "no_purse"}
+    if await db.has_purse_payout(db_path, tournament_id):
+        return {"paid": 0, "reason": "already_paid"}
+    rows = await lr.final_standings_points(db_path, tournament_id)
+    if not rows:
+        return {"paid": 0, "reason": "no_standings"}
+    splits = split_purse(purse, rows)
+    paid = 0
+    total = 0
+    for s in splits:
+        if s["amount"] <= 0:
+            continue
+        await db.add_wallet_entry(
+            db_path, s["player_discord_id"], s["amount"], "purse_earning",
+            tournament_id=tournament_id,
+            description=f"Purse payout — {t['name']}"
+                        f" (finished P{s['position']})",
+        )
+        paid += 1
+        total += s["amount"]
+    return {"paid": paid, "total": total}
+
+
 async def _reaward_completed_points(t: dict) -> None:
     """Re-award season points for a completed tournament after a change
     that can move its ranking (a round's format, the team-scoring
@@ -1840,6 +1971,9 @@ async def _reaward_completed_points(t: dict) -> None:
         await _refresh_card_rarities(
             t.get("guild_id") or GUILD_ID,
             [r["player_discord_id"] for r in rows])
+    # Purse payout follows the re-award (idempotent — a tournament
+    # already paid is never paid twice).
+    await award_purse(DB_PATH, t["id"])
 
 
 async def _apply_tournament_season(t: dict,
@@ -1876,6 +2010,8 @@ async def _apply_tournament_season(t: dict,
                 await _refresh_card_rarities(
                     t.get("guild_id") or GUILD_ID,
                     [r["player_discord_id"] for r in rows])
+                # Purse payout follows the points (idempotent).
+                await award_purse(DB_PATH, tid)
     return {
         "previous_season_ids": current_ids,
         "points_removed": removed_points,
@@ -1935,6 +2071,7 @@ async def create_tournament(body: TournamentCreate, user: CrewUser) -> dict:
         green_speed=body.green_speed,
         league=body.league,
         team_scoring=body.team_scoring,
+        purse=body.purse,
         rounds=(
             [_validated_round(r, body) for r in body.rounds]
             if body.rounds
@@ -3034,8 +3171,21 @@ async def edit_tournament(
         update_kwargs["team_scoring"] = patch.team_scoring
     elif clear_scoring:
         update_kwargs["team_scoring"] = None
+    # Purse (Cayden 2026-12-09): an explicit value sets it, an explicit
+    # null clears it; absent leaves it alone. model_fields_set tells an
+    # explicit null from an absent field.
+    purse_changed = "purse" in patch.model_fields_set
+    if purse_changed:
+        update_kwargs["purse"] = patch.purse
     changed = await db.update_tournament(DB_PATH, t["id"], **update_kwargs)
     t = await db.get_tournament(DB_PATH, t["id"])
+    if purse_changed and t["status"] == "completed":
+        # A wrong purse must be correctable (Cayden 2026-10-18): the old
+        # payout is removed and the new purse is paid out (or nothing,
+        # when the purse was cleared). Idempotent — award_purse skips a
+        # tournament that already has entries, so the delete runs first.
+        await db.delete_purse_payout(DB_PATH, t["id"])
+        await award_purse(DB_PATH, t["id"])
     if scoring_changed or clear_scoring:
         # A scoring-choice change can move the ranking — completed
         # tournaments' points follow it.
@@ -3189,6 +3339,12 @@ async def _finish_tournament(t: dict, award_points: bool) -> dict:
         except Exception as e:  # never break the finalize itself
             print(f"season points award failed for tournament {t['id']}: {e}")
             season_msg = " (season points could not be awarded — check the logs)"
+        # Purse payout (Cayden 2026-12-09): idempotent, and a failure
+        # here must never break the finalize either.
+        try:
+            await award_purse(DB_PATH, t["id"])
+        except Exception as e:
+            print(f"purse payout failed for tournament {t['id']}: {e}")
     return {"completed": True, "season_msg": season_msg}
 
 
@@ -6379,6 +6535,68 @@ async def delete_me(user: CurrentUser) -> dict:
     """
     await db.delete_player_data(DB_PATH, user["discord_id"])
     return {"deleted": True, "discord_id": user["discord_id"]}
+
+
+# --------------------------------------------------------------------------
+# Wallet (Cayden 2026-12-09): in-app credits. The wallet belongs to the
+# logged-in player — balance, ledger history, and per-tournament
+# earnings. The starting balance is granted on player creation
+# (db.upsert_player) and backfilled in db._migrate; the endpoints
+# ensure it too, so a player created before the wallet existed still
+# gets it on first read.
+# --------------------------------------------------------------------------
+@app.get("/api/wallet/me")
+async def get_my_wallet(user: CurrentUser) -> dict:
+    pid = user["discord_id"]
+    await db.ensure_starting_balance(DB_PATH, pid)
+    balance = await db.get_wallet_balance(DB_PATH, pid)
+    entries = await db.get_wallet_entries(DB_PATH, pid)
+    return {
+        "balance": balance,
+        "entries": [
+            {
+                "id": e["id"],
+                "amount": e["amount"],
+                "type": e["type"],
+                "tournament_id": e.get("tournament_id"),
+                "tournament_name": e.get("tournament_name"),
+                "description": e.get("description"),
+                "created_at": e.get("created_at"),
+            }
+            for e in entries
+        ],
+    }
+
+
+@app.get("/api/wallet/me/earnings")
+async def get_my_earnings(user: CurrentUser) -> dict:
+    pid = user["discord_id"]
+    await db.ensure_starting_balance(DB_PATH, pid)
+    rows = await db.get_wallet_earnings(DB_PATH, pid)
+    # Finishing position comes from the final standings, not
+    # season_points — a tournament only has season_points rows when it
+    # counts toward a season, but the purse pays out either way.
+    out = []
+    for r in rows:
+        position = None
+        try:
+            standings = await lr.final_standings_points(
+                DB_PATH, r["tournament_id"])
+            for s in standings:
+                if s["player_discord_id"] == pid:
+                    position = s["position"]
+                    break
+        except Exception as e:  # standings lookup must not break the list
+            print(f"earnings position lookup failed for"
+                  f" tournament {r['tournament_id']}: {e}")
+        out.append({
+            "tournament_id": r["tournament_id"],
+            "tournament_name": r["tournament_name"],
+            "position": position,
+            "amount": r["amount"],
+            "date": r["date"],
+        })
+    return {"earnings": out}
 
 
 # --------------------------------------------------------------------------
