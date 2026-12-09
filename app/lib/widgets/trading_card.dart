@@ -70,7 +70,8 @@ class _TradingCardWidgetState extends State<TradingCardWidget> {
         }
         _velocity = 0;
         if (_autoSpin && DateTime.now().isAfter(_resumeAutoSpinAt)) {
-          _angle += 0.0045; // ~one full turn in ~23s.
+          // Same direction as a rightward drag (see the drag handler).
+          _angle -= 0.0045; // ~one full turn in ~23s.
         }
       });
     });
@@ -87,7 +88,8 @@ class _TradingCardWidgetState extends State<TradingCardWidget> {
   }
 
   void _flip() {
-    _flipTarget = _angle + math.pi;
+    // Flip the same way a rightward drag turns the card (see below).
+    _flipTarget = _angle - math.pi;
     _velocity = 0;
     _pauseAutoSpin(const Duration(seconds: 6));
   }
@@ -120,10 +122,14 @@ class _TradingCardWidgetState extends State<TradingCardWidget> {
                   _pauseAutoSpin(const Duration(seconds: 4));
                 },
                 onHorizontalDragUpdate: (details) {
-                  // Dragging right spins the card the same way it turns.
+                  // A rightward drag must turn the card to the right.
+                  // Flutter's rotationY is positive toward the left in
+                  // screen terms (y points down), so a positive dx has to
+                  // DECREASE the angle — adding it made the card spin
+                  // the opposite way to the swipe.
                   final delta = details.delta.dx * 0.008;
-                  _angle += delta;
-                  _velocity = delta;
+                  _angle -= delta;
+                  _velocity = -delta;
                 },
                 onHorizontalDragEnd: (_) {
                   _dragging = false;
