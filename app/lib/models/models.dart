@@ -1815,6 +1815,24 @@ class TradingCard {
   final FeaturedRound? featured;
   final AvatarTraits avatarTraits;
 
+  /// Portrait feature set chosen AT RANDOM at mint time (hair, cap,
+  /// jersey, facial hair, expression, background, pose) — the face
+  /// source when the player opted out of a card photo. Null on cards
+  /// minted before it existed. The seeded avatar_traits are legacy
+  /// for faces (Cayden, 2026-12-09) and no longer drive the avatar.
+  final AvatarTraits? avatarFeatures;
+
+  /// True when the player has a card photo on file (likeness
+  /// reference only — the photo itself is never shown on the card).
+  final bool hasCardPhoto;
+
+  /// Bundled generated portrait asset (e.g.
+  /// `assets/avatars/636300639814549513.webp`), or null when the
+  /// player has no portrait yet — then the card shows the
+  /// trait-drawn placeholder instead. Set by the API
+  /// (`avatar_asset` on the card JSON, see bot/src/cards.py).
+  final String? avatarAsset;
+
   const TradingCard({
     this.id,
     required this.guildId,
@@ -1829,12 +1847,16 @@ class TradingCard {
     this.stats,
     this.featured,
     required this.avatarTraits,
+    this.avatarAsset,
+    this.avatarFeatures,
+    this.hasCardPhoto = false,
   });
 
   factory TradingCard.fromJson(Map<String, dynamic> j) {
     final statsRaw = j['stats'];
     final featuredRaw = j['featured'];
     final traitsRaw = j['avatar_traits'];
+    final featuresRaw = j['avatar_features'];
     return TradingCard(
       id: (j['id'] as num?)?.toInt(),
       guildId: (j['guild_id'] ?? '').toString(),
@@ -1855,6 +1877,13 @@ class TradingCard {
       avatarTraits: traitsRaw is Map<String, dynamic>
           ? AvatarTraits.fromJson(traitsRaw)
           : const AvatarTraits(),
+      avatarAsset: (j['avatar_asset'] as String?)?.trim().isNotEmpty == true
+          ? (j['avatar_asset'] as String).trim()
+          : null,
+      avatarFeatures: featuresRaw is Map<String, dynamic>
+          ? AvatarTraits.fromJson(featuresRaw)
+          : null,
+      hasCardPhoto: j['has_card_photo'] == true,
     );
   }
 
@@ -2021,7 +2050,13 @@ class FeaturedRound {
 
 /// Seeded avatar traits — data only, no image is served by the API.
 /// Same Discord id always yields the same traits.
+///
+/// LEGACY for faces (Cayden, 2026-12-09): the seeded traits no longer
+/// drive the avatar — the face comes from the random feature set
+/// stored at mint (avatar_features, same shape plus `hair`) or from
+/// the player's card photo. This class is reused for both shapes.
 class AvatarTraits {
+  final String hair;
   final String capColour;
   final String capStyle;
   final String jerseyColour;
@@ -2031,6 +2066,7 @@ class AvatarTraits {
   final String pose;
 
   const AvatarTraits({
+    this.hair = '',
     this.capColour = '',
     this.capStyle = '',
     this.jerseyColour = '',
@@ -2041,6 +2077,7 @@ class AvatarTraits {
   });
 
   factory AvatarTraits.fromJson(Map<String, dynamic> j) => AvatarTraits(
+        hair: (j['hair'] ?? '').toString(),
         capColour: (j['cap_colour'] ?? '').toString(),
         capStyle: (j['cap_style'] ?? '').toString(),
         jerseyColour: (j['jersey_colour'] ?? '').toString(),

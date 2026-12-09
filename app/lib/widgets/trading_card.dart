@@ -534,8 +534,12 @@ class _CardFace extends StatelessWidget {
         // height arithmetic to drift out of sync with the text.
         Expanded(
           child: _AvatarArt(
-            traits: card.avatarTraits,
+            // Placeholder face (only when no portrait exists) draws
+            // from the RANDOM features stored at mint — the seeded
+            // traits are legacy for faces (Cayden, 2026-12-09).
+            traits: card.avatarFeatures ?? card.avatarTraits,
             initials: _initials(card.golfplusUsername),
+            avatarAsset: card.avatarAsset,
           ),
         ),
         SizedBox(height: _d(10)),
@@ -765,25 +769,49 @@ String _initials(String name) {
   return clean.substring(0, math.min(2, clean.length)).toUpperCase();
 }
 
-/// Stylised golf-ball-head avatar rendered from [AvatarTraits] — data
-/// only, no per-player image is served by the API, and the generated
-/// Alumec avatar is NOT reused for other players.
+/// Avatar art on the front face.
 ///
-/// v1 render: a dimpled golf-ball head (custom painter) under a cap in
-/// the trait colour/style, facial hair + expression from the traits,
-/// jersey-coloured shoulders with the player's initials, on a
-/// background gradient picked from the trait. A real per-player
-/// generated portrait is a later step; this keeps every player's card
-/// distinct (cap + jersey + background + initials) without hardcoding
-/// one player's face onto everyone.
+/// When the card carries a generated portrait ([avatarAsset], e.g.
+/// Alumec's Josh portrait at `assets/avatars/636300639814549513.webp`)
+/// the portrait is the art — that is the quality bar Cayden wants for
+/// every avatar in the app (2026-12-09). The trait-drawn golf-ball
+/// head below is ONLY the fallback for players with no portrait yet,
+/// and a portrait that fails to load falls back to it too instead of
+/// showing a broken image.
 class _AvatarArt extends StatelessWidget {
   final AvatarTraits traits;
   final String initials;
+  final String? avatarAsset;
 
-  const _AvatarArt({required this.traits, required this.initials});
+  const _AvatarArt({
+    required this.traits,
+    required this.initials,
+    this.avatarAsset,
+  });
 
   @override
   Widget build(BuildContext context) {
+    final asset = avatarAsset;
+    if (asset != null && asset.isNotEmpty) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: Image.asset(
+          asset,
+          fit: BoxFit.cover,
+          // The portrait is a square head-and-shoulders shot; anchor
+          // on the top so the cap and face are never cropped out.
+          alignment: Alignment.topCenter,
+          width: double.infinity,
+          height: double.infinity,
+          errorBuilder: (context, error, stackTrace) =>
+              _buildPlaceholder(),
+        ),
+      );
+    }
+    return _buildPlaceholder();
+  }
+
+  Widget _buildPlaceholder() {
     return LayoutBuilder(
       builder: (context, constraints) {
         final w = constraints.maxWidth;

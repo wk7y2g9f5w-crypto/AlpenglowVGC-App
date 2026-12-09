@@ -1,4 +1,6 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../models/models.dart';
 import '../services/api_client.dart';
@@ -48,6 +50,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
   TradingCard? _card;
   _CardState _cardState = _CardState.loading;
   bool _cardRefreshing = false;
+
+  /// True while a card photo is being picked or uploaded.
+  bool _photoBusy = false;
 
   ApiClient get _api => ApiClient(
       baseUrl: widget.settings.baseUrl, token: widget.auth.token ?? '');
@@ -199,6 +204,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
             ),
             const SizedBox(height: 8),
             TradingCardWidget(card: card),
+            const SizedBox(height: 12),
+            _buildCardPhotoSection(card),
           ],
         );
       case _CardState.noGateProfile:
@@ -227,6 +234,151 @@ class _ProfileScreenState extends State<ProfileScreen> {
           ),
         );
     }
+  }
+
+  /// Card-photo opt-in (Cayden, 2026-12-09): the photo is ONLY a
+  /// likeness reference for generating the card portrait. It is never
+  /// shown on the card — the card always shows the generated dimpled
+  /// golf-ball-head portrait — and it can be removed at any time, in
+  /// which case the portrait falls back to the random features stored
+  /// on the card.
+  Widget _buildCardPhotoSection(TradingCard card) {
+    final hasPhoto = card.hasCardPhoto;
+    return Card(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.photo_camera_outlined, size: 20),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text('Card photo (optional)',
+                      style:
+                          TextStyle(fontWeight: FontWeight.bold)),
+                ),
+                if (hasPhoto)
+                  const Chip(
+                    label: Text('Photo on file'),
+                    visualDensity: VisualDensity.compact,
+                  ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              hasPhoto
+                  ? 'Your photo is on file as the likeness reference for '
+                      'your card portrait. It is never shown on the card '
+                      '— the card always shows a dimpled golf-ball-head '
+                      'portrait.'
+                  : 'Take a photo and your card portrait can look like '
+                      'you (as a dimpled golf-ball head, Josh style). '
+                      'Skip it and your portrait uses random features '
+                      'instead. The photo is never shown on the card.',
+              style: const TextStyle(color: Colors.grey),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              children: [
+                FilledButton.icon(
+                  onPressed: _photoBusy ? null : _pickCardPhoto,
+                  icon: const Icon(Icons.photo_camera, size: 18),
+                  label: Text(
+                      hasPhoto ? 'Replace photo' : 'Take card photo'),
+                ),
+                if (hasPhoto)
+                  OutlinedButton.icon(
+                    onPressed: _photoBusy ? null : _removeCardPhoto,
+                    icon: const Icon(Icons.delete_outline, size: 18),
+                    label: const Text('Remove photo'),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _pickCardPhoto() async {
+    if (_photoBusy) return;
+    setState(() => _photoBusy = true);
+    try {
+      // Camera on phones; the web has no camera source in
+      // image_picker, so it opens the file picker there instead.
+      final picked = await ImagePicker().pickImage(
+        source: kIsWeb ? ImageSource.gallery : ImageSource.camera,
+        maxWidth: 1024,
+        maxHeight: 1024,
+        imageQuality: 85,
+      );
+      if (picked == null) return;
+      final bytes = await picked.readAsBytes();
+      final contentType =
+          picked.mimeType ?? _mimeForName(picked.name);
+      if (contentType == null) {
+        if (mounted) {
+          showSnack(context,
+              'That file type isn\'t supported — use a JPEG, PNG or '
+              'WebP photo.',
+              error: true);
+        }
+        return;
+      }
+      await _api.uploadCardPhoto(
+        bytes: bytes,
+        filename: picked.name,
+        contentType: contentType,
+      );
+      if (!mounted) return;
+      showSnack(context,
+          'Card photo saved — it will be used as the likeness for '
+          'your portrait.');
+      await _loadCard();
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
+    } catch (e) {
+      if (mounted) {
+        showSnack(context, 'Photo upload failed: $e', error: true);
+      }
+    } finally {
+      if (mounted) setState(() => _photoBusy = false);
+    }
+  }
+
+  Future<void> _removeCardPhoto() async {
+    if (_photoBusy) return;
+    setState(() => _photoBusy = true);
+    try {
+      await _api.deleteCardPhoto();
+      if (!mounted) return;
+      showSnack(context,
+          'Card photo removed — your portrait will use the random '
+          'features on your card.');
+      await _loadCard();
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
+    } catch (e) {
+      if (mounted) {
+        showSnack(context, 'Couldn\'t remove the photo: $e', error: true);
+      }
+    } finally {
+      if (mounted) setState(() => _photoBusy = false);
+    }
+  }
+
+  String? _mimeForName(String name) {
+    final ext = name.split('.').last.toLowerCase();
+    return switch (ext) {
+      'jpg' || 'jpeg' => 'image/jpeg',
+      'png' => 'image/png',
+      'webp' => 'image/webp',
+      _ => null,
+    };
   }
 
   Future<void> _save() async {

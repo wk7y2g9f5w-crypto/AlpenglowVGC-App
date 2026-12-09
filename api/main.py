@@ -71,8 +71,8 @@ GUILD_ID = str(config.GUILD_ID)
 import httpx  # noqa: E402
 import bcrypt  # noqa: E402
 import jwt  # noqa: E402
-from fastapi import (Depends, FastAPI, HTTPException, Request, Response,
-                     status)  # noqa: E402
+from fastapi import (Depends, FastAPI, File, HTTPException, Request,
+                     Response, UploadFile, status)  # noqa: E402
 from fastapi.responses import FileResponse  # noqa: E402
 from pydantic import BaseModel, Field, field_validator, model_validator  # noqa: E402
 
@@ -6603,6 +6603,89 @@ async def get_card_by_serial_route(serial: str,
             detail={"code": "card_not_found"},
         )
     return {"card": card}
+
+
+# Card photos (Cayden, 2026-12-09): an optional photo a player takes
+# at sign-in / on Profile, used ONLY as the likeness reference for
+# generating their card portrait. The photo is NEVER shown on the
+# card (the card always shows the generated dimpled golf-ball head,
+# Josh style) and there is no GET endpoint for it — it lives in the
+# DB only so the portrait generator can see it. Opt-in, and removable
+# (DELETE) at any time. JPEG / PNG / WebP, max 5 MB.
+MAX_CARD_PHOTO_BYTES = 5 * 1024 * 1024
+CARD_PHOTO_TYPES = {
+    "image/jpeg": "jpeg",
+    "image/png": "png",
+    "image/webp": "webp",
+}
+
+
+def _sniff_card_photo(data: bytes, content_type: str) -> str | None:
+    """Magic-byte check: returns the matching image kind, or None
+    when the bytes are not that kind of image."""
+    if content_type == "image/jpeg" and data[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if content_type == "image/png" and data[:8] == (
+            b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if (content_type == "image/webp" and data[:4] == b"RIFF"
+            and data[8:12] == b"WEBP"):
+        return "webp"
+    return None
+
+
+@app.post("/api/players/me/card/photo")
+async def upload_my_card_photo(user: CurrentUser,
+                               photo: UploadFile = File(...)) -> dict:
+    """Store the caller's card photo (likeness reference only).
+
+    Requires a verified gate profile. Re-uploading replaces the
+    previous photo. The photo is never returned by any endpoint.
+    """
+    profile = await db.get_gate_profile(DB_PATH, GUILD_ID,
+                                        user["discord_id"])
+    if profile is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "no_gate_profile",
+                    "message": "Verify your Golf+ account in Discord "
+                               "first."},
+        )
+    content_type = (photo.content_type or "").lower().strip()
+    if content_type not in CARD_PHOTO_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "photo_not_image",
+                    "message": "Card photo must be a JPEG, PNG or "
+                               "WebP image."},
+        )
+    data = await photo.read()
+    if len(data) > MAX_CARD_PHOTO_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail={"code": "photo_too_large",
+                    "message": "Card photo must be 5 MB or smaller."},
+        )
+    if _sniff_card_photo(data, content_type) is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "photo_not_image",
+                    "message": "That file is not a valid "
+                               f"{CARD_PHOTO_TYPES[content_type]} image."},
+        )
+    await db.save_card_photo(DB_PATH, GUILD_ID, user["discord_id"],
+                             data, content_type)
+    return {"stored": True, "has_card_photo": True,
+            "content_type": content_type, "bytes": len(data)}
+
+
+@app.delete("/api/players/me/card/photo")
+async def delete_my_card_photo(user: CurrentUser) -> dict:
+    """Remove the caller's card photo (opt-out). Their portrait then
+    falls back to the random features stored on their card."""
+    deleted = await db.delete_card_photo(DB_PATH, GUILD_ID,
+                                         user["discord_id"])
+    return {"deleted": deleted, "has_card_photo": False}
 
 
 def _pct(num: int, den: int) -> float | None:

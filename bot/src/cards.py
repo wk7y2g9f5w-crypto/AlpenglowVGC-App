@@ -224,8 +224,13 @@ def is_partial(stats) -> bool:
 def avatar_traits(discord_id) -> dict:
     """Deterministic avatar traits, seeded by Discord id.
 
-    The same id always yields the same traits — traits are generated
-    once at mint and stored, never re-rolled.
+    LEGACY for faces (Cayden, 2026-12-09): the seeded traits are OUT
+    as the source of facial features — avatars are NOT based on real
+    player traits, and the face is never derived from the Discord id.
+    Kept only for backward compatibility (older minted cards carry
+    these in avatar_traits_json, and existing tests assert them).
+    The face now comes from random_avatar_features() at mint time,
+    or from the player's card photo when they opt in.
     """
     seed = int.from_bytes(
         hashlib.sha256(str(discord_id).encode("utf-8")).digest()[:8],
@@ -240,6 +245,84 @@ def avatar_traits(discord_id) -> dict:
         "background": rng.choice(BACKGROUNDS),
         "pose": rng.choice(POSES),
     }
+
+
+# Random facial-feature pools for card portraits (Cayden, 2026-12-09).
+# When a player opts OUT of a card photo, the portrait's features are
+# chosen AT RANDOM at mint time and stored on the card — random, not
+# seeded from the Discord id and not from any real trait. The head is
+# ALWAYS a dimpled golf-ball head, Josh style, whatever the features
+# are (see generate_avatar_portrait.py — that rule is never optional).
+HAIR_STYLES = ("swept up", "side part", "curly", "flat", "spiky", "long")
+
+
+def random_avatar_features() -> dict:
+    """Random portrait features for one card, chosen at mint time.
+
+    Uses SystemRandom (OS entropy) — deliberately NOT seeded from
+    anything about the player. The returned set is stored on the card
+    (avatar_features_json) and never re-rolled on later views.
+    """
+    rng = random.SystemRandom()
+    return {
+        "hair": rng.choice(HAIR_STYLES),
+        "cap_colour": rng.choice(CAP_COLOURS),
+        "cap_style": rng.choice(CAP_STYLES),
+        "jersey_colour": rng.choice(JERSEY_COLOURS),
+        "facial_hair": rng.choice(FACIAL_HAIR),
+        "expression": rng.choice(EXPRESSIONS),
+        "background": rng.choice(BACKGROUNDS),
+        "pose": rng.choice(POSES),
+    }
+
+
+def is_valid_avatar_features(features) -> bool:
+    """True when a feature set has exactly the known keys, each value
+    in its pool. Used by the portrait-generation script to reject a
+    hand-edited or stale set before it reaches the prompt."""
+    if not isinstance(features, dict):
+        return False
+    pools = {
+        "hair": HAIR_STYLES,
+        "cap_colour": CAP_COLOURS,
+        "cap_style": CAP_STYLES,
+        "jersey_colour": JERSEY_COLOURS,
+        "facial_hair": FACIAL_HAIR,
+        "expression": EXPRESSIONS,
+        "background": BACKGROUNDS,
+        "pose": POSES,
+    }
+    return set(features) == set(pools) and all(
+        features[k] in pools[k] for k in pools)
+
+
+# Generated portrait registry (Cayden, 2026-12-09): a portrait is a
+# Josh-style AI-generated image, bundled with the app as
+# app/assets/avatars/<discord_id>.webp (same pattern as the per-course
+# art in app/assets/courses/). Alumec's portrait IS Josh himself
+# (636300639814549513) — Cayden wants Josh as his avatar specifically,
+# and generated portraits are the quality bar for every avatar in the
+# app; the trait-drawn placeholder is only a fallback for players
+# without a portrait yet. When a new portrait is made (see
+# bot/generate_avatar_portrait.py), add the Discord id here AND drop
+# the .webp into app/assets/avatars/ — the API then advertises it on
+# the card JSON and the app shows it instead of the placeholder.
+AVATAR_PORTRAITS = frozenset({
+    "636300639814549513",  # Alumec — Josh (v2 portrait, no jersey number)
+})
+
+
+def avatar_asset_path(discord_id) -> str | None:
+    """Bundled portrait asset for a player, or None when they have
+    no generated portrait yet (the app falls back to the placeholder).
+
+    The path is relative to the Flutter app's asset root, matching
+    the `assets/avatars/` entry in app/pubspec.yaml.
+    """
+    did = str(discord_id or "").strip()
+    if did in AVATAR_PORTRAITS:
+        return f"assets/avatars/{did}.webp"
+    return None
 
 
 def rarity_for_finishes(best_position, wins_by_season,

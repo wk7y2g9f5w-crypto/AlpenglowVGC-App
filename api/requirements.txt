@@ -13,3 +13,6 @@ discord.py>=2.4
 python-dotenv>=1.0
 bcrypt>=4.0
 pyjwt>=2.8
+# Card-photo upload (POST /api/players/me/card/photo) uses FastAPI's
+# UploadFile, which needs python-multipart (2026-12-09).
+python-multipart==0.0.34

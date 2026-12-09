@@ -1,0 +1,287 @@
+"""Generate a Josh-style trading-card portrait for one player (Cayden,
+2026-12-09).
+
+THE HARD RULE, for every portrait, photo or random: the head is ALWAYS
+a dimpled golf-ball head, Josh style (chunky, dimpled, no neck). That
+is what makes it a GGA card avatar. No normal human head, ever.
+Alumec's v2 portrait already satisfies this and is his avatar — do NOT
+regenerate it.
+
+Where the likeness comes from (Cayden, 2026-12-09):
+- If the player opted in with a card photo (POST
+  /api/players/me/card/photo), the photo is the likeness reference:
+  hair, facial hair and expression come from the photo.
+- If they opted out, the features are the RANDOM set stored on the
+  card at mint time (avatar_features_json) — random, not seeded from
+  the Discord id and not from any real trait.
+Avatars are NEVER based on the seeded avatar_traits (those are legacy
+for faces; the script rejects a traits dict as a feature set).
+
+A portrait is a square head-and-shoulders image bundled with the app
+as app/assets/avatars/<discord_id>.webp, and the player's Discord id
+is added to AVATAR_PORTRAITS in src/cards.py so the card API
+advertises it (the app then shows the portrait instead of the
+placeholder).
+
+This script does NOT call an image generator itself — generation
+happens in Muse with the reference images. It is a two-step pipeline:
+
+Step 1 — print the exact prompt for a player:
+    python3 generate_avatar_portrait.py <discord_id> [--db <path>]
+
+    Reads the player's card from the DB (default: the local bot DB)
+    and prints the stored random feature set, or — when a card photo
+    is on file — exports it as <discord_id>-card-photo.<ext> in the
+    current directory and tells you to attach it as the likeness
+    reference. The prompt to use is printed in full, with the two
+    reference images to attach:
+      * ~/workspace/goals/gga-team-league-format/files/avatar-head-josh-v2.png
+        (the Josh head reference — the head is ALWAYS this)
+      * ~/workspace/golf-companion-app/app/assets/avatars/636300639814549513.webp
+        (Alumec's v2 portrait — the style/quality anchor)
+    With no card in the DB (player not minted yet), it rolls a fresh
+    random feature set and prints it — that set must then be stored
+    on the card at mint time; do NOT use a fresh roll for a player
+    who already has stored features.
+
+Step 2 — place the generated portrait:
+    python3 generate_avatar_portrait.py <discord_id> --place <file.webp>
+
+    Validates the file (WebP, square, under 2 MB), copies it to
+    app/assets/avatars/<discord_id>.webp, and registers the id in
+    AVATAR_PORTRAITS in src/cards.py (mirrored to the
+    golf-tournament-bot copy).
+
+Rules the prompt enforces (do not soften these):
+- Head is ALWAYS a dimpled golf-ball head, Josh style: chunky,
+  dimpled, no neck, dark swept-up hair (or the random hair), darker
+  goatee to a point past the chin, mustache kept. Never a human head.
+- NO number anywhere on the jersey (Cayden, 2026-12-09) — plain
+  jersey in the trait colour.
+- No text, no letters, no logos anywhere in the image.
+- The portrait is for the named player only — never reuse one
+  player's portrait for another player.
+
+Test the script without touching the app assets with --assets-dir:
+    python3 generate_avatar_portrait.py 636300639814549513 --place \\
+        /path/to/portrait.webp --assets-dir /tmp/avatar-test
+    (prints the registry edit it WOULD make when --dry-run is also set)
+"""
+import argparse
+import asyncio
+import os
+import re
+import shutil
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from src import cards  # noqa: E402  (db is imported lazily in
+# _card_source — the --place path never touches the database, so it
+# runs with plain python3; step 1 needs the project venv for aiosqlite)
+
+REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
+APP_ROOT = os.path.join(REPO_ROOT, "..", "app")
+DEFAULT_ASSETS_DIR = os.path.normpath(
+    os.path.join(APP_ROOT, "assets", "avatars"))
+DEFAULT_DB = os.path.join(REPO_ROOT, "tournament_bot.db")
+CARDS_PY = os.path.join(REPO_ROOT, "src", "cards.py")
+MIRROR_CARDS_PY = os.path.expanduser(
+    "~/workspace/golf-tournament-bot/src/cards.py")
+
+JOSH_HEAD_REFERENCE = (
+    "~/workspace/goals/gga-team-league-format/files/"
+    "avatar-head-josh-v2.png")
+STYLE_ANCHOR = (
+    "app/assets/avatars/636300639814549513.webp"
+    " (Alumec's v2 portrait — Josh, no jersey number)")
+
+MAX_BYTES = 2 * 1024 * 1024
+PHOTO_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
+
+
+def portrait_prompt(features, has_photo):
+    """Exact image-generation prompt for one player's portrait.
+
+    ``features`` is the stored random set (or the photo-derived
+    likeness, described the same way); ``has_photo`` says a card
+    photo is attached as the likeness reference.
+    """
+    likeness = (
+        "Likeness: the attached card photo — use the person's hair, "
+        "facial hair and expression from the photo as the likeness. "
+        if has_photo else
+        f"Features (chosen at random at mint time): "
+        f"{features['hair']} hair, {features['facial_hair']}, "
+        f"{features['expression']} expression. "
+    )
+    return (
+        "Josh-style GGA trading-card portrait, square head-and-shoulders "
+        "shot. THE HEAD IS ALWAYS A DIMPLED GOLF-BALL HEAD, Josh style: "
+        "chunky, dimpled white golf-ball head, no neck, dark swept-up "
+        "hair, darker goatee to a point past the chin, mustache kept. "
+        "Never a normal human head. "
+        f"{likeness}"
+        f"Cap: {features['cap_colour']} cap, worn {features['cap_style']}. "
+        f"Jersey: plain {features['jersey_colour']} jersey with NO "
+        f"number, NO text, NO logo. "
+        f"Background: {features['background']}. "
+        f"Pose: {features['pose']}. "
+        "Same painterly stadium-light style and quality as the "
+        "reference portrait. No text, no letters, no numbers, no "
+        "logos anywhere."
+    )
+
+
+def _registry_edit(path, discord_id):
+    """Insert discord_id into the AVATAR_PORTRAITS set in cards.py."""
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    if f'"{discord_id}"' in text:
+        return False
+    pattern = re.compile(
+        r"(AVATAR_PORTRAITS = frozenset\(\{\n(?:.*\n)*?)(\}\)\n)",
+        re.MULTILINE)
+    match = pattern.search(text)
+    if not match:
+        raise RuntimeError(f"AVATAR_PORTRAITS set not found in {path}")
+    indent = "    "
+    insert = f'{indent}"{discord_id}",\n'
+    text = text[:match.start(2)] + insert + text[match.start(2):]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    return True
+
+
+def _validate_portrait(path):
+    """A portrait must be a square WebP under 2 MB."""
+    from PIL import Image
+
+    size = os.path.getsize(path)
+    if size > MAX_BYTES:
+        raise ValueError(
+            f"{path} is {size} bytes — portraits must be under 2 MB")
+    with Image.open(path) as im:
+        if im.format != "WEBP":
+            raise ValueError(
+                f"{path} is {im.format}, not WebP — save it as .webp")
+        w, h = im.size
+        if abs(w - h) > max(w, h) * 0.05:
+            raise ValueError(
+                f"{path} is {w}x{h} — portraits must be square")
+    return size
+
+
+async def _card_source(db_path, discord_id):
+    """Stored random features + card-photo presence for one player.
+
+    Returns (features, has_photo, photo_path_or_None). A missing or
+    empty stored set rolls a FRESH random set — callers must not use
+    that fresh roll for a player who already has a card (their stored
+    set is the truth); it is only for pre-mint players.
+    """
+    from src import db, gate_config as gc  # lazy: db needs aiosqlite,
+    # so step 1 runs under the project venv; --place never imports it
+
+    card = None
+    photo = None
+    if os.path.exists(db_path):
+        try:
+            for guild_id in (gc.ALPENGLOW_GUILD_ID, gc.GGA_GUILD_ID):
+                card = await db.get_player_card(
+                    db_path, guild_id, discord_id)
+                if card is not None:
+                    photo = await db.get_card_photo(
+                        db_path, guild_id, discord_id)
+                    break
+        except Exception as exc:  # stale dev DB, missing tables, etc.
+            print(f"NOTE: could not read card from {db_path} ({exc}) — "
+                  f"treating this player as not minted yet.")
+            card = None
+            photo = None
+    features = (card or {}).get("avatar_features") or {}
+    fresh = False
+    if not cards.is_valid_avatar_features(features):
+        features = cards.random_avatar_features()
+        fresh = True
+    photo_path = None
+    if photo is not None:
+        ext = PHOTO_EXT.get(photo.get("content_type"), "jpg")
+        photo_path = os.path.join(
+            os.getcwd(), f"{discord_id}-card-photo.{ext}")
+        with open(photo_path, "wb") as f:
+            f.write(photo["photo"])
+    return features, photo is not None, photo_path, fresh
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Print the portrait prompt for a player, or place "
+                    "a generated portrait into the app assets.")
+    parser.add_argument("discord_id", help="player's Discord id")
+    parser.add_argument("--username", default="",
+                        help="Golf+ username (for the prompt only)")
+    parser.add_argument("--db", default=DEFAULT_DB,
+                        help="bot DB to read the card from")
+    parser.add_argument("--place", metavar="FILE.webp",
+                        help="generated portrait to place + register")
+    parser.add_argument("--assets-dir", default=DEFAULT_ASSETS_DIR,
+                        help="avatars dir (override for testing)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="with --place: validate only, change nothing")
+    args = parser.parse_args()
+
+    did = str(args.discord_id).strip()
+    print(f"Player: {did} {args.username or ''}".rstrip())
+
+    if not args.place:
+        features, has_photo, photo_path, fresh = asyncio.run(
+            _card_source(args.db, did))
+        print(f"Card photo on file: {'yes' if has_photo else 'no'}")
+        if photo_path:
+            print(f"Likeness reference exported to: {photo_path} "
+                  f"(attach it to the generation call)")
+        if fresh:
+            print("WARNING: no valid stored feature set on the card — "
+                  "this is a FRESH random roll. Use it only for a "
+                  "player who has not minted yet; a minted player's "
+                  "stored set is the truth, never re-roll it.")
+        else:
+            print(f"Stored random features: {features}")
+        print(f"Reference head: {JOSH_HEAD_REFERENCE}")
+        print(f"Style anchor: {STYLE_ANCHOR}")
+        print()
+        print("Prompt (attach the Josh head reference + style anchor"
+              + (" + the card photo" if has_photo else "") + "):")
+        print(portrait_prompt(features, has_photo))
+        print()
+        print("Step 2, once the portrait is generated:")
+        print(f"  python3 generate_avatar_portrait.py {did} "
+              f"--place <file.webp>")
+        return 0
+
+    size = _validate_portrait(args.place)
+    dest = os.path.join(args.assets_dir, f"{did}.webp")
+    if args.dry_run:
+        print(f"DRY RUN: {args.place} is a valid portrait "
+              f"({size} bytes) — would copy to {dest} and register "
+              f"{did} in AVATAR_PORTRAITS.")
+        return 0
+    os.makedirs(args.assets_dir, exist_ok=True)
+    shutil.copyfile(args.place, dest)
+    print(f"\nPlaced: {dest} ({size} bytes)")
+    changed = _registry_edit(CARDS_PY, did)
+    print(f"Registered in src/cards.py AVATAR_PORTRAITS: "
+          f"{'added' if changed else 'already present'}")
+    if os.path.exists(MIRROR_CARDS_PY):
+        shutil.copyfile(CARDS_PY, MIRROR_CARDS_PY)
+        print("Mirrored cards.py to golf-tournament-bot (byte-identical).")
+    else:
+        print("NOTE: golf-tournament-bot mirror not found — copy "
+              "bot/src/cards.py over by hand and cmp it.")
+    print("Next: flutter analyze + flutter test, then push.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

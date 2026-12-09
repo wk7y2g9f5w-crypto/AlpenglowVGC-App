@@ -596,7 +596,14 @@ CREATE TABLE IF NOT EXISTS gate_board(
 -- edition is 1/1, rarity comes from tournament wins / finishes.
 -- stats_json is the frozen Golf+ snapshot at mint time; featured_json
 -- is an optional manual featured round (user-stated, never invented);
--- avatar_traits_json is the seeded avatar (deterministic per Discord id).
+-- avatar_traits_json is the LEGACY seeded avatar (deterministic per
+-- Discord id). It no longer drives the face (Cayden, 2026-12-09):
+-- the face comes from avatar_features_json (random at mint time) or
+-- from the player's card photo. The column stays for backward
+-- compatibility and is never deleted.
+-- avatar_features_json is the portrait feature set, chosen AT RANDOM
+-- at mint time (hair, cap, jersey, facial hair, expression,
+-- background, pose) and stored — never re-rolled.
 CREATE TABLE IF NOT EXISTS player_cards(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   guild_id TEXT NOT NULL,
@@ -611,12 +618,28 @@ CREATE TABLE IF NOT EXISTS player_cards(
   stats_json TEXT,
   featured_json TEXT,
   avatar_traits_json TEXT NOT NULL DEFAULT '{}',
+  avatar_features_json TEXT NOT NULL DEFAULT '{}',
   updated_at TEXT NOT NULL,
   UNIQUE(guild_id, discord_id, card_season)
 );
 CREATE INDEX IF NOT EXISTS idx_player_cards_serial ON player_cards(serial);
 CREATE INDEX IF NOT EXISTS idx_player_cards_player
   ON player_cards(guild_id, discord_id);
+-- Card photos (Cayden, 2026-12-09): an optional photo a player takes
+-- at sign-in / on Profile, used ONLY as the likeness reference for
+-- generating their card portrait. The photo itself is NEVER shown on
+-- the card (the card always shows the generated dimpled golf-ball
+-- head) and is never served by any GET endpoint — it exists only so
+-- the portrait generator can see it. One photo per player per guild;
+-- re-uploading replaces it.
+CREATE TABLE IF NOT EXISTS card_photos(
+  guild_id TEXT NOT NULL,
+  discord_id TEXT NOT NULL,
+  photo BLOB NOT NULL,
+  content_type TEXT NOT NULL,
+  uploaded_at TEXT NOT NULL,
+  PRIMARY KEY (guild_id, discord_id)
+);
 """
 
 
@@ -747,9 +770,11 @@ async def _migrate(db_path: str) -> None:
     - Adds tee_time_players.team_id (which tournament team the rep is
       playing for) and teams.partner_name (typed non-app partner) when
       missing (alt-shot team play).
-    - player_cards needs no migration step: it is created by the SCHEMA
-      executescript (CREATE TABLE IF NOT EXISTS), so pre-existing
-      databases gain it on init (trading cards, Cayden 2026-12-09).
+    - player_cards is created by the SCHEMA executescript (CREATE
+      TABLE IF NOT EXISTS), so pre-existing databases gain it on init
+      (trading cards, Cayden 2026-12-09); avatar_features_json is
+      added by ALTER TABLE when missing (random features, 2026-12-09).
+      card_photos is a new table, also created by the SCHEMA script.
     New tables (join_requests, side_quests) are handled by the idempotent
     CREATE TABLE IF NOT EXISTS in SCHEMA.
     """
@@ -824,6 +849,18 @@ async def _migrate(db_path: str) -> None:
         if "hole_times_json" not in card_cols:
             await con.execute(
                 "ALTER TABLE scorecards ADD COLUMN hole_times_json TEXT")
+            await con.commit()
+        # Trading cards (Cayden, 2026-12-09): avatar_features_json is
+        # the random-at-mint feature set; pre-existing cards (minted
+        # before it existed) keep '{}' and the portrait script treats
+        # a missing/empty set as "roll a fresh one and store it".
+        # card_photos is created by the SCHEMA executescript above.
+        cur = await con.execute("PRAGMA table_info(player_cards)")
+        pc_cols = [r[1] for r in await cur.fetchall()]
+        if "avatar_features_json" not in pc_cols:
+            await con.execute(
+                "ALTER TABLE player_cards ADD COLUMN"
+                " avatar_features_json TEXT NOT NULL DEFAULT '{}'")
             await con.commit()
         # Gate-status board (Cayden 2026-12-02): first_verified_at never
         # moves on re-verify, so "new signups" measures from first signup.
@@ -1795,7 +1832,8 @@ def card_to_json(row: dict | None) -> dict | None:
     if row is None:
         return None
     row = dict(row)
-    for key in ("stats_json", "featured_json", "avatar_traits_json"):
+    for key in ("stats_json", "featured_json", "avatar_traits_json",
+                "avatar_features_json"):
         raw = row.pop(key, None)
         try:
             row[key[:-5]] = json.loads(raw) if raw else None
@@ -1803,19 +1841,84 @@ def card_to_json(row: dict | None) -> dict | None:
             row[key[:-5]] = None
     if row.get("avatar_traits") is None:
         row["avatar_traits"] = {}
+    if row.get("avatar_features") is None:
+        row["avatar_features"] = {}
+    # Bundled generated portrait, when one exists for this player
+    # (cards.AVATAR_PORTRAITS). None -> the app shows the trait-drawn
+    # placeholder. Alumec's portrait is Josh (see cards.py).
+    row["avatar_asset"] = cards.avatar_asset_path(row.get("discord_id"))
     return row
+
+
+async def has_card_photo(db_path, guild_id, discord_id: str) -> bool:
+    """True when the player has a card photo on file (likeness
+    reference only — the photo itself is never served or shown)."""
+    row = await _fetchone(
+        db_path,
+        "SELECT 1 AS x FROM card_photos"
+        " WHERE guild_id = ? AND discord_id = ?",
+        (str(guild_id), discord_id),
+    )
+    return row is not None
+
+
+async def save_card_photo(db_path, guild_id, discord_id: str,
+                          photo: bytes, content_type: str) -> None:
+    """Store (or replace) one player's card photo. One photo per
+    player per guild; re-uploading replaces the previous one."""
+    await _execute(
+        db_path,
+        "INSERT INTO card_photos"
+        " (guild_id, discord_id, photo, content_type, uploaded_at)"
+        " VALUES (?,?,?,?,?)"
+        " ON CONFLICT(guild_id, discord_id) DO UPDATE SET"
+        " photo=excluded.photo, content_type=excluded.content_type,"
+        " uploaded_at=excluded.uploaded_at",
+        (str(guild_id), discord_id, photo, content_type, utcnow_iso()),
+    )
+
+
+async def get_card_photo(db_path, guild_id,
+                         discord_id: str) -> dict | None:
+    """One player's stored card photo (bytes + content_type), or None.
+
+    Internal only — for the portrait-generation script, which exports
+    the photo as the likeness reference. There is NO API GET endpoint
+    for photos: the photo is never shown anywhere in the app.
+    """
+    return await _fetchone(
+        db_path,
+        "SELECT photo, content_type FROM card_photos"
+        " WHERE guild_id = ? AND discord_id = ?",
+        (str(guild_id), discord_id),
+    )
+
+
+async def delete_card_photo(db_path, guild_id,
+                            discord_id: str) -> bool:
+    """Remove one player's card photo (opt-out). True when one existed."""
+    _, rowcount = await _execute(
+        db_path,
+        "DELETE FROM card_photos WHERE guild_id = ? AND discord_id = ?",
+        (str(guild_id), discord_id),
+    )
+    return rowcount > 0
 
 
 async def get_player_card(db_path, guild_id, discord_id: str,
                           card_season: str = cards.CARD_SEASON
                           ) -> dict | None:
     """One player's card for one card-season, or None."""
-    return card_to_json(await _fetchone(
+    card = card_to_json(await _fetchone(
         db_path,
         "SELECT * FROM player_cards"
         " WHERE guild_id = ? AND discord_id = ? AND card_season = ?",
         (str(guild_id), discord_id, card_season),
     ))
+    if card is not None:
+        card["has_card_photo"] = await has_card_photo(
+            db_path, guild_id, discord_id)
+    return card
 
 
 async def get_player_cards(db_path, guild_id,
@@ -1828,7 +1931,11 @@ async def get_player_cards(db_path, guild_id,
         " ORDER BY card_season ASC",
         (str(guild_id), discord_id),
     )
-    return [card_to_json(r) for r in rows]
+    cards_out = [card_to_json(r) for r in rows]
+    has_photo = await has_card_photo(db_path, guild_id, discord_id)
+    for card in cards_out:
+        card["has_card_photo"] = has_photo
+    return cards_out
 
 
 async def count_player_cards(db_path,
@@ -1844,10 +1951,14 @@ async def count_player_cards(db_path,
 
 async def get_card_by_serial(db_path, serial: str) -> dict | None:
     """A card by its serial (e.g. GGA-S1-0001), or None."""
-    return card_to_json(await _fetchone(
+    card = card_to_json(await _fetchone(
         db_path, "SELECT * FROM player_cards WHERE serial = ?",
         (serial,),
     ))
+    if card is not None:
+        card["has_card_photo"] = await has_card_photo(
+            db_path, card["guild_id"], card["discord_id"])
+    return card
 
 
 async def compute_card_rarity(db_path, guild_id,
@@ -1909,6 +2020,10 @@ async def mint_player_card(db_path, guild_id, discord_id: str,
     if featured is not None:
         featured = cards.validate_featured(featured)
     traits = cards.avatar_traits(discord_id)
+    # Portrait features are chosen AT RANDOM at mint time (Cayden,
+    # 2026-12-09) — never seeded from the Discord id, never from real
+    # traits — and stored, so the same card never re-rolls its face.
+    features = cards.random_avatar_features()
     now = utcnow_iso()
     async with _connect(db_path) as con:
         con.row_factory = aiosqlite.Row
@@ -1940,13 +2055,14 @@ async def mint_player_card(db_path, guild_id, discord_id: str,
                 "INSERT INTO player_cards"
                 " (guild_id, discord_id, golfplus_username, card_season,"
                 " serial, rarity, edition, minted_at, stats_json,"
-                " featured_json, avatar_traits_json, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                " featured_json, avatar_traits_json, avatar_features_json,"
+                " updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (guild_id, discord_id, golfplus_username, card_season,
                  serial, rarity, "1/1", now,
                  json.dumps(stats) if stats is not None else None,
                  json.dumps(featured) if featured is not None else None,
-                 json.dumps(traits), now),
+                 json.dumps(traits), json.dumps(features), now),
             )
             await con.commit()
         except sqlite3.IntegrityError:

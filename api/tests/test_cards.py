@@ -86,6 +86,14 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(card["golfplus_username"], "Alumec")
         self.assertEqual(card["stats"]["pro_handicap_display"], "+4.687")
         self.assertEqual(card["stats"]["strokes_gained"], 8.26)
+        # No bundled portrait for this test id -> no avatar asset.
+        self.assertIsNone(card.get("avatar_asset"))
+        # Random features are stored at mint (never re-rolled) and no
+        # card photo is on file yet.
+        self.assertEqual(set(card["avatar_features"]), {
+            "hair", "cap_colour", "cap_style", "jersey_colour",
+            "facial_hair", "expression", "background", "pose"})
+        self.assertFalse(card["has_card_photo"])
         self.assertEqual(card["stats"]["best_round"],
                          {"score": 57, "course": "Wolf Creek"})
         self.assertNotIn("numRoundsPlayed", card["stats"])
@@ -95,6 +103,78 @@ class CardsApiTestCase(ApiTestCase):
         self.assertFalse(r2.json()["created"])
         self.assertEqual(r2.json()["card"]["serial"], "GGA-S1-0001")
         self.assertEqual(r2.json()["card"]["id"], card["id"])
+
+    def test_mint_alumec_card_carries_josh_portrait(self):
+        # Alumec's avatar is Josh specifically (Cayden, 2026-12-09):
+        # his minted card advertises the bundled portrait asset.
+        self._seed_profile("636300639814549513", "Alumec")
+        self._fake_stats(RANKS_PAYLOAD)
+        r = self._mint("636300639814549513")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            r.json()["card"]["avatar_asset"],
+            "assets/avatars/636300639814549513.webp")
+
+    # -- card photo (opt-in likeness reference, never shown) --------
+    # 1x1 PNG bytes.
+    PHOTO_PNG = bytes.fromhex(
+        "89504e470d0a1a0a0000000d494844520000000100000001080200"
+        "0000907753de0000000c4944415478da6360000000020001e221"
+        "bc330000000049454e44ae426082")
+
+    def _photo(self, uid="123", data=None, filename="photo.png",
+               ctype="image/png"):
+        return self.client.post(
+            "/api/players/me/card/photo", headers=self.h(uid),
+            files={"photo": (filename, data if data is not None
+                             else self.PHOTO_PNG, ctype)})
+
+    def test_card_photo_upload_and_delete(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")  # card must exist to report has_card_photo
+        r = self._photo()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["stored"])
+        self.assertTrue(r.json()["has_card_photo"])
+        self.assertEqual(r.json()["bytes"], len(self.PHOTO_PNG))
+        # The card reports the photo's presence — but the photo bytes
+        # are never in the card JSON (it is never shown or served).
+        card = self.client.get("/api/players/me/card",
+                               headers=self.h("123")).json()["card"]
+        self.assertTrue(card["has_card_photo"])
+        self.assertNotIn("photo", card)
+        d = self.client.delete("/api/players/me/card/photo",
+                               headers=self.h("123"))
+        self.assertEqual(d.status_code, 200, d.text)
+        self.assertTrue(d.json()["deleted"])
+        card2 = self.client.get("/api/players/me/card",
+                                headers=self.h("123")).json()["card"]
+        self.assertFalse(card2["has_card_photo"])
+        d2 = self.client.delete("/api/players/me/card/photo",
+                                headers=self.h("123"))
+        self.assertFalse(d2.json()["deleted"])
+
+    def test_card_photo_requires_gate_profile(self):
+        r = self._photo()
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "no_gate_profile")
+
+    def test_card_photo_rejects_non_image(self):
+        self._seed_profile()
+        r = self._photo(data=b"not an image at all")
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertEqual(r.json()["code"], "photo_not_image")
+        r2 = self._photo(ctype="text/plain")
+        self.assertEqual(r2.status_code, 422, r2.text)
+        self.assertEqual(r2.json()["code"], "photo_not_image")
+
+    def test_card_photo_rejects_too_large(self):
+        self._seed_profile()
+        big = b"\x89PNG\r\n\x1a\n" + b"\x00" * (5 * 1024 * 1024)
+        r = self._photo(data=big)
+        self.assertEqual(r.status_code, 413, r.text)
+        self.assertEqual(r.json()["code"], "photo_too_large")
 
     def test_mint_serials_sequence(self):
         self._seed_profile("123", "Alumec")

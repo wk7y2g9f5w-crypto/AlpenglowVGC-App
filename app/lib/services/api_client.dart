@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
+import 'package:http_parser/http_parser.dart';
 
 import '../models/models.dart';
 import 'auth.dart';
@@ -683,6 +684,66 @@ class ApiClient {
       throw ApiException('Card mint returned no card', statusCode: 200);
     }
     return TradingCard.fromJson(card);
+  }
+
+  /// Upload the caller's card photo (POST /api/players/me/card/photo).
+  ///
+  /// Opt-in only: the photo is a likeness reference for generating
+  /// the card portrait and is NEVER shown on the card (the card
+  /// always shows the generated dimpled golf-ball head). JPEG / PNG /
+  /// WebP, 5 MB max — the API rejects anything else.
+  Future<Map<String, dynamic>> uploadCardPhoto({
+    required List<int> bytes,
+    required String filename,
+    required String contentType,
+  }) async {
+    final body = await _sendMultipart((tok) {
+      final req = http.MultipartRequest(
+          'POST', _uri('/api/players/me/card/photo'))
+        ..headers['Authorization'] = 'Bearer $tok'
+        ..headers['Accept'] = 'application/json'
+        ..files.add(http.MultipartFile.fromBytes('photo', bytes,
+            filename: filename,
+            contentType: MediaType.parse(contentType)));
+      return req;
+    });
+    return (body as Map<String, dynamic>? ?? {});
+  }
+
+  /// Remove the caller's card photo (opt-out). Their portrait then
+  /// falls back to the random features stored on their card.
+  Future<void> deleteCardPhoto() async {
+    await _delete('/api/players/me/card/photo');
+  }
+
+  /// Multipart variant of [_send]: same 401-renew-once behaviour,
+  /// adapted for [http.MultipartRequest] (which answers with a
+  /// StreamedResponse instead of a Response).
+  Future<dynamic> _sendMultipart(
+      http.MultipartRequest Function(String tok) make) async {
+    var tok = token;
+    final live = liveToken?.call();
+    if (live != null && live.isNotEmpty) tok = live;
+    Future<http.Response> run(String t) async {
+      final streamed = await make(t).send();
+      return http.Response.fromStream(streamed);
+    }
+
+    var res = await run(tok);
+    if (res.statusCode == 401 && tok.isNotEmpty) {
+      final refresher = sessionRefresher;
+      if (refresher != null) {
+        final outcome = await refresher();
+        if (outcome == RefreshOutcome.refreshed) {
+          res = await run(liveToken?.call() ?? tok);
+          if (res.statusCode == 401) onSessionExpired?.call();
+        } else if (outcome == RefreshOutcome.rejected ||
+            outcome == RefreshOutcome.notApplicable) {
+          onSessionExpired?.call();
+        }
+      }
+    }
+    return _decode(res);
   }
 
   /// Shot-tracking stats + WHS-lite handicap for any player. [key] is a

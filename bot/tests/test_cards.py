@@ -58,6 +58,33 @@ class TestCardsPure(unittest.TestCase):
                     "facial_hair", "expression", "background", "pose"):
             self.assertIn(key, first)
 
+    def test_avatar_asset_path(self):
+        # Alumec's portrait is Josh (Cayden, 2026-12-09); everyone
+        # else has no portrait yet and gets the placeholder.
+        self.assertEqual(
+            cards.avatar_asset_path("636300639814549513"),
+            "assets/avatars/636300639814549513.webp")
+        self.assertIsNone(cards.avatar_asset_path("123"))
+        self.assertIsNone(cards.avatar_asset_path(None))
+        self.assertIsNone(cards.avatar_asset_path(""))
+
+    def test_random_avatar_features(self):
+        # Random at mint (Cayden, 2026-12-09): exact keys, values in
+        # their pools, valid per the validator — and NOT the seeded
+        # traits (no 'hair' key there, so a traits dict is invalid
+        # as a feature set).
+        features = cards.random_avatar_features()
+        self.assertTrue(cards.is_valid_avatar_features(features))
+        self.assertEqual(set(features), {
+            "hair", "cap_colour", "cap_style", "jersey_colour",
+            "facial_hair", "expression", "background", "pose"})
+        self.assertFalse(cards.is_valid_avatar_features(
+            cards.avatar_traits("636300639814549513")))
+        self.assertFalse(cards.is_valid_avatar_features({}))
+        self.assertFalse(cards.is_valid_avatar_features(None))
+        bad = dict(features, cap_colour="purple")
+        self.assertFalse(cards.is_valid_avatar_features(bad))
+
     def test_rarity_ladder(self):
         f = cards.rarity_for_finishes
         self.assertEqual(f(None, [], False), "common")
@@ -220,6 +247,59 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(created2)
         self.assertEqual(card2["serial"], "GGA-S1-0002")
         self.assertEqual(await db.count_player_cards(self.db_path), 2)
+
+    async def test_mint_carries_avatar_asset(self):
+        card, _ = await db.mint_player_card(
+            self.db_path, GUILD, "636300639814549513", "Alumec")
+        self.assertEqual(
+            card["avatar_asset"],
+            "assets/avatars/636300639814549513.webp")
+        plain, _ = await db.mint_player_card(
+            self.db_path, GUILD, "111", "Alice")
+        self.assertIsNone(plain["avatar_asset"])
+        fetched = await db.get_player_card(
+            self.db_path, GUILD, "636300639814549513")
+        self.assertEqual(
+            fetched["avatar_asset"],
+            "assets/avatars/636300639814549513.webp")
+
+    async def test_mint_stores_random_features_stably(self):
+        # Random at mint, stored, never re-rolled on a later mint call.
+        card, _ = await db.mint_player_card(
+            self.db_path, GUILD, "111", "Alice")
+        self.assertTrue(
+            cards.is_valid_avatar_features(card["avatar_features"]))
+        self.assertFalse(card["has_card_photo"])
+        again, created = await db.mint_player_card(
+            self.db_path, GUILD, "111", "Alice")
+        self.assertFalse(created)
+        self.assertEqual(again["avatar_features"],
+                         card["avatar_features"])
+
+    async def test_card_photo_save_get_delete(self):
+        png = bytes.fromhex(
+            "89504e470d0a1a0a0000000d494844520000000100000001080200"
+            "0000907753de0000000c4944415478da6360000000020001e221"
+            "bc330000000049454e44ae426082")
+        await db.save_card_photo(
+            self.db_path, GUILD, "111", png, "image/png")
+        self.assertTrue(await db.has_card_photo(
+            self.db_path, GUILD, "111"))
+        got = await db.get_card_photo(self.db_path, GUILD, "111")
+        self.assertEqual(got["photo"], png)
+        self.assertEqual(got["content_type"], "image/png")
+        # Re-uploading replaces; deleting removes; deleting again
+        # reports False.
+        await db.save_card_photo(
+            self.db_path, GUILD, "111", png, "image/png")
+        self.assertTrue(await db.delete_card_photo(
+            self.db_path, GUILD, "111"))
+        self.assertFalse(await db.has_card_photo(
+            self.db_path, GUILD, "111"))
+        self.assertIsNone(await db.get_card_photo(
+            self.db_path, GUILD, "111"))
+        self.assertFalse(await db.delete_card_photo(
+            self.db_path, GUILD, "111"))
 
     async def test_mint_stores_stats_and_featured(self):
         stats = cards.parse_pro_stats(RANKS_PAYLOAD)

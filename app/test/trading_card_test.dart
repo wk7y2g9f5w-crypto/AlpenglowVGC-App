@@ -197,6 +197,34 @@ void main() {
     expect(find.text('STROKES GAINED'), findsOneWidget);
   });
 
+  testWidgets('portrait shown when the card carries an avatar asset',
+      (WidgetTester tester) async {
+    final json = _alumecCardJson()
+      ..['avatar_asset'] = 'assets/avatars/636300639814549513.webp';
+    final card = TradingCard.fromJson(json);
+    expect(card.avatarAsset,
+        'assets/avatars/636300639814549513.webp');
+    await _pumpCard(tester, card);
+    await _tick(tester, 5);
+
+    // The generated Josh portrait is an Image; the placeholder's
+    // initials are not drawn on top of it.
+    expect(find.byType(Image), findsOneWidget);
+    expect(find.text('AL'), findsNothing);
+  });
+
+  testWidgets('placeholder only when the card has no avatar asset',
+      (WidgetTester tester) async {
+    final card = TradingCard.fromJson(_alumecCardJson());
+    expect(card.avatarAsset, isNull);
+    await _pumpCard(tester, card);
+    await _tick(tester, 5);
+
+    expect(find.byType(Image), findsNothing);
+    // Placeholder shoulders carry the player's initials.
+    expect(find.text('AL'), findsOneWidget);
+  });
+
   test('model parsing is defensive on empty payloads', () {
     final card = TradingCard.fromJson({});
     expect(card.rarity, 'common');
@@ -215,5 +243,33 @@ void main() {
     expect(partial.seasonLabel, 'SEASON 2');
     expect(partial.rarityLabel, 'EPIC');
     expect(partial.stats!.partial, isTrue);
+
+    // Random features stored at mint + photo flag (Cayden, 2026-12-09).
+    final withFeatures = TradingCard.fromJson({
+      'golfplus_username': 'Bob',
+      'discord_id': '999',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0009',
+      'rarity': 'common',
+      'avatar_traits': {'cap_colour': 'navy'},
+      'avatar_features': {
+        'hair': 'curly',
+        'cap_colour': 'teal',
+        'cap_style': 'backwards',
+        'jersey_colour': 'black',
+        'facial_hair': 'goatee',
+        'expression': 'grin',
+        'background': 'sunset',
+        'pose': 'pointing',
+      },
+      'has_card_photo': true,
+    });
+    expect(withFeatures.avatarFeatures?.hair, 'curly');
+    expect(withFeatures.avatarFeatures?.capColour, 'teal');
+    expect(withFeatures.hasCardPhoto, isTrue);
+    expect(withFeatures.avatarAsset, isNull);
+    // No features / no photo on older cards: null + false, never a crash.
+    expect(partial.avatarFeatures, isNull);
+    expect(partial.hasCardPhoto, isFalse);
   });
 }
