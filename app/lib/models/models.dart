@@ -1792,3 +1792,261 @@ class AltShotCourseRecord {
     return '$score · $holderLine';
   }
 }
+
+/// GGA trading card (Cayden, 2026-12-09) — one per player per card-season,
+/// minted from the gate profile, stats snapshotted from Golf+ at mint time.
+/// JSON shape is the API's `card_to_json` row: stats / featured /
+/// avatar_traits are the decoded JSON columns. Every stats field may be
+/// null, especially on partial snapshots (Golf+ unreachable at mint time),
+/// so parsing here is fully defensive — a missing field is null, never a
+/// crash.
+class TradingCard {
+  final int? id;
+  final String guildId;
+  final String discordId;
+  final String golfplusUsername;
+  final String cardSeason;
+  final String serial;
+  final String rarity;
+  final String edition;
+  final String? mintedAt;
+  final String? updatedAt;
+  final CardStats? stats;
+  final FeaturedRound? featured;
+  final AvatarTraits avatarTraits;
+
+  const TradingCard({
+    this.id,
+    required this.guildId,
+    required this.discordId,
+    required this.golfplusUsername,
+    required this.cardSeason,
+    required this.serial,
+    required this.rarity,
+    required this.edition,
+    this.mintedAt,
+    this.updatedAt,
+    this.stats,
+    this.featured,
+    required this.avatarTraits,
+  });
+
+  factory TradingCard.fromJson(Map<String, dynamic> j) {
+    final statsRaw = j['stats'];
+    final featuredRaw = j['featured'];
+    final traitsRaw = j['avatar_traits'];
+    return TradingCard(
+      id: (j['id'] as num?)?.toInt(),
+      guildId: (j['guild_id'] ?? '').toString(),
+      discordId: (j['discord_id'] ?? '').toString(),
+      golfplusUsername: (j['golfplus_username'] ?? '').toString(),
+      cardSeason: (j['card_season'] ?? 'S1').toString(),
+      serial: (j['serial'] ?? '').toString(),
+      rarity: (j['rarity'] ?? 'common').toString().toLowerCase(),
+      edition: (j['edition'] ?? '1/1').toString(),
+      mintedAt: j['minted_at']?.toString(),
+      updatedAt: j['updated_at']?.toString(),
+      stats: statsRaw is Map<String, dynamic>
+          ? CardStats.fromJson(statsRaw)
+          : null,
+      featured: featuredRaw is Map<String, dynamic>
+          ? FeaturedRound.fromJson(featuredRaw)
+          : null,
+      avatarTraits: traitsRaw is Map<String, dynamic>
+          ? AvatarTraits.fromJson(traitsRaw)
+          : const AvatarTraits(),
+    );
+  }
+
+  /// "S1" -> "SEASON 1"; anything unparseable falls back to the raw value.
+  String get seasonLabel {
+    final m = RegExp(r'^S(\d+)$').firstMatch(cardSeason.trim());
+    if (m != null) return 'SEASON ${m.group(1)}';
+    return cardSeason.toUpperCase();
+  }
+
+  /// Uppercase rarity label for the badge: "RARE".
+  String get rarityLabel => rarity.toUpperCase();
+
+  bool get isPartial => stats?.partial ?? true;
+}
+
+/// Frozen Golf+ stats snapshot on a card. Rounds / holes / shots are
+/// deliberately NOT on the card (Cayden, 2026-12-09).
+class CardStats {
+  final String? proHandicapDisplay;
+  final double? strokesGained;
+  final double? strokesGainedTee;
+  final double? strokesGainedApproach;
+  final double? strokesGainedGreenside;
+  final double? strokesGainedPutting;
+  final String? strokesGainedRank;
+  final int? bestRoundScore;
+  final String? bestRoundCourse;
+  final double? longestDriveYards;
+  final String? longestDriveCourse;
+  final int? longestDriveHole;
+  final double? longestHoleOutYards;
+  final String? longestHoleOutCourse;
+  final int? longestHoleOutHole;
+  final double? fairwaysHitPct;
+  final double? greensInRegPct;
+  final int? birdies;
+  final int? eagles;
+  final int? albatrosses;
+  final int? condors;
+  final int? holeInOnes;
+  final String? statsAsOf;
+  final bool partial;
+
+  const CardStats({
+    this.proHandicapDisplay,
+    this.strokesGained,
+    this.strokesGainedTee,
+    this.strokesGainedApproach,
+    this.strokesGainedGreenside,
+    this.strokesGainedPutting,
+    this.strokesGainedRank,
+    this.bestRoundScore,
+    this.bestRoundCourse,
+    this.longestDriveYards,
+    this.longestDriveCourse,
+    this.longestDriveHole,
+    this.longestHoleOutYards,
+    this.longestHoleOutCourse,
+    this.longestHoleOutHole,
+    this.fairwaysHitPct,
+    this.greensInRegPct,
+    this.birdies,
+    this.eagles,
+    this.albatrosses,
+    this.condors,
+    this.holeInOnes,
+    this.statsAsOf,
+    this.partial = false,
+  });
+
+  static double? _num(Map<String, dynamic> j, String key) {
+    final v = j[key];
+    if (v == null) return null;
+    if (v is num) return v.toDouble();
+    return double.tryParse(v.toString());
+  }
+
+  static int? _int(Map<String, dynamic> j, String key) {
+    final v = j[key];
+    if (v == null) return null;
+    if (v is num) return v.toInt();
+    return int.tryParse(v.toString());
+  }
+
+  static String? _str(Map<String, dynamic> j, String key) =>
+      j[key]?.toString();
+
+  /// A nested {score, course} object (best_round) or a flat
+  /// {yards, course, hole} object (longest_drive / longest_hole_out).
+  static Map<String, dynamic>? _nested(
+      Map<String, dynamic> j, String key) {
+    final v = j[key];
+    return v is Map<String, dynamic> ? v : null;
+  }
+
+  factory CardStats.fromJson(Map<String, dynamic> j) {
+    final best = _nested(j, 'best_round');
+    final drive = _nested(j, 'longest_drive');
+    final holeOut = _nested(j, 'longest_hole_out');
+    return CardStats(
+      proHandicapDisplay: _str(j, 'pro_handicap_display'),
+      strokesGained: _num(j, 'strokes_gained'),
+      strokesGainedTee: _num(j, 'strokes_gained_tee'),
+      strokesGainedApproach: _num(j, 'strokes_gained_approach'),
+      strokesGainedGreenside: _num(j, 'strokes_gained_greenside'),
+      strokesGainedPutting: _num(j, 'strokes_gained_putting'),
+      strokesGainedRank: _str(j, 'strokes_gained_rank'),
+      bestRoundScore: best == null ? null : _int(best, 'score'),
+      bestRoundCourse: best == null ? null : _str(best, 'course'),
+      longestDriveYards: drive == null ? null : _num(drive, 'yards'),
+      longestDriveCourse: drive == null ? null : _str(drive, 'course'),
+      longestDriveHole: drive == null ? null : _int(drive, 'hole'),
+      longestHoleOutYards:
+          holeOut == null ? null : _num(holeOut, 'yards'),
+      longestHoleOutCourse:
+          holeOut == null ? null : _str(holeOut, 'course'),
+      longestHoleOutHole: holeOut == null ? null : _int(holeOut, 'hole'),
+      fairwaysHitPct: _num(j, 'fairways_hit_pct'),
+      greensInRegPct: _num(j, 'greens_in_reg_pct'),
+      birdies: _int(j, 'birdies'),
+      eagles: _int(j, 'eagles'),
+      albatrosses: _int(j, 'albatrosses'),
+      condors: _int(j, 'condors'),
+      holeInOnes: _int(j, 'hole_in_ones'),
+      statsAsOf: _str(j, 'stats_as_of'),
+      partial: j['partial'] == true,
+    );
+  }
+}
+
+/// Optional featured round — user-stated (crew-set), never invented by
+/// the system. Alumec's only: The Cliffs, 58 (-13), 2026-11-14.
+class FeaturedRound {
+  final String course;
+  final int score;
+  final int toPar;
+  final String date;
+  final String label;
+
+  const FeaturedRound({
+    required this.course,
+    required this.score,
+    required this.toPar,
+    required this.date,
+    required this.label,
+  });
+
+  factory FeaturedRound.fromJson(Map<String, dynamic> j) => FeaturedRound(
+        course: (j['course'] ?? '').toString(),
+        score: (j['score'] as num?)?.toInt() ?? 0,
+        toPar: (j['to_par'] as num?)?.toInt() ?? 0,
+        date: (j['date'] ?? '').toString(),
+        label: (j['label'] ?? '').toString(),
+      );
+
+  /// "-13" / "E" / "+4".
+  String get toParLabel =>
+      toPar == 0 ? 'E' : (toPar > 0 ? '+$toPar' : '$toPar');
+
+  /// "58 (-13)".
+  String get scoreLine => '$score ($toParLabel)';
+}
+
+/// Seeded avatar traits — data only, no image is served by the API.
+/// Same Discord id always yields the same traits.
+class AvatarTraits {
+  final String capColour;
+  final String capStyle;
+  final String jerseyColour;
+  final String facialHair;
+  final String expression;
+  final String background;
+  final String pose;
+
+  const AvatarTraits({
+    this.capColour = '',
+    this.capStyle = '',
+    this.jerseyColour = '',
+    this.facialHair = '',
+    this.expression = '',
+    this.background = '',
+    this.pose = '',
+  });
+
+  factory AvatarTraits.fromJson(Map<String, dynamic> j) => AvatarTraits(
+        capColour: (j['cap_colour'] ?? '').toString(),
+        capStyle: (j['cap_style'] ?? '').toString(),
+        jerseyColour: (j['jersey_colour'] ?? '').toString(),
+        facialHair: (j['facial_hair'] ?? '').toString(),
+        expression: (j['expression'] ?? '').toString(),
+        background: (j['background'] ?? '').toString(),
+        pose: (j['pose'] ?? '').toString(),
+      );
+}

@@ -6,6 +6,7 @@ import '../services/auth.dart';
 import '../services/timezones.dart';
 import '../widgets/common.dart';
 import '../widgets/shot_stats_view.dart';
+import '../widgets/trading_card.dart';
 import 'round_history_screen.dart';
 
 /// Profile: timezone picker, Golf+ handle, my stats, my registrations.
@@ -42,6 +43,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// on each load. Null until the first load completes.
   bool? _statsPrivate;
 
+  /// The player's trading card, loaded independently of the profile
+  /// load so a card failure never blocks the rest of the screen.
+  TradingCard? _card;
+  _CardState _cardState = _CardState.loading;
+  bool _cardRefreshing = false;
+
   ApiClient get _api => ApiClient(
       baseUrl: widget.settings.baseUrl, token: widget.auth.token ?? '');
 
@@ -49,6 +56,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   void initState() {
     super.initState();
     _future = _load();
+    _loadCard();
   }
 
   @override
@@ -92,6 +100,133 @@ class _ProfileScreenState extends State<ProfileScreen> {
       _tzCtrl.text = d.me.timezone ?? '';
       _handleCtrl.text = d.me.golfplusHandle ?? '';
     });
+  }
+
+  /// Load the trading card. GET never auto-mints, so when there is no
+  /// card yet we mint once (idempotent) so a verified player sees
+  /// theirs immediately. Any failure degrades to an empty state —
+  /// never a crash, never a blocked Profile screen.
+  Future<void> _loadCard() async {
+    setState(() => _cardState = _CardState.loading);
+    try {
+      final card =
+          await _api.getMyTradingCard() ?? await _api.mintMyTradingCard();
+      if (!mounted) return;
+      setState(() {
+        _card = card;
+        _cardState = _CardState.ready;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _card = null;
+        _cardState = e.code == 'no_gate_profile'
+            ? _CardState.noGateProfile
+            : _CardState.error;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _card = null;
+        _cardState = _CardState.error;
+      });
+    }
+  }
+
+  /// Correction/refresh path for the card: re-minting is idempotent
+  /// and fills a partial stats snapshot, so this is also how a card
+  /// heals after Golf+ was unreachable at mint time.
+  Future<void> _refreshCard() async {
+    if (_cardRefreshing) return;
+    setState(() => _cardRefreshing = true);
+    try {
+      final card = await _api.mintMyTradingCard();
+      if (!mounted) return;
+      setState(() {
+        _card = card;
+        _cardState = _CardState.ready;
+      });
+      showSnack(context, 'Card refreshed.');
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      if (e.code == 'no_gate_profile') {
+        setState(() {
+          _card = null;
+          _cardState = _CardState.noGateProfile;
+        });
+      } else {
+        showSnack(context, friendlyApiMessage(e), error: true);
+      }
+    } catch (e) {
+      if (mounted) {
+        showSnack(context, 'Card refresh failed: $e', error: true);
+      }
+    } finally {
+      if (mounted) setState(() => _cardRefreshing = false);
+    }
+  }
+
+  Widget _buildCardSection() {
+    switch (_cardState) {
+      case _CardState.loading:
+        return const SizedBox(
+          height: 200,
+          child: Center(child: CircularProgressIndicator()),
+        );
+      case _CardState.ready:
+        final card = _card;
+        if (card == null) return const SizedBox.shrink();
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const Text('My trading card',
+                    style:
+                        TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                const Spacer(),
+                IconButton(
+                  icon: _cardRefreshing
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.refresh),
+                  tooltip: 'Refresh card',
+                  onPressed: _cardRefreshing ? null : _refreshCard,
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            TradingCardWidget(card: card),
+          ],
+        );
+      case _CardState.noGateProfile:
+        return const Card(
+          margin: EdgeInsets.zero,
+          child: ListTile(
+            leading: Icon(Icons.style_outlined),
+            title: Text('No trading card yet'),
+            subtitle: Text(
+                'Verify your Golf+ account in Discord to get your card.'),
+          ),
+        );
+      case _CardState.error:
+        return Card(
+          margin: EdgeInsets.zero,
+          child: ListTile(
+            leading: const Icon(Icons.style_outlined),
+            title: const Text('Trading card unavailable'),
+            subtitle: const Text(
+                'Your card couldn\'t load right now — the rest of '
+                'your profile is unaffected.'),
+            trailing: TextButton(
+              onPressed: _loadCard,
+              child: const Text('Retry'),
+            ),
+          ),
+        );
+    }
   }
 
   Future<void> _save() async {
@@ -221,6 +356,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
+              _buildCardSection(),
+              const SizedBox(height: 20),
               if (widget.gateActive &&
                   (data.me.golfplusHandle == null ||
                       data.me.golfplusHandle!.trim().isEmpty)) ...[
@@ -487,4 +624,20 @@ class _ProfileData {
       required this.stats,
       this.shotStats,
       required this.registrations});
+}
+
+/// Trading-card load outcome on the Profile tab.
+enum _CardState {
+  /// First load in flight.
+  loading,
+
+  /// Card on screen.
+  ready,
+
+  /// Mint answered 404 no_gate_profile: the player hasn't verified
+  /// Golf+ in Discord yet.
+  noGateProfile,
+
+  /// Anything else went wrong loading/minting the card.
+  error,
 }

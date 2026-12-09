@@ -131,6 +131,46 @@ class CardsApiTestCase(ApiTestCase):
         card = self._mint("123").json()["card"]
         self.assertEqual(card["rarity"], "rare")
 
+    def test_mint_rarity_five_top_tens_one_season_is_rare(self):
+        sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
+                                   "123"))
+        # Five top-10s in one season -> Rare (Cayden, 2026-12-09).
+        for tid, pos in enumerate((5, 6, 7, 8, 9), start=1):
+            run(db.record_season_points(self.db_path, sid, tid,
+                                        [("123", pos, 5)]))
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        card = self._mint("123").json()["card"]
+        self.assertEqual(card["rarity"], "rare")
+
+    def test_mint_rarity_four_top_tens_stays_uncommon(self):
+        sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
+                                   "123"))
+        for tid, pos in enumerate((5, 6, 7, 8), start=1):
+            run(db.record_season_points(self.db_path, sid, tid,
+                                        [("123", pos, 5)]))
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        card = self._mint("123").json()["card"]
+        self.assertEqual(card["rarity"], "uncommon")
+
+    def test_mint_rarity_top_tens_split_across_seasons_uncommon(self):
+        sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
+                                   "123"))
+        sid2 = run(db.create_season(self.db_path, GUILD, "Spring 2027",
+                                    "123"))
+        # 3 top-10s in Fall + 2 in Spring: season-scoped, no Rare.
+        for tid, pos in enumerate((5, 6, 7), start=1):
+            run(db.record_season_points(self.db_path, sid, tid,
+                                        [("123", pos, 5)]))
+        for tid, pos in enumerate((5, 6), start=1):
+            run(db.record_season_points(self.db_path, sid2, tid,
+                                        [("123", pos, 5)]))
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        card = self._mint("123").json()["card"]
+        self.assertEqual(card["rarity"], "uncommon")
+
     # -- reads ---------------------------------------------------------
     def test_get_card_by_serial(self):
         self._seed_profile()

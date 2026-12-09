@@ -1,0 +1,1228 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
+
+import '../models/models.dart';
+
+/// GGA trading card, top of the Profile tab.
+///
+/// Front matches the v4 prototype (header + rarity badge, avatar art,
+/// name plate, three stat boxes, win banner, serial footer); back
+/// matches back-v1 (strokes-gained breakdown, personal bests, round
+/// stats, scoring totals, same footer). Built from the card API data,
+/// never a static picture.
+///
+/// Interaction (same as the 3D prototype): drag left/right spins the
+/// card on its Y axis (Matrix4 rotationY, built-in transforms only),
+/// tap flips front <-> back, and it slow auto-spins when idle — the
+/// toggle below the card turns auto-spin off. Any interaction pauses
+/// auto-spin for a few seconds so the user can look at a face.
+class TradingCardWidget extends StatefulWidget {
+  final TradingCard card;
+
+  const TradingCardWidget({super.key, required this.card});
+
+  @override
+  State<TradingCardWidget> createState() => _TradingCardWidgetState();
+}
+
+class _TradingCardWidgetState extends State<TradingCardWidget> {
+  /// Current Y rotation in radians. 0 = front facing the viewer.
+  double _angle = 0;
+
+  /// While set, the card eases toward this angle (tap-to-flip).
+  double? _flipTarget;
+
+  /// Inertia after a drag ends, radians per tick.
+  double _velocity = 0;
+
+  bool _dragging = false;
+  bool _autoSpin = true;
+
+  /// Auto-spin stays paused until this time (set on every interaction).
+  DateTime _resumeAutoSpinAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer.periodic(const Duration(milliseconds: 16), (_) {
+      if (!mounted) return;
+      setState(() {
+        if (_dragging) return;
+        final target = _flipTarget;
+        if (target != null) {
+          // Ease toward the flip target; snap when close.
+          _angle += (target - _angle) * 0.22;
+          if ((_flipTarget! - _angle).abs() < 0.01) {
+            _angle = _flipTarget!;
+            _flipTarget = null;
+          }
+          return;
+        }
+        if (_velocity.abs() > 0.0004) {
+          _angle += _velocity;
+          _velocity *= 0.93;
+          return;
+        }
+        _velocity = 0;
+        if (_autoSpin && DateTime.now().isAfter(_resumeAutoSpinAt)) {
+          _angle += 0.0045; // ~one full turn in ~23s.
+        }
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  void _pauseAutoSpin(Duration forHowLong) {
+    _resumeAutoSpinAt = DateTime.now().add(forHowLong);
+  }
+
+  void _flip() {
+    _flipTarget = _angle + math.pi;
+    _velocity = 0;
+    _pauseAutoSpin(const Duration(seconds: 6));
+  }
+
+  bool get _showingFront {
+    final a = _angle % (2 * math.pi);
+    return a < math.pi / 2 || a > 3 * math.pi / 2;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final width = math.min(constraints.maxWidth, 380.0);
+            // 2.5" x 3.5" card ratio is 5:7; the prototypes run a touch
+            // taller (2:3) so the back's stat rows fit without shrinking.
+            final height = width * 1.5;
+            return SizedBox(
+              width: width,
+              height: height,
+              child: GestureDetector(
+                onTap: _flip,
+                onHorizontalDragStart: (_) {
+                  _dragging = true;
+                  _flipTarget = null;
+                  _velocity = 0;
+                  _pauseAutoSpin(const Duration(seconds: 4));
+                },
+                onHorizontalDragUpdate: (details) {
+                  // Dragging right spins the card the same way it turns.
+                  final delta = details.delta.dx * 0.008;
+                  _angle += delta;
+                  _velocity = delta;
+                },
+                onHorizontalDragEnd: (_) {
+                  _dragging = false;
+                  _pauseAutoSpin(const Duration(seconds: 4));
+                },
+                onHorizontalDragCancel: () => _dragging = false,
+                child: Stack(
+                  children: [
+                    // Front face, visible while its normal faces the viewer.
+                    _FaceTransform(
+                      angle: _angle,
+                      visible: _showingFront,
+                      child: _CardFace(
+                        card: widget.card,
+                        front: true,
+                        width: width,
+                        height: height,
+                      ),
+                    ),
+                    // Back face, rotated 180 so it reads correctly after
+                    // a half turn.
+                    _FaceTransform(
+                      angle: _angle + math.pi,
+                      visible: !_showingFront,
+                      child: _CardFace(
+                        card: widget.card,
+                        front: false,
+                        width: width,
+                        height: height,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          alignment: WrapAlignment.center,
+          children: [
+            TextButton.icon(
+              onPressed: _flip,
+              icon: const Icon(Icons.flip, size: 18),
+              label: Text(_showingFront ? 'Show back' : 'Show front'),
+            ),
+            TextButton.icon(
+              onPressed: () => setState(() => _autoSpin = !_autoSpin),
+              icon: Icon(
+                _autoSpin
+                    ? Icons.pause_circle_outline
+                    : Icons.play_circle_outline,
+                size: 18,
+              ),
+              label: Text(_autoSpin ? 'Stop spin' : 'Auto-spin'),
+            ),
+          ],
+        ),
+        const Text(
+          'Drag to spin • Tap card to flip',
+          style: TextStyle(color: Colors.grey, fontSize: 12),
+        ),
+      ],
+    );
+  }
+}
+
+/// One face of the card under a Y rotation. The hidden face is kept out
+/// of the tree (Opacity 0 still paints) so the two faces never bleed
+/// through each other mid-turn.
+class _FaceTransform extends StatelessWidget {
+  final double angle;
+  final bool visible;
+  final Widget child;
+
+  const _FaceTransform({
+    required this.angle,
+    required this.visible,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (!visible) return const SizedBox.shrink();
+    return Transform(
+      alignment: Alignment.center,
+      transform: Matrix4.identity()
+        ..setEntry(3, 2, 0.0012)
+        ..rotateY(angle),
+      child: child,
+    );
+  }
+}
+
+/// Rarity badge colours, one per tier (gold for Rare, as in the mock).
+Color _rarityColor(String rarity) {
+  switch (rarity.toLowerCase()) {
+    case 'uncommon':
+      return const Color(0xFF4ADE80);
+    case 'rare':
+      return const Color(0xFFE8B93C);
+    case 'epic':
+      return const Color(0xFFC084FC);
+    case 'legendary':
+      return const Color(0xFFF97316);
+    case 'common':
+    default:
+      return const Color(0xFF9CA3AF);
+  }
+}
+
+String _fmtSigned(double? value, {int decimals = 2}) {
+  if (value == null) return '—';
+  final sign = value >= 0 ? '+' : '';
+  return '$sign${value.abs().toStringAsFixed(decimals)}';
+}
+
+String _fmtPct(double? value) {
+  if (value == null) return '—';
+  final rounded = value.roundToDouble();
+  return value == rounded
+      ? '${rounded.toInt()}%'
+      : '${value.toStringAsFixed(1)}%';
+}
+
+String _fmtInt(int? value) => value == null ? '—' : '$value';
+
+String _fmtYards(double? value) =>
+    value == null ? '—' : '${value.toStringAsFixed(1)} YDS';
+
+/// "2026-12-09" (or an ISO datetime) -> "Dec 9, 2026"; unparseable
+/// input passes through unchanged.
+String _fmtDate(String? raw) {
+  if (raw == null || raw.isEmpty) return '—';
+  final dt = DateTime.tryParse(raw);
+  if (dt == null) return raw;
+  return DateFormat('MMM d, yyyy').format(dt);
+}
+
+/// "2026-11-14" -> "NOV 14".
+String _fmtMonthDay(String? raw) {
+  if (raw == null || raw.isEmpty) return '';
+  final dt = DateTime.tryParse(raw);
+  if (dt == null) return raw.toUpperCase();
+  return DateFormat('MMM d').format(dt).toUpperCase();
+}
+
+/// "The Cliffs" -> "CLIFFS" (the v4 box drops the leading "The").
+String _shortCourse(String? course) {
+  final c = (course ?? '').trim();
+  if (c.isEmpty) return '';
+  final stripped =
+      c.replaceFirst(RegExp(r'^the\s+', caseSensitive: false), '');
+  return stripped.toUpperCase();
+}
+
+/// One card face. Both faces are exactly the same size (the flip needs
+/// that), and every size on a face scales with the card width —
+/// [_d] — so the dense back face fits on narrow phones too instead of
+/// overflowing.
+class _CardFace extends StatelessWidget {
+  final TradingCard card;
+  final bool front;
+  final double width;
+  final double height;
+
+  const _CardFace({
+    required this.card,
+    required this.front,
+    required this.width,
+    required this.height,
+  });
+
+  /// Scale factor for every size on the face: 1.0 at the 360px design
+  /// width, smaller on narrow screens, never below 0.72.
+  double get _s => (width / 360).clamp(0.72, 1.0);
+
+  double _d(double v) => v * _s;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: width,
+      height: height,
+      decoration: BoxDecoration(
+        color: const Color(0xFF101114),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.white.withAlpha(90), width: 1),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withAlpha(70),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(16),
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(_d(14), _d(12), _d(14), _d(10)),
+          child: front ? _buildFront() : _buildBackScaled(),
+        ),
+      ),
+    );
+  }
+
+  /// Back face with a shrink-to-fit safety net: the stat rows are
+  /// sized to fit at the 360px design width, but on a narrow phone —
+  /// or with an unusually wide font — the whole face scales down a
+  /// touch instead of overflowing. The UnconstrainedBox lets the
+  /// Column report its natural height (a Column under a tight height
+  /// would flag an overflow instead); the FittedBox then scales it
+  /// to the card. At the design width the scale is 1.0.
+  Widget _buildBackScaled() {
+    final contentWidth = width - _d(28);
+    return FittedBox(
+      fit: BoxFit.scaleDown,
+      alignment: Alignment.topCenter,
+      child: UnconstrainedBox(
+        child: SizedBox(
+          width: contentWidth,
+          child: _buildBack(),
+        ),
+      ),
+    );
+  }
+
+  Widget _header() {
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            'GGA TEAMS • ${card.seasonLabel}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: _d(15),
+              fontWeight: FontWeight.bold,
+              letterSpacing: 0.5,
+            ),
+          ),
+        ),
+        Text(
+          card.rarityLabel,
+          style: TextStyle(
+            color: _rarityColor(card.rarity),
+            fontSize: _d(15),
+            fontWeight: FontWeight.bold,
+            letterSpacing: 1,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _namePlate() {
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.symmetric(vertical: _d(4)),
+      color: const Color(0xFFE8EAED),
+      child: Text(
+        card.golfplusUsername.toUpperCase(),
+        textAlign: TextAlign.center,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          color: Colors.black,
+          fontSize: _d(18),
+          fontWeight: FontWeight.w900,
+          letterSpacing: 1,
+        ),
+      ),
+    );
+  }
+
+  Widget _footerBox() {
+    return Container(
+      padding: EdgeInsets.symmetric(
+          horizontal: _d(12), vertical: _d(5)),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Colors.white.withAlpha(70)),
+      ),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Expanded(child: _footerCell('SERIAL', card.serial)),
+              Expanded(child: _footerCell('EDITION', card.edition)),
+            ],
+          ),
+          SizedBox(height: _d(4)),
+          Row(
+            children: [
+              Expanded(
+                  child: _footerCell('MINTED', _fmtDate(card.mintedAt))),
+              Expanded(
+                  child: _footerCell(
+                      'OWNER', card.golfplusUsername.toUpperCase())),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _footerCell(String label, String value) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: TextStyle(color: Colors.grey, fontSize: _d(9)),
+        ),
+        Text(
+          value,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: _d(12.5),
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _finePrint() {
+    final stats = card.stats;
+    final asOf = stats?.statsAsOf;
+    final text = asOf != null && asOf.isNotEmpty
+        ? 'Stats as of ${_fmtDate(asOf)} • Source: Golf+'
+        : card.isPartial
+            ? 'Partial stats — refresh your card to fill in • Source: Golf+'
+            : 'Source: Golf+';
+    return Text(
+      text,
+      textAlign: TextAlign.center,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(color: Colors.grey, fontSize: _d(11)),
+    );
+  }
+
+  Widget _statBox(String value, String label) {
+    return Expanded(
+      child: Container(
+        padding: EdgeInsets.symmetric(
+            vertical: _d(5), horizontal: _d(4)),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: Colors.white.withAlpha(70)),
+        ),
+        child: Column(
+          children: [
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                value,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: _d(16),
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+            SizedBox(height: _d(2)),
+            Text(
+              label,
+              textAlign: TextAlign.center,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: Colors.grey, fontSize: _d(9.5)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFront() {
+    final stats = card.stats;
+    final featured = card.featured;
+    final String thirdValue;
+    final String thirdLabel;
+    if (featured != null) {
+      thirdValue = featured.toParLabel;
+      thirdLabel =
+          '${_shortCourse(featured.course)} • ${_fmtMonthDay(featured.date)}';
+    } else if (stats?.bestRoundScore != null) {
+      thirdValue = '${stats!.bestRoundScore}';
+      thirdLabel = _shortCourse(stats.bestRoundCourse);
+    } else {
+      thirdValue = '—';
+      thirdLabel = 'BEST ROUND';
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _header(),
+        SizedBox(height: _d(10)),
+        // The avatar takes whatever height is left after the fixed
+        // rows, so the face always fills the card exactly — no
+        // height arithmetic to drift out of sync with the text.
+        Expanded(
+          child: _AvatarArt(
+            traits: card.avatarTraits,
+            initials: _initials(card.golfplusUsername),
+          ),
+        ),
+        SizedBox(height: _d(10)),
+        _namePlate(),
+        SizedBox(height: _d(6)),
+        Text(
+          'GOLF+ VR • PRO DIFFICULTY',
+          textAlign: TextAlign.center,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: Colors.grey,
+            fontSize: _d(12.5),
+            fontWeight: FontWeight.w600,
+            letterSpacing: 1,
+          ),
+        ),
+        SizedBox(height: _d(8)),
+        Row(
+          children: [
+            _statBox(stats?.proHandicapDisplay ?? '—', 'PRO HCP'),
+            SizedBox(width: _d(8)),
+            _statBox(_fmtSigned(stats?.strokesGained), 'STROKES GAINED'),
+            SizedBox(width: _d(8)),
+            _statBox(thirdValue, thirdLabel),
+          ],
+        ),
+        if (featured != null) ...[
+          SizedBox(height: _d(8)),
+          Center(
+            child: Text(
+              '${featured.label.toUpperCase()} — '
+              '${featured.course.toUpperCase()} • '
+              '${featured.scoreLine} • '
+              '${_fmtDate(featured.date).toUpperCase()}',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: const Color(0xFFE8B93C),
+                fontSize: _d(11.5),
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ),
+        ],
+        SizedBox(height: _d(8)),
+        _footerBox(),
+        SizedBox(height: _d(5)),
+        _finePrint(),
+      ],
+    );
+  }
+
+  Widget _sectionLabel(String text) {
+    return Text(
+      text,
+      style: TextStyle(
+        color: Colors.grey,
+        fontSize: _d(11),
+        fontWeight: FontWeight.bold,
+      ),
+    );
+  }
+
+  Widget _divider() => const Divider(color: Colors.white24, height: 1);
+
+  Widget _buildBack() {
+    final stats = card.stats;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _header(),
+        SizedBox(height: _d(4)),
+        _namePlate(),
+        SizedBox(height: _d(4)),
+        Text(
+          'PLAYER STATS • GOLF+ VR • PRO DIFFICULTY',
+          textAlign: TextAlign.center,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            color: Colors.grey,
+            fontSize: _d(11.5),
+            fontWeight: FontWeight.w600,
+            letterSpacing: 0.5,
+          ),
+        ),
+        SizedBox(height: _d(4)),
+        _sectionLabel('STROKES GAINED'),
+        SizedBox(height: _d(1)),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.baseline,
+          textBaseline: TextBaseline.alphabetic,
+          children: [
+            Text(
+              _fmtSigned(stats?.strokesGained),
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: _d(20),
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            SizedBox(width: _d(10)),
+            Expanded(
+              child: Text(
+                stats?.strokesGainedRank != null
+                    ? 'Rank ${stats!.strokesGainedRank} • vs average Golf+ player'
+                    : 'vs average Golf+ player',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: Colors.grey, fontSize: _d(11)),
+              ),
+            ),
+          ],
+        ),
+        SizedBox(height: _d(4)),
+        Row(
+          children: [
+            _statBox(_fmtSigned(stats?.strokesGainedTee), 'TEE'),
+            SizedBox(width: _d(6)),
+            _statBox(_fmtSigned(stats?.strokesGainedApproach), 'APPROACH'),
+            SizedBox(width: _d(6)),
+            _statBox(_fmtSigned(stats?.strokesGainedGreenside), 'GREENSIDE'),
+            SizedBox(width: _d(6)),
+            _statBox(_fmtSigned(stats?.strokesGainedPutting), 'PUTTING'),
+          ],
+        ),
+        SizedBox(height: _d(4)),
+        _divider(),
+        SizedBox(height: _d(3)),
+        _sectionLabel('PERSONAL BESTS'),
+        _bestRow(
+          'Best 18 Hole Round',
+          stats?.bestRoundCourse,
+          _fmtInt(stats?.bestRoundScore),
+        ),
+        _bestRow(
+          'Longest Drive',
+          _courseHole(stats?.longestDriveCourse, stats?.longestDriveHole),
+          _fmtYards(stats?.longestDriveYards),
+        ),
+        _bestRow(
+          'Longest Hole Out',
+          _courseHole(stats?.longestHoleOutCourse, stats?.longestHoleOutHole),
+          _fmtYards(stats?.longestHoleOutYards),
+        ),
+        SizedBox(height: _d(3)),
+        _divider(),
+        SizedBox(height: _d(3)),
+        _sectionLabel('ROUND STATS'),
+        SizedBox(height: _d(2)),
+        Row(
+          children: [
+            _statBox(_fmtPct(stats?.fairwaysHitPct), 'FAIRWAYS HIT'),
+            SizedBox(width: _d(8)),
+            _statBox(_fmtPct(stats?.greensInRegPct), 'GREENS IN REG'),
+          ],
+        ),
+        SizedBox(height: _d(3)),
+        _divider(),
+        SizedBox(height: _d(3)),
+        _sectionLabel('SCORING TOTALS'),
+        SizedBox(height: _d(2)),
+        Row(
+          children: [
+            _statBox(_fmtInt(stats?.birdies), 'BIRDIES'),
+            SizedBox(width: _d(6)),
+            _statBox(_fmtInt(stats?.eagles), 'EAGLES'),
+            SizedBox(width: _d(6)),
+            _statBox(_fmtInt(stats?.albatrosses), 'ALBATROSS'),
+            SizedBox(width: _d(6)),
+            _statBox(_fmtInt(stats?.condors), 'CONDORS'),
+            SizedBox(width: _d(6)),
+            _statBox(_fmtInt(stats?.holeInOnes), 'HOLE-IN-1'),
+          ],
+        ),
+        SizedBox(height: _d(4)),
+        _footerBox(),
+        SizedBox(height: _d(5)),
+        _finePrint(),
+      ],
+    );
+  }
+
+  String? _courseHole(String? course, int? hole) {
+    if (course == null && hole == null) return null;
+    final parts = <String>[];
+    if (course != null && course.isNotEmpty) parts.add(course);
+    if (hole != null) parts.add('Hole $hole');
+    return parts.join('  |  ');
+  }
+
+  /// One line per best ("Best 18 Hole Round · Wolf Creek" — value
+  /// right). Ellipsised on narrow cards rather than wrapping into a
+  /// second line that would push the back face over budget.
+  Widget _bestRow(String label, String? sub, String value) {
+    final text = sub != null && sub.isNotEmpty ? '$label · $sub' : label;
+    return Padding(
+      padding: EdgeInsets.symmetric(vertical: _d(1)),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: Colors.white, fontSize: _d(12)),
+            ),
+          ),
+          SizedBox(width: _d(8)),
+          Text(
+            value,
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: _d(14),
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+String _initials(String name) {
+  final clean = name.replaceAll(RegExp(r'[^A-Za-z0-9]'), '');
+  if (clean.isEmpty) return '?';
+  return clean.substring(0, math.min(2, clean.length)).toUpperCase();
+}
+
+/// Stylised golf-ball-head avatar rendered from [AvatarTraits] — data
+/// only, no per-player image is served by the API, and the generated
+/// Alumec avatar is NOT reused for other players.
+///
+/// v1 render: a dimpled golf-ball head (custom painter) under a cap in
+/// the trait colour/style, facial hair + expression from the traits,
+/// jersey-coloured shoulders with the player's initials, on a
+/// background gradient picked from the trait. A real per-player
+/// generated portrait is a later step; this keeps every player's card
+/// distinct (cap + jersey + background + initials) without hardcoding
+/// one player's face onto everyone.
+class _AvatarArt extends StatelessWidget {
+  final AvatarTraits traits;
+  final String initials;
+
+  const _AvatarArt({required this.traits, required this.initials});
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final w = constraints.maxWidth;
+        final h = constraints.maxHeight;
+        final headD = h * 0.62;
+        final headR = headD / 2;
+        // Shoulders sit at the bottom; the head overlaps them.
+        final shoulderH = h * 0.30;
+        final jersey = _traitColor(traits.jerseyColour, _fallbackJersey);
+        final cap = _traitColor(traits.capColour, _fallbackCap);
+        final initialsColor = jersey.computeLuminance() > 0.6
+            ? Colors.black87
+            : Colors.white;
+        return Container(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            gradient: _backgroundGradient(traits.background),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              ..._backgroundLights(traits.background, w, h),
+              // Shoulders / jersey.
+              Positioned(
+                left: w * 0.08,
+                right: w * 0.08,
+                bottom: -2,
+                height: shoulderH,
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: jersey,
+                    borderRadius: const BorderRadius.vertical(
+                      top: Radius.elliptical(120, 46),
+                    ),
+                  ),
+                  alignment: Alignment.center,
+                  child: Text(
+                    initials,
+                    style: TextStyle(
+                      color: initialsColor,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: 1,
+                    ),
+                  ),
+                ),
+              ),
+              // Club over the shoulder / in hand (trait poses that
+              // carry one); arms-crossed / pointing carry none.
+              if (traits.pose == 'club over shoulder' ||
+                  traits.pose == 'club in hand')
+                Positioned(
+                  right: w * 0.06,
+                  top: traits.pose == 'club over shoulder'
+                      ? h * 0.08
+                      : h * 0.30,
+                  child: Transform.rotate(
+                    angle:
+                        traits.pose == 'club over shoulder' ? -0.5 : 0.12,
+                    child: _ClubMark(height: h * 0.52),
+                  ),
+                ),
+              // Golf-ball head.
+              Positioned(
+                left: (w - headD) / 2,
+                top: (h - shoulderH - headD) * 0.55,
+                width: headD,
+                height: headD,
+                child: CustomPaint(
+                  painter: _BallFacePainter(
+                    facialHair: traits.facialHair,
+                    expression: traits.expression,
+                  ),
+                ),
+              ),
+              // Cap dome + brim.
+              Positioned(
+                left: (w - headD) / 2 - 2,
+                top: (h - shoulderH - headD) * 0.55 - headR * 0.06,
+                width: headD + 4,
+                height: headR * 0.92,
+                child: _CapMark(
+                    color: cap,
+                    backwards: traits.capStyle == 'backwards'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+const Color _fallbackCap = Color(0xFF1B2A6B);
+const Color _fallbackJersey = Color(0xFF1A1A1A);
+
+Color _traitColor(String name, Color fallback) {
+  switch (name.toLowerCase()) {
+    case 'navy':
+      return const Color(0xFF1B2A6B);
+    case 'black':
+      return const Color(0xFF1A1A1A);
+    case 'teal':
+      return const Color(0xFF0E7C7B);
+    case 'green':
+      return const Color(0xFF1E7A34);
+    case 'red':
+      return const Color(0xFFB42318);
+    case 'white':
+      return const Color(0xFFF5F5F5);
+    case 'royal':
+      return const Color(0xFF2545D3);
+    case 'gold':
+      return const Color(0xFFC9A227);
+    case 'grey':
+      return const Color(0xFF6B7280);
+    default:
+      return fallback;
+  }
+}
+
+LinearGradient _backgroundGradient(String background) {
+  switch (background.toLowerCase()) {
+    case 'golf course':
+      return const LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [Color(0xFF14532D), Color(0xFF166534)],
+      );
+    case 'night sky':
+      return const LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [Color(0xFF0F172A), Color(0xFF1E293B)],
+      );
+    case 'sunset':
+      return const LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [Color(0xFF7C2D12), Color(0xFFC2410C), Color(0xFFF59E0B)],
+      );
+    case 'clubhouse':
+      return const LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [Color(0xFF3F2D20), Color(0xFF57534E)],
+      );
+    case 'stadium lights':
+    default:
+      return const LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [Color(0xFF0B0F1A), Color(0xFF1C2733)],
+      );
+  }
+}
+
+/// Little light dots for the stadium / night backgrounds.
+List<Widget> _backgroundLights(String background, double w, double h) {
+  if (background.toLowerCase() != 'stadium lights' &&
+      background.toLowerCase() != 'night sky') {
+    return const [];
+  }
+  const spots = [
+    (0.10, 0.10, 5.0),
+    (0.20, 0.06, 4.0),
+    (0.82, 0.08, 5.0),
+    (0.90, 0.16, 4.0),
+    (0.70, 0.05, 3.0),
+  ];
+  return [
+    for (final (fx, fy, r) in spots)
+      Positioned(
+        left: w * fx,
+        top: h * fy,
+        child: Container(
+          width: r * 2,
+          height: r * 2,
+          decoration: BoxDecoration(
+            color: Colors.white.withAlpha(200),
+            shape: BoxShape.circle,
+            boxShadow: [
+              BoxShadow(
+                color: Colors.white.withAlpha(120),
+                blurRadius: 8,
+                spreadRadius: 2,
+              ),
+            ],
+          ),
+        ),
+      ),
+  ];
+}
+
+/// Cap dome with a brim: forwards = brim on the viewer's left,
+/// backwards = brim on the viewer's right.
+class _CapMark extends StatelessWidget {
+  final Color color;
+  final bool backwards;
+
+  const _CapMark({required this.color, required this.backwards});
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        Container(
+          decoration: BoxDecoration(
+            color: color,
+            borderRadius: const BorderRadius.vertical(
+              top: Radius.elliptical(200, 160),
+            ),
+            border: Border.all(color: Colors.black.withAlpha(60)),
+          ),
+        ),
+        Positioned(
+          bottom: 0,
+          left: backwards ? null : -14,
+          right: backwards ? -14 : null,
+          child: Container(
+            width: 26,
+            height: 8,
+            decoration: BoxDecoration(
+              color: color,
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: Colors.black.withAlpha(60)),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Minimal golf club: shaft + head, drawn as plain boxes.
+class _ClubMark extends StatelessWidget {
+  final double height;
+
+  const _ClubMark({required this.height});
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 14,
+          height: 12,
+          decoration: BoxDecoration(
+            color: const Color(0xFFC0C0C0),
+            borderRadius: BorderRadius.circular(3),
+            border: Border.all(color: Colors.black54),
+          ),
+        ),
+        Container(
+            width: 3, height: height - 12, color: const Color(0xFF9CA3AF)),
+      ],
+    );
+  }
+}
+
+/// Dimpled golf-ball head with eyes, mouth and facial hair per traits.
+/// Drawn in a square canvas; the head is the inscribed circle.
+class _BallFacePainter extends CustomPainter {
+  final String facialHair;
+  final String expression;
+
+  _BallFacePainter({required this.facialHair, required this.expression});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final r = size.width / 2;
+
+    // Ball.
+    final ballPaint = Paint()..color = const Color(0xFFF4F4F2);
+    canvas.drawCircle(center, r, ballPaint);
+    // Soft edge shading.
+    final edgePaint = Paint()
+      ..color = Colors.black.withAlpha(24)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5;
+    canvas.drawCircle(center, r - 1, edgePaint);
+
+    // Dimples: staggered grid clipped to the ball.
+    canvas.save();
+    canvas
+        .clipPath(Path()..addOval(Rect.fromCircle(center: center, radius: r)));
+    final dimplePaint = Paint()..color = Colors.black.withAlpha(16);
+    final step = r * 0.32;
+    var row = 0;
+    for (var y = -r; y <= r; y += step, row++) {
+      final xOffset = row.isEven ? 0.0 : step / 2;
+      for (var x = -r + xOffset; x <= r; x += step) {
+        canvas.drawCircle(center + Offset(x, y), r * 0.075, dimplePaint);
+      }
+    }
+    canvas.restore();
+
+    final dark = Paint()
+      ..color = const Color(0xFF1F1F1F)
+      ..style = PaintingStyle.fill;
+
+    // Eyes.
+    final eyeY = center.dy - r * 0.08;
+    final eyeDX = r * 0.34;
+    final eyeR = r * 0.11;
+    if (expression.toLowerCase() == 'wink') {
+      // Left eye open, right eye a line.
+      canvas.drawCircle(Offset(center.dx - eyeDX, eyeY), eyeR, dark);
+      final linePaint = Paint()
+        ..color = const Color(0xFF1F1F1F)
+        ..strokeWidth = r * 0.05
+        ..strokeCap = StrokeCap.round;
+      canvas.drawLine(
+        Offset(center.dx + eyeDX - eyeR, eyeY),
+        Offset(center.dx + eyeDX + eyeR, eyeY),
+        linePaint,
+      );
+    } else {
+      canvas.drawCircle(Offset(center.dx - eyeDX, eyeY), eyeR, dark);
+      canvas.drawCircle(Offset(center.dx + eyeDX, eyeY), eyeR, dark);
+    }
+    // Eye highlights.
+    final hiPaint = Paint()..color = Colors.white;
+    canvas.drawCircle(
+        Offset(center.dx - eyeDX + eyeR * 0.3, eyeY - eyeR * 0.3),
+        eyeR * 0.3,
+        hiPaint);
+    if (expression.toLowerCase() != 'wink') {
+      canvas.drawCircle(
+          Offset(center.dx + eyeDX + eyeR * 0.3, eyeY - eyeR * 0.3),
+          eyeR * 0.3,
+          hiPaint);
+    }
+
+    final mouthY = center.dy + r * 0.32;
+    final mouthPaint = Paint()
+      ..color = const Color(0xFF1F1F1F)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = r * 0.06
+      ..strokeCap = StrokeCap.round;
+    switch (expression.toLowerCase()) {
+      case 'focused':
+        canvas.drawLine(
+          Offset(center.dx - r * 0.22, mouthY),
+          Offset(center.dx + r * 0.22, mouthY),
+          mouthPaint,
+        );
+      case 'grin':
+        canvas.drawArc(
+          Rect.fromCircle(
+              center: Offset(center.dx, mouthY - r * 0.08),
+              radius: r * 0.34),
+          0.15 * math.pi,
+          0.7 * math.pi,
+          false,
+          mouthPaint,
+        );
+      case 'smile':
+      default:
+        canvas.drawArc(
+          Rect.fromCircle(
+              center: Offset(center.dx, mouthY - r * 0.12),
+              radius: r * 0.3),
+          0.2 * math.pi,
+          0.6 * math.pi,
+          false,
+          mouthPaint,
+        );
+    }
+
+    // Facial hair.
+    final hair = Paint()..color = const Color(0xFF1F1F1F);
+    final whiteMouth = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = r * 0.06
+      ..strokeCap = StrokeCap.round;
+    switch (facialHair.toLowerCase()) {
+      case 'mustache':
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromCenter(
+              center: Offset(center.dx, mouthY - r * 0.22),
+              width: r * 0.62,
+              height: r * 0.14,
+            ),
+            Radius.circular(r * 0.07),
+          ),
+          hair,
+        );
+      case 'goatee':
+        canvas.drawCircle(
+          Offset(center.dx, mouthY + r * 0.28),
+          r * 0.30,
+          hair,
+        );
+        // Re-draw the mouth over the goatee so it stays visible.
+        canvas.drawArc(
+          Rect.fromCircle(
+              center: Offset(center.dx, mouthY - r * 0.12),
+              radius: r * 0.3),
+          0.2 * math.pi,
+          0.6 * math.pi,
+          false,
+          whiteMouth,
+        );
+      case 'full beard':
+        final beardPath = Path()
+          ..moveTo(center.dx - r * 0.78, center.dy + r * 0.05)
+          ..quadraticBezierTo(center.dx - r * 0.9, center.dy + r * 0.85,
+              center.dx, center.dy + r * 0.95)
+          ..quadraticBezierTo(center.dx + r * 0.9, center.dy + r * 0.85,
+              center.dx + r * 0.78, center.dy + r * 0.05)
+          ..quadraticBezierTo(center.dx + r * 0.4, center.dy + r * 0.42,
+              center.dx, center.dy + r * 0.42)
+          ..quadraticBezierTo(center.dx - r * 0.4, center.dy + r * 0.42,
+              center.dx - r * 0.78, center.dy + r * 0.05)
+          ..close();
+        canvas.drawPath(beardPath, hair);
+        canvas.drawArc(
+          Rect.fromCircle(
+              center: Offset(center.dx, mouthY - r * 0.12),
+              radius: r * 0.3),
+          0.2 * math.pi,
+          0.6 * math.pi,
+          false,
+          whiteMouth,
+        );
+      case 'clean shaven':
+      default:
+        break;
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _BallFacePainter old) =>
+      old.facialHair != facialHair || old.expression != expression;
+}

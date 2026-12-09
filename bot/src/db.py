@@ -1858,7 +1858,8 @@ async def compute_card_rarity(db_path, guild_id,
     Wins in Golf+ itself (e.g. Alumec's Cliffs win) are NOT in this
     table; they belong on the card as a featured round instead.
     Major-win Epic is deferred (tournaments carry no major flag yet),
-    so Epic here is 2+ wins in one season only.
+    so Epic here is 2+ wins in one season only. Rare is a win, or
+    5+ top-10 finishes in one season (Cayden, 2026-12-09).
     """
     rows = await _fetchall(
         db_path,
@@ -1871,9 +1872,12 @@ async def compute_card_rarity(db_path, guild_id,
         return "common"
     best = min(r["position"] for r in rows)
     wins: dict[int, int] = {}
+    top10s: dict[int, int] = {}
     for r in rows:
         if r["position"] == 1:
             wins[r["season_id"]] = wins.get(r["season_id"], 0) + 1
+        if r["position"] <= 10:
+            top10s[r["season_id"]] = top10s.get(r["season_id"], 0) + 1
     champion = False
     for season in await list_seasons(db_path, str(guild_id)):
         if season.get("status") != "completed":
@@ -1882,7 +1886,8 @@ async def compute_card_rarity(db_path, guild_id,
         if standings and standings[0].get("discord_id") == discord_id:
             champion = True
             break
-    return cards.rarity_for_finishes(best, list(wins.values()), champion)
+    return cards.rarity_for_finishes(best, list(wins.values()), champion,
+                                     list(top10s.values()))
 
 
 async def mint_player_card(db_path, guild_id, discord_id: str,

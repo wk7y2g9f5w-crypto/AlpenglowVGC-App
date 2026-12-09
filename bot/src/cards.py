@@ -9,9 +9,13 @@ Cayden's rulings (2026-12-09, see the spec in
   ``1/1``. In-app only — no blockchain, no wallet, no crypto.
 - Rarity comes from tournament wins / finishes, never from handicap and
   never random: Common (no top-10) / Uncommon (Top 10) / Rare (tournament
-  win) / Epic (Major win, or 2+ wins in a season) / Legendary (Season
-  Champion). Major-win Epic is deferred — tournaments carry no major flag
-  yet — so Epic here is 2+ wins in one season only.
+  win, or 5+ top-10 finishes in one season) / Epic (Major win, or 2+ wins
+  in a season) / Legendary (Season Champion). Major-win Epic is deferred
+  — tournaments carry no major flag yet — so Epic here is 2+ wins in
+  one season only. The 5+ top-10s path is season-scoped, parallel to
+  Epic's "in a season" (Cayden, 2026-12-09: "5+ top tens become a
+  Rare card"); if he later means career-total, the count becomes
+  cumulative.
 - Stats come from Golf+'s round-stats endpoint and are a frozen snapshot
   at mint time. Rounds played / holes / shots are deliberately NOT on the
   card (Cayden, 2026-12-09).
@@ -239,19 +243,26 @@ def avatar_traits(discord_id) -> dict:
 
 
 def rarity_for_finishes(best_position, wins_by_season,
-                        is_season_champion: bool) -> str:
+                        is_season_champion: bool,
+                        top10s_by_season=None) -> str:
     """Best finish -> rarity. Precedence: legendary > epic > rare >
     uncommon > common.
 
     ``best_position`` is the player's best (lowest) season_points
     position across all seasons, or None when they have no finishes.
     ``wins_by_season`` is the win count per season (position-1 rows).
+    ``top10s_by_season`` is the top-10 count per season (position <= 10
+    rows): 5+ top-10s in ONE season is Rare, as an alternative path to
+    a tournament win (Cayden, 2026-12-09). Split across seasons it
+    does not count — 3 + 2 is still Uncommon.
     """
     if is_season_champion:
         return "legendary"
     if any((w or 0) >= 2 for w in (wins_by_season or [])):
         return "epic"
     if best_position is not None and best_position <= 1:
+        return "rare"
+    if any((t or 0) >= 5 for t in (top10s_by_season or [])):
         return "rare"
     if best_position is not None and best_position <= 10:
         return "uncommon"

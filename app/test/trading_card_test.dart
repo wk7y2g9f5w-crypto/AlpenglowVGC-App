@@ -1,0 +1,219 @@
+// Trading-card widget tests: front/back content, tap-to-flip, and
+// narrow-screen fit (a RenderFlex overflow fails the test).
+//
+// Note: TradingCardWidget runs a 16ms auto-spin timer, so tests pump
+// with explicit durations instead of pumpAndSettle (which never
+// settles while the timer is alive).
+
+import 'package:alpenglow_vgc/models/models.dart';
+import 'package:alpenglow_vgc/widgets/trading_card.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+Map<String, dynamic> _alumecCardJson() => {
+      'id': 1,
+      'guild_id': '1552784688576466994',
+      'discord_id': '636300639814549513',
+      'golfplus_username': 'Alumec',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0001',
+      'rarity': 'rare',
+      'edition': '1/1',
+      'minted_at': '2026-12-09T08:20:00+00:00',
+      'updated_at': '2026-12-09T08:20:00+00:00',
+      'stats': {
+        'pro_handicap_display': '+4.687',
+        'strokes_gained': 8.26,
+        'strokes_gained_tee': 0.4,
+        'strokes_gained_approach': 2.69,
+        'strokes_gained_greenside': 0.29,
+        'strokes_gained_putting': 4.89,
+        'strokes_gained_rank': '1257th',
+        'best_round': {'score': 57, 'course': 'Wolf Creek'},
+        'longest_drive': {'yards': 509.4, 'course': 'Canyons', 'hole': 17},
+        'longest_hole_out': {
+          'yards': 225.7,
+          'course': 'Wolf Creek',
+          'hole': 1
+        },
+        'fairways_hit_pct': 38.0,
+        'greens_in_reg_pct': 59.0,
+        'birdies': 3496,
+        'eagles': 280,
+        'albatrosses': 3,
+        'condors': 0,
+        'hole_in_ones': 6,
+        'stats_as_of': '2026-12-09',
+        'partial': false,
+      },
+      'featured': {
+        'course': 'The Cliffs',
+        'score': 58,
+        'to_par': -13,
+        'date': '2026-11-14',
+        'label': 'Tournament Win',
+      },
+      'avatar_traits': {
+        'cap_colour': 'navy',
+        'cap_style': 'backwards',
+        'jersey_colour': 'black',
+        'facial_hair': 'goatee',
+        'expression': 'smile',
+        'background': 'stadium lights',
+        'pose': 'club over shoulder',
+      },
+    };
+
+Future<void> _pumpCard(WidgetTester tester, TradingCard card,
+    {double width = 360, Key? key}) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        // Scrollable so the card + controls never overflow the 600px
+        // test viewport; the real Profile tab is a ListView anyway.
+        body: SingleChildScrollView(
+          child: Center(
+            child: SizedBox(
+                width: width,
+                child: TradingCardWidget(key: key, card: card)),
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.pump();
+}
+
+/// Advance the auto-spin/flip timer by [ticks] 16ms steps.
+Future<void> _tick(WidgetTester tester, [int ticks = 1]) async {
+  for (var i = 0; i < ticks; i++) {
+    await tester.pump(const Duration(milliseconds: 16));
+  }
+}
+
+void main() {
+  testWidgets('front shows the v4 layout for a full card',
+      (WidgetTester tester) async {
+    final card = TradingCard.fromJson(_alumecCardJson());
+    await _pumpCard(tester, card);
+
+    expect(find.text('GGA TEAMS • SEASON 1'), findsOneWidget);
+    expect(find.text('RARE'), findsOneWidget);
+    // Twice: name plate + footer OWNER.
+    expect(find.text('ALUMEC'), findsNWidgets(2));
+    expect(find.text('+4.687'), findsOneWidget);
+    expect(find.text('+8.26'), findsOneWidget);
+    expect(find.text('-13'), findsOneWidget);
+    expect(find.text('CLIFFS • NOV 14'), findsOneWidget);
+    expect(
+        find.text('TOURNAMENT WIN — THE CLIFFS • 58 (-13) • NOV 14, 2026'),
+        findsOneWidget);
+    expect(find.text('GGA-S1-0001'), findsOneWidget);
+    expect(find.text('Stats as of Dec 9, 2026 • Source: Golf+'),
+        findsOneWidget);
+    // Back-only content stays hidden on the front.
+    expect(find.text('PERSONAL BESTS'), findsNothing);
+  });
+
+  testWidgets('tap flips to the back with the full stat breakdown',
+      (WidgetTester tester) async {
+    final card = TradingCard.fromJson(_alumecCardJson());
+    await _pumpCard(tester, card);
+
+    await tester.tap(find.byType(TradingCardWidget));
+    await _tick(tester, 40); // let the flip animation finish
+
+    expect(find.text('STROKES GAINED'), findsOneWidget);
+    expect(find.text('+8.26'), findsOneWidget);
+    expect(find.text('+0.40'), findsOneWidget);
+    expect(find.text('+2.69'), findsOneWidget);
+    expect(find.text('+4.89'), findsOneWidget);
+    expect(find.text('PERSONAL BESTS'), findsOneWidget);
+    expect(find.text('509.4 YDS'), findsOneWidget);
+    expect(find.text('225.7 YDS'), findsOneWidget);
+    expect(find.text('SCORING TOTALS'), findsOneWidget);
+    expect(find.text('3496'), findsOneWidget);
+    expect(find.text('GGA-S1-0001'), findsOneWidget);
+    // Front-only content is gone.
+    expect(find.text('TOURNAMENT WIN — THE CLIFFS • 58 (-13) • NOV 14, 2026'),
+        findsNothing);
+  });
+
+  testWidgets('drag spins without crashing', (WidgetTester tester) async {
+    final card = TradingCard.fromJson(_alumecCardJson());
+    await _pumpCard(tester, card);
+
+    await tester.drag(find.byType(TradingCardWidget), const Offset(200, 0));
+    await _tick(tester, 10);
+    // Either face may be showing after a long drag; the widget must
+    // still be alive and showing card content.
+    expect(
+        find.text('GGA TEAMS • SEASON 1').evaluate().isNotEmpty ||
+            find.text('PERSONAL BESTS').evaluate().isNotEmpty,
+        isTrue);
+  });
+
+  testWidgets('narrow widths fit both faces without overflow',
+      (WidgetTester tester) async {
+    final card = TradingCard.fromJson(_alumecCardJson());
+    for (final width in [300.0, 280.0]) {
+      // Fresh key per width: without one the framework reuses the
+      // previous pump's State, so the second width would start on
+      // the back face the first width's tap left it on.
+      await _pumpCard(tester, card, width: width, key: ValueKey(width));
+      await _tick(tester, 5);
+      // Twice: name plate + footer OWNER.
+      expect(find.text('ALUMEC'), findsNWidgets(2));
+      await tester.tap(find.byType(TradingCardWidget));
+      await _tick(tester, 40);
+      expect(find.text('SCORING TOTALS'), findsOneWidget);
+    }
+  });
+
+  testWidgets('partial card without a featured round degrades gracefully',
+      (WidgetTester tester) async {
+    final json = _alumecCardJson()
+      ..['stats'] = {
+        'pro_handicap_display': '+4.687',
+        'partial': true,
+      }
+      ..['featured'] = null
+      ..['rarity'] = 'common';
+    final card = TradingCard.fromJson(json);
+    await _pumpCard(tester, card);
+
+    expect(find.text('COMMON'), findsOneWidget);
+    expect(find.text('+4.687'), findsOneWidget);
+    // No featured round: third box falls back to the best round, and
+    // with no best round either it shows a dash.
+    expect(find.text('—'), findsWidgets);
+    expect(
+        find.text(
+            'Partial stats — refresh your card to fill in • Source: Golf+'),
+        findsOneWidget);
+    // Back: every missing stat is a dash, not a crash.
+    await tester.tap(find.byType(TradingCardWidget));
+    await _tick(tester, 40);
+    expect(find.text('STROKES GAINED'), findsOneWidget);
+  });
+
+  test('model parsing is defensive on empty payloads', () {
+    final card = TradingCard.fromJson({});
+    expect(card.rarity, 'common');
+    expect(card.seasonLabel, 'SEASON 1');
+    expect(card.stats, isNull);
+    expect(card.featured, isNull);
+    expect(card.isPartial, isTrue);
+
+    final partial = TradingCard.fromJson({
+      'golfplus_username': 'Bob',
+      'card_season': 'S2',
+      'serial': 'GGA-S2-0007',
+      'rarity': 'EPIC',
+      'stats': {'partial': true},
+    });
+    expect(partial.seasonLabel, 'SEASON 2');
+    expect(partial.rarityLabel, 'EPIC');
+    expect(partial.stats!.partial, isTrue);
+  });
+}

@@ -69,6 +69,14 @@ class TestCardsPure(unittest.TestCase):
         # Two wins in one season is Epic; one win in each of two
         # seasons is still just Rare ("2+ wins in a season").
         self.assertEqual(f(1, [1, 1], False), "rare")
+        # 5+ top-10s in ONE season is Rare (Cayden, 2026-12-09);
+        # 4 is still Uncommon, and 3 + 2 split across seasons does
+        # not add up — the count is season-scoped.
+        self.assertEqual(f(5, [], False, [5]), "rare")
+        self.assertEqual(f(4, [], False, [4]), "uncommon")
+        self.assertEqual(f(5, [], False, [3, 2]), "uncommon")
+        # Precedence: 5 top-10s plus 2 wins in a season is Epic.
+        self.assertEqual(f(1, [2], False, [5]), "epic")
         self.assertEqual(f(3, [], True), "legendary")
 
     def test_parse_pro_stats_matches_stats_page(self):
@@ -248,6 +256,35 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await db.compute_card_rarity(self.db_path, GUILD, "9"),
             "common")
+
+    async def test_rarity_five_top_tens_in_one_season_is_rare(self):
+        sid = await self._season_with_points()
+        # Player "5": five top-10s in this one season -> Rare.
+        for tid, pos in enumerate((5, 6, 7, 8, 9), start=1):
+            await db.record_season_points(
+                self.db_path, sid, tid, [("5", pos, 5)])
+        # Player "4": only four top-10s in the season -> Uncommon.
+        for tid, pos in enumerate((5, 6, 7, 8), start=1):
+            await db.record_season_points(
+                self.db_path, sid, tid, [("4", pos, 5)])
+        self.assertEqual(
+            await db.compute_card_rarity(self.db_path, GUILD, "5"),
+            "rare")
+        self.assertEqual(
+            await db.compute_card_rarity(self.db_path, GUILD, "4"),
+            "uncommon")
+        # Player "3": five top-10s split 3 + 2 across two seasons
+        # does NOT add up (season-scoped) -> Uncommon.
+        sid2 = await self._season_with_points("S2")
+        for tid, pos in enumerate((5, 6, 7), start=1):
+            await db.record_season_points(
+                self.db_path, sid, tid, [("3", pos, 5)])
+        for tid, pos in enumerate((5, 6), start=1):
+            await db.record_season_points(
+                self.db_path, sid2, tid, [("3", pos, 5)])
+        self.assertEqual(
+            await db.compute_card_rarity(self.db_path, GUILD, "3"),
+            "uncommon")
 
     async def test_season_champion_is_legendary(self):
         sid = await self._season_with_points()

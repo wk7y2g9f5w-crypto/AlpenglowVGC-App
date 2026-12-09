@@ -656,6 +656,35 @@ class ApiClient {
     return (body as Map<String, dynamic>? ?? {});
   }
 
+  // --- Trading card ------------------------------------------------------
+
+  /// The caller's trading card. Returns null on 404 (no card yet —
+  /// GET never auto-mints).
+  Future<TradingCard?> getMyTradingCard() async {
+    try {
+      final body = await _get('/api/players/me/card');
+      final card = (body as Map<String, dynamic>?)?['card'];
+      if (card is! Map<String, dynamic>) return null;
+      return TradingCard.fromJson(card);
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) return null;
+      rethrow;
+    }
+  }
+
+  /// Mint the caller's card (idempotent — minting twice returns the
+  /// same serial; a later call fills a partial stats snapshot).
+  /// Throws ApiException with code "no_gate_profile" when the user
+  /// hasn't verified Golf+ in Discord.
+  Future<TradingCard> mintMyTradingCard() async {
+    final body = await _post('/api/players/me/card/mint');
+    final card = (body as Map<String, dynamic>?)?['card'];
+    if (card is! Map<String, dynamic>) {
+      throw ApiException('Card mint returned no card', statusCode: 200);
+    }
+    return TradingCard.fromJson(card);
+  }
+
   /// Shot-tracking stats + WHS-lite handicap for any player. [key] is a
   /// discord id, a `local:<hex>` key, or "me". Throws [StatsPrivateException]
   /// when the player's stats are private to everyone but them.
