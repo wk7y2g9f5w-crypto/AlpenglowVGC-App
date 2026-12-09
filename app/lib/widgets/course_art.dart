@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 /// AI-generated course artwork bundled with the app (assets/courses/).
 ///
-/// Each of the 18 Golf+ courses has a painterly background image, keyed by
+/// Courses with bundled artwork have a painterly background image, keyed by
 /// slug. Unknown or missing course names return null so callers can fall
 /// back to a plain gradient.
 const _courseArt = {
@@ -29,6 +29,10 @@ const _courseArt = {
   'buffalo-ridge': 'Buffalo Ridge',
   'cliffs': 'Cliffs',
   'fields-ranch-west': 'Fields Ranch West',
+  'medinah-country-club': 'Medinah Country Club',
+  'omni-la-costa-north': 'Omni La Costa North',
+  'te-arai-south': 'Te Arai South',
+  'royal-portrush-valley-links': 'Royal Portrush Valley Links',
 };
 
 /// Asset path for a course's background art, or null when the course has
