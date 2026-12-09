@@ -1,0 +1,217 @@
+"""API tests for GGA trading-card minting (Cayden, 2026-12-09).
+
+- Uses a FRESH temporary SQLite DB (db.init_db) — never the live bot file.
+- Monkeypatches Discord helpers (via ApiTestCase) and the Golf+ stats
+  fetch: no network, no Discord calls.
+- unittest only; run with: python -m pytest tests/ -q
+"""
+import sys
+from pathlib import Path
+
+TESTS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(TESTS_DIR))
+
+from test_api import ApiTestCase, run, GUILD  # noqa: E402
+
+import main  # noqa: E402
+from src import db  # noqa: E402
+
+# Trimmed round-stats payload (real shape, Alumec, live 2026-12-09).
+RANKS_PAYLOAD = {
+    "userId": 1341525, "difficulty": "pro", "handicap": -4.687,
+    "numBirdies": 3496, "numEagles": 280, "numAlbatrosses": 3,
+    "numCondors": 0, "numHoleInOnes": 6, "numFairwaysHit": 4843,
+    "numHolesWithFairwaysPlayed": 12824, "numGreensInRegulation": 9994,
+    "numHolesPlayed": 17066, "strokesGained": 8.263,
+    "strokesGainedOffTheTee": 0.396,
+    "strokesGainedApproachTheGreen": 2.69,
+    "strokesGainedAroundTheGreen": 0.287,
+    "strokesGainedPutting": 4.891, "bestRoundScore": 57,
+    "bestRoundCourse": "wolf creek", "longestDriveCourse": "canyons",
+    "longestDriveHole": 17, "longestDriveDistance": 465.75048828125,
+    "longestHoleOutCourse": "wolf creek", "longestHoleOutHole": 1,
+    "longestHoleOutDistance": 206.41037768554696,
+    "strokesGainedRanking": "1257th",
+}
+
+FEATURED = {"course": "The Cliffs", "score": 58, "to_par": -13,
+            "date": "2026-11-14", "label": "Tournament Win"}
+
+
+class CardsApiTestCase(ApiTestCase):
+    """Trading-card minting endpoints."""
+
+    def _seed_profile(self, uid="123", username="Alumec",
+                      golf_user_id=1341525, handicap=-5.9):
+        run(db.save_gate_profile(
+            self.db_path, GUILD, uid, username, golf_user_id, handicap,
+            ["protour"]))
+
+    def _fake_stats(self, payload):
+        orig = main.fetch_golfplus_pro_stats
+
+        async def fake(user_id):
+            return payload
+
+        main.fetch_golfplus_pro_stats = fake
+        self.addCleanup(setattr, main, "fetch_golfplus_pro_stats", orig)
+
+    def _mint(self, uid="123"):
+        return self.client.post("/api/players/me/card/mint",
+                                headers=self.h(uid))
+
+    # -- mint ----------------------------------------------------------
+    def test_get_my_card_404_when_none(self):
+        r = self.client.get("/api/players/me/card",
+                            headers=self.h("123"))
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "card_not_found")
+
+    def test_mint_requires_gate_profile(self):
+        r = self._mint("123")
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "no_gate_profile")
+
+    def test_mint_creates_card_and_is_idempotent(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        r = self._mint("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertTrue(body["created"])
+        card = body["card"]
+        self.assertEqual(card["serial"], "GGA-S1-0001")
+        self.assertEqual(card["rarity"], "common")
+        self.assertEqual(card["edition"], "1/1")
+        self.assertEqual(card["golfplus_username"], "Alumec")
+        self.assertEqual(card["stats"]["pro_handicap_display"], "+4.687")
+        self.assertEqual(card["stats"]["strokes_gained"], 8.26)
+        self.assertEqual(card["stats"]["best_round"],
+                         {"score": 57, "course": "Wolf Creek"})
+        self.assertNotIn("numRoundsPlayed", card["stats"])
+        # Minting twice returns the same card — never a duplicate.
+        r2 = self._mint("123")
+        self.assertEqual(r2.status_code, 200, r2.text)
+        self.assertFalse(r2.json()["created"])
+        self.assertEqual(r2.json()["card"]["serial"], "GGA-S1-0001")
+        self.assertEqual(r2.json()["card"]["id"], card["id"])
+
+    def test_mint_serials_sequence(self):
+        self._seed_profile("123", "Alumec")
+        self._seed_profile("456", "Bob", golf_user_id=999, handicap=2.0)
+        self._fake_stats(RANKS_PAYLOAD)
+        self.assertEqual(self._mint("123").json()["card"]["serial"],
+                         "GGA-S1-0001")
+        self.assertEqual(self._mint("456").json()["card"]["serial"],
+                         "GGA-S1-0002")
+
+    def test_mint_partial_then_filled(self):
+        self._seed_profile()
+        self._fake_stats(None)  # Golf+ unreachable at mint time.
+        r = self._mint("123")
+        card = r.json()["card"]
+        self.assertTrue(card["stats"]["partial"])
+        self.assertEqual(card["stats"]["pro_handicap_display"], "+5.9")
+        # Next mint call fills in the full snapshot (same serial).
+        self._fake_stats(RANKS_PAYLOAD)
+        r2 = self._mint("123")
+        card2 = r2.json()["card"]
+        self.assertFalse(r2.json()["created"])
+        self.assertEqual(card2["serial"], "GGA-S1-0001")
+        self.assertFalse(card2["stats"]["partial"])
+        self.assertEqual(card2["stats"]["strokes_gained"], 8.26)
+
+    def test_mint_rarity_from_points(self):
+        sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
+                                   "123"))
+        run(db.record_season_points(self.db_path, sid, self.t_open,
+                                    [("123", 1, 20)]))
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        card = self._mint("123").json()["card"]
+        self.assertEqual(card["rarity"], "rare")
+
+    # -- reads ---------------------------------------------------------
+    def test_get_card_by_serial(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        r = self.client.get("/api/cards/GGA-S1-0001",
+                            headers=self.h("123"))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["card"]["golfplus_username"], "Alumec")
+        r = self.client.get("/api/cards/GGA-S1-9999",
+                            headers=self.h("123"))
+        self.assertEqual(r.status_code, 404, r.text)
+
+    def test_get_other_players_card_needs_crew(self):
+        self._seed_profile("123", "Alumec")
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        r = self.client.get("/api/players/123/card",
+                            headers=self.h("456"))
+        self.assertEqual(r.status_code, 403, r.text)
+        self._crew(True)
+        r = self.client.get("/api/players/123/card",
+                            headers=self.h("456"))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["card"]["serial"], "GGA-S1-0001")
+
+    # -- rarity refresh -------------------------------------------------
+    def test_refresh_rarity_crew_only_and_upgrades(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
+                                   "123"))
+        run(db.record_season_points(self.db_path, sid, self.t_open,
+                                    [("123", 1, 20)]))
+        r = self.client.post(
+            "/api/players/123/card/refresh-rarity",
+            headers=self.h("456"))
+        self.assertEqual(r.status_code, 403, r.text)
+        self._crew(True)
+        r = self.client.post(
+            "/api/players/123/card/refresh-rarity",
+            headers=self.h("456"))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["card"]["rarity"], "rare")
+        self.assertEqual(r.json()["card"]["serial"], "GGA-S1-0001")
+
+    # -- featured round --------------------------------------------------
+    def test_featured_set_clear_crew_only(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        r = self.client.post("/api/players/123/card/featured",
+                             headers=self.h("456"),
+                             json={"featured": FEATURED})
+        self.assertEqual(r.status_code, 403, r.text)
+        self._crew(True)
+        r = self.client.post("/api/players/123/card/featured",
+                             headers=self.h("456"),
+                             json={"featured": FEATURED})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["card"]["featured"], FEATURED)
+        r = self.client.post("/api/players/123/card/featured",
+                             headers=self.h("456"),
+                             json={"featured": None})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNone(r.json()["card"]["featured"])
+
+    def test_featured_invalid_is_422(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._crew(True)
+        r = self.client.post("/api/players/123/card/featured",
+                             headers=self.h("456"),
+                             json={"featured": {"course": "Cliffs"}})
+        self.assertEqual(r.status_code, 422, r.text)
+
+
+# Unbind the imported base class so pytest does not collect ApiTestCase's whole
+# suite a second time under this module. Each duplicate suite burns another
+# ~50MB of temp DBs in /tmp's 512MB tmpfs and breaks full runs with
+# "database or disk is full".
+del ApiTestCase

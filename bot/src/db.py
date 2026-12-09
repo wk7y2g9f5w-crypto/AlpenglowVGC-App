@@ -4,10 +4,13 @@ Each function opens its own short-lived connection, which is fine at the
 scale of a Discord community bot.
 """
 import json
+import sqlite3
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 import aiosqlite
+
+from src import cards
 
 # Viewer is a built-in stand-in witness (Cayden 2026-10-27), not a real
 # Discord/local account. The reserved ID can appear in
@@ -586,6 +589,34 @@ CREATE TABLE IF NOT EXISTS gate_board(
   channel_id TEXT NOT NULL,
   message_id TEXT NOT NULL
 );
+
+-- GGA trading cards (Cayden, 2026-12-09): one card per player per
+-- card-season ("S1" is a trading-card season, NOT an Alpenglow season
+-- id). Serials are sequential per card-season (GGA-S1-0001, ...),
+-- edition is 1/1, rarity comes from tournament wins / finishes.
+-- stats_json is the frozen Golf+ snapshot at mint time; featured_json
+-- is an optional manual featured round (user-stated, never invented);
+-- avatar_traits_json is the seeded avatar (deterministic per Discord id).
+CREATE TABLE IF NOT EXISTS player_cards(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  guild_id TEXT NOT NULL,
+  discord_id TEXT NOT NULL,
+  golfplus_username TEXT NOT NULL,
+  card_season TEXT NOT NULL DEFAULT 'S1',
+  serial TEXT NOT NULL UNIQUE,
+  rarity TEXT NOT NULL DEFAULT 'common'
+    CHECK(rarity IN ('common','uncommon','rare','epic','legendary')),
+  edition TEXT NOT NULL DEFAULT '1/1',
+  minted_at TEXT NOT NULL,
+  stats_json TEXT,
+  featured_json TEXT,
+  avatar_traits_json TEXT NOT NULL DEFAULT '{}',
+  updated_at TEXT NOT NULL,
+  UNIQUE(guild_id, discord_id, card_season)
+);
+CREATE INDEX IF NOT EXISTS idx_player_cards_serial ON player_cards(serial);
+CREATE INDEX IF NOT EXISTS idx_player_cards_player
+  ON player_cards(guild_id, discord_id);
 """
 
 
@@ -716,6 +747,9 @@ async def _migrate(db_path: str) -> None:
     - Adds tee_time_players.team_id (which tournament team the rep is
       playing for) and teams.partner_name (typed non-app partner) when
       missing (alt-shot team play).
+    - player_cards needs no migration step: it is created by the SCHEMA
+      executescript (CREATE TABLE IF NOT EXISTS), so pre-existing
+      databases gain it on init (trading cards, Cayden 2026-12-09).
     New tables (join_requests, side_quests) are handled by the idempotent
     CREATE TABLE IF NOT EXISTS in SCHEMA.
     """
@@ -1748,6 +1782,272 @@ async def clear_gate_board(db_path, guild_id) -> None:
         db_path, "DELETE FROM gate_board WHERE guild_id = ?",
         (str(guild_id),),
     )
+
+
+# ------------------------------------------------------------ trading cards
+# GGA trading cards (Cayden, 2026-12-09): minted once per player per
+# card-season, serials sequential in mint order, rarity from tournament
+# wins / finishes. Minting is idempotent — minting twice returns the
+# same card, never a duplicate — and rarity can be refreshed in place
+# (same serial) when a player's results improve.
+def card_to_json(row: dict | None) -> dict | None:
+    """A player_cards row with its JSON columns decoded."""
+    if row is None:
+        return None
+    row = dict(row)
+    for key in ("stats_json", "featured_json", "avatar_traits_json"):
+        raw = row.pop(key, None)
+        try:
+            row[key[:-5]] = json.loads(raw) if raw else None
+        except (ValueError, TypeError):
+            row[key[:-5]] = None
+    if row.get("avatar_traits") is None:
+        row["avatar_traits"] = {}
+    return row
+
+
+async def get_player_card(db_path, guild_id, discord_id: str,
+                          card_season: str = cards.CARD_SEASON
+                          ) -> dict | None:
+    """One player's card for one card-season, or None."""
+    return card_to_json(await _fetchone(
+        db_path,
+        "SELECT * FROM player_cards"
+        " WHERE guild_id = ? AND discord_id = ? AND card_season = ?",
+        (str(guild_id), discord_id, card_season),
+    ))
+
+
+async def get_player_cards(db_path, guild_id,
+                           discord_id: str) -> list[dict]:
+    """All of one player's cards in a guild, oldest season first."""
+    rows = await _fetchall(
+        db_path,
+        "SELECT * FROM player_cards"
+        " WHERE guild_id = ? AND discord_id = ?"
+        " ORDER BY card_season ASC",
+        (str(guild_id), discord_id),
+    )
+    return [card_to_json(r) for r in rows]
+
+
+async def count_player_cards(db_path,
+                             card_season: str = cards.CARD_SEASON) -> int:
+    """How many cards exist for a card-season (serial allocation)."""
+    row = await _fetchone(
+        db_path,
+        "SELECT COUNT(*) AS n FROM player_cards WHERE card_season = ?",
+        (card_season,),
+    )
+    return int((row or {}).get("n") or 0)
+
+
+async def get_card_by_serial(db_path, serial: str) -> dict | None:
+    """A card by its serial (e.g. GGA-S1-0001), or None."""
+    return card_to_json(await _fetchone(
+        db_path, "SELECT * FROM player_cards WHERE serial = ?",
+        (serial,),
+    ))
+
+
+async def compute_card_rarity(db_path, guild_id,
+                              discord_id: str) -> str:
+    """A player's rarity from their BEST Alpenglow finish.
+
+    Reads season_points only — the only finishes the app can verify.
+    Wins in Golf+ itself (e.g. Alumec's Cliffs win) are NOT in this
+    table; they belong on the card as a featured round instead.
+    Major-win Epic is deferred (tournaments carry no major flag yet),
+    so Epic here is 2+ wins in one season only.
+    """
+    rows = await _fetchall(
+        db_path,
+        "SELECT sp.position, sp.season_id FROM season_points sp"
+        " JOIN seasons s ON s.id = sp.season_id"
+        " WHERE s.guild_id = ? AND sp.player_discord_id = ?",
+        (str(guild_id), discord_id),
+    )
+    if not rows:
+        return "common"
+    best = min(r["position"] for r in rows)
+    wins: dict[int, int] = {}
+    for r in rows:
+        if r["position"] == 1:
+            wins[r["season_id"]] = wins.get(r["season_id"], 0) + 1
+    champion = False
+    for season in await list_seasons(db_path, str(guild_id)):
+        if season.get("status") != "completed":
+            continue
+        standings = await get_season_standings(db_path, season["id"])
+        if standings and standings[0].get("discord_id") == discord_id:
+            champion = True
+            break
+    return cards.rarity_for_finishes(best, list(wins.values()), champion)
+
+
+async def mint_player_card(db_path, guild_id, discord_id: str,
+                           golfplus_username: str, stats=None,
+                           featured=None, card_season: str = cards.CARD_SEASON
+                           ) -> tuple[dict, bool]:
+    """Mint a card, or return the existing one (idempotent).
+
+    Returns (card, created). Serial allocation runs inside one
+    BEGIN IMMEDIATE transaction, so two concurrent mints cannot take
+    the same serial; the UNIQUE constraints are the backstop — on a
+    conflict the existing card is returned instead of an error.
+    ``stats`` is the Golf+ snapshot dict (or a partial one when Golf+
+    was unreachable); ``featured`` is a validated featured-round dict
+    or None. Rarity is computed from season_points at mint time.
+    """
+    guild_id = str(guild_id)
+    rarity = await compute_card_rarity(db_path, guild_id, discord_id)
+    if featured is not None:
+        featured = cards.validate_featured(featured)
+    traits = cards.avatar_traits(discord_id)
+    now = utcnow_iso()
+    async with _connect(db_path) as con:
+        con.row_factory = aiosqlite.Row
+        await con.execute("BEGIN IMMEDIATE")
+        try:
+            async with con.execute(
+                "SELECT * FROM player_cards"
+                " WHERE guild_id = ? AND discord_id = ? AND card_season = ?",
+                (guild_id, discord_id, card_season),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is not None:
+                await con.execute("COMMIT")
+                return card_to_json(dict(row)), False
+            async with con.execute(
+                "SELECT serial FROM player_cards WHERE card_season = ?",
+                (card_season,),
+            ) as cur:
+                taken = [dict(r)["serial"] for r in await cur.fetchall()]
+            used = set()
+            for serial in taken:
+                try:
+                    used.add(int(str(serial).rsplit("-", 1)[1]))
+                except (ValueError, IndexError):
+                    continue
+            serial = cards.format_serial(card_season, max(used) + 1
+                                         if used else 1)
+            await con.execute(
+                "INSERT INTO player_cards"
+                " (guild_id, discord_id, golfplus_username, card_season,"
+                " serial, rarity, edition, minted_at, stats_json,"
+                " featured_json, avatar_traits_json, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (guild_id, discord_id, golfplus_username, card_season,
+                 serial, rarity, "1/1", now,
+                 json.dumps(stats) if stats is not None else None,
+                 json.dumps(featured) if featured is not None else None,
+                 json.dumps(traits), now),
+            )
+            await con.commit()
+        except sqlite3.IntegrityError:
+            await con.execute("ROLLBACK")
+            existing = await get_player_card(db_path, guild_id, discord_id,
+                                             card_season)
+            if existing is not None:
+                return existing, False
+            raise
+    return await get_player_card(db_path, guild_id, discord_id,
+                                 card_season), True
+
+
+async def refresh_card_rarity(db_path, guild_id, discord_id: str,
+                              card_season: str = cards.CARD_SEASON
+                              ) -> dict | None:
+    """Recompute a card's rarity in place (same serial, updated_at
+    bumped). Returns the card, or None when the player has none."""
+    card = await get_player_card(db_path, guild_id, discord_id,
+                                 card_season)
+    if card is None:
+        return None
+    rarity = await compute_card_rarity(db_path, guild_id, discord_id)
+    if rarity != card["rarity"]:
+        await _execute(
+            db_path,
+            "UPDATE player_cards SET rarity = ?, updated_at = ?"
+            " WHERE guild_id = ? AND discord_id = ? AND card_season = ?",
+            (rarity, utcnow_iso(), str(guild_id), discord_id,
+             card_season),
+        )
+        card = await get_player_card(db_path, guild_id, discord_id,
+                                     card_season)
+    return card
+
+
+async def refresh_card_rarities_for_players(db_path, guild_id,
+                                            discord_ids) -> int:
+    """Refresh rarities for several players; one player's failure never
+    stops the others. Returns how many cards changed rarity."""
+    changed = 0
+    for discord_id in discord_ids or []:
+        try:
+            before = await get_player_card(db_path, guild_id, discord_id)
+            if before is None:
+                continue
+            after = await refresh_card_rarity(db_path, guild_id,
+                                              discord_id)
+            if after is not None and after["rarity"] != before["rarity"]:
+                changed += 1
+        except Exception:
+            continue
+    return changed
+
+
+async def set_card_featured(db_path, guild_id, discord_id: str,
+                            featured, card_season: str = cards.CARD_SEASON
+                            ) -> dict | None:
+    """Set (or, with None, clear) a card's featured round.
+
+    The correction path for featured rounds (Cayden 2026-10-18: an
+    editing option must exist for everything we set). Returns the card,
+    or None when the player has none.
+    """
+    if featured is not None:
+        featured = cards.validate_featured(featured)
+    card = await get_player_card(db_path, guild_id, discord_id,
+                                 card_season)
+    if card is None:
+        return None
+    await _execute(
+        db_path,
+        "UPDATE player_cards SET featured_json = ?, updated_at = ?"
+        " WHERE guild_id = ? AND discord_id = ? AND card_season = ?",
+        (json.dumps(featured) if featured is not None else None,
+         utcnow_iso(), str(guild_id), discord_id, card_season),
+    )
+    return await get_player_card(db_path, guild_id, discord_id,
+                                 card_season)
+
+
+async def fill_card_stats(db_path, guild_id, discord_id: str,
+                          stats: dict,
+                          card_season: str = cards.CARD_SEASON
+                          ) -> tuple[dict | None, bool]:
+    """Fill in a card's stats snapshot — only when it is partial.
+
+    A full snapshot is frozen and never overwritten; a partial one
+    (minted while Golf+ was unreachable) gets completed by the first
+    full fetch. Returns (card, filled).
+    """
+    card = await get_player_card(db_path, guild_id, discord_id,
+                                 card_season)
+    if card is None:
+        return None, False
+    if not cards.is_partial(card.get("stats")):
+        return card, False
+    await _execute(
+        db_path,
+        "UPDATE player_cards SET stats_json = ?, updated_at = ?"
+        " WHERE guild_id = ? AND discord_id = ? AND card_season = ?",
+        (json.dumps(stats), utcnow_iso(), str(guild_id), discord_id,
+         card_season),
+    )
+    return await get_player_card(db_path, guild_id, discord_id,
+                                 card_season), True
 
 
 async def set_timezone(db_path, discord_id: str, tz_name: str | None) -> None:

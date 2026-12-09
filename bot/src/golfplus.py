@@ -25,6 +25,8 @@ from urllib.parse import quote
 
 import aiohttp
 
+from src import cards
+
 API_BASE = "https://api.golfplusvr.com"
 USER_AGENT = "AlpenglowVGC-gate/1.0"
 REQUEST_TIMEOUT = 10
@@ -115,6 +117,25 @@ async def fetch_pro_handicap(session, user_id) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         raise GolfPlusError("handicap field is not a number")
+
+
+async def fetch_pro_stats(session, user_id) -> dict | None:
+    """Full Pro stats snapshot for a Golf+ userId, mapped for a card.
+
+    Same round-stats endpoint fetch_pro_handicap uses. Returns the
+    parsed snapshot dict (cards.parse_pro_stats), or None when Golf+
+    is unreachable / the payload is unusable — the caller mints with
+    the handicap it already has instead of failing.
+    """
+    try:
+        data = await _get_json(
+            session,
+            f"{API_BASE}/users/round-stats-with-ranks?difficulty=pro"
+            f"&userId={user_id}",
+        )
+    except GolfPlusError:
+        return None
+    return cards.parse_pro_stats(data)
 
 
 async def verify_username(session, name: str) -> Verification:

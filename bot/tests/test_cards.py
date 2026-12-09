@@ -1,0 +1,328 @@
+"""Tests for GGA trading-card minting (Cayden, 2026-12-09).
+
+Covers the pure logic in src/cards.py, the player_cards DB helpers in
+src/db.py, the Golf+ stats fetch in src/golfplus.py, and the gate hook
+(mint failure must never break a verification).
+
+Run with:  .venv/bin/python -m unittest discover -s tests
+"""
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from src import cards, db, golfplus
+
+GUILD = "test-guild-999"
+
+# Real shape, trimmed: round-stats-with-ranks?difficulty=pro for Alumec,
+# pulled live 2026-12-09 (handicap -4.687, SG +8.26, best 57 Wolf Creek).
+RANKS_PAYLOAD = {
+    "userId": 1341525, "difficulty": "pro", "handicap": -4.687,
+    "tournamentHandicap": -4.462, "numRoundsPlayed": 945,
+    "numBirdies": 3496, "numEagles": 280, "numAlbatrosses": 3,
+    "numCondors": 0, "numHoleInOnes": 6, "numFairwaysHit": 4843,
+    "numHolesWithFairwaysPlayed": 12824, "numGreensInRegulation": 9994,
+    "numHolesPlayed": 17066, "numShotsHit": 70103,
+    "longestDriveCourse": "canyons", "longestDriveHole": 17,
+    "longestDriveDistance": 465.75048828125,
+    "longestHoleOutCourse": "wolf creek", "longestHoleOutHole": 1,
+    "longestHoleOutDistance": 206.41037768554696,
+    "strokesGainedPutting": 4.891, "strokesGainedAroundTheGreen": 0.287,
+    "strokesGainedApproachTheGreen": 2.69,
+    "strokesGainedOffTheTee": 0.396, "strokesGained": 8.263,
+    "bestRoundScore": 57, "bestRoundCourse": "wolf creek",
+    "strokesGainedRanking": "1257th",
+}
+
+
+class TestCardsPure(unittest.TestCase):
+    def test_format_serial(self):
+        self.assertEqual(cards.format_serial("S1", 1), "GGA-S1-0001")
+        self.assertEqual(cards.format_serial("S1", 42), "GGA-S1-0042")
+
+    def test_display_handicap(self):
+        self.assertEqual(cards.display_handicap(-4.687), "+4.687")
+        self.assertEqual(cards.display_handicap(-5.9), "+5.9")
+        self.assertEqual(cards.display_handicap(3.2), "3.2")
+        self.assertEqual(cards.display_handicap(None), "—")
+
+    def test_avatar_traits_deterministic(self):
+        first = cards.avatar_traits("636300639814549513")
+        self.assertEqual(first,
+                         cards.avatar_traits("636300639814549513"))
+        self.assertNotEqual(first, cards.avatar_traits("123"))
+        for key in ("cap_colour", "cap_style", "jersey_colour",
+                    "facial_hair", "expression", "background", "pose"):
+            self.assertIn(key, first)
+
+    def test_rarity_ladder(self):
+        f = cards.rarity_for_finishes
+        self.assertEqual(f(None, [], False), "common")
+        self.assertEqual(f(11, [], False), "common")
+        self.assertEqual(f(10, [], False), "uncommon")
+        self.assertEqual(f(3, [], False), "uncommon")
+        self.assertEqual(f(1, [], False), "rare")
+        self.assertEqual(f(5, [2], False), "epic")
+        # Two wins in one season is Epic; one win in each of two
+        # seasons is still just Rare ("2+ wins in a season").
+        self.assertEqual(f(1, [1, 1], False), "rare")
+        self.assertEqual(f(3, [], True), "legendary")
+
+    def test_parse_pro_stats_matches_stats_page(self):
+        stats = cards.parse_pro_stats(RANKS_PAYLOAD)
+        self.assertEqual(stats["pro_handicap"], -4.687)
+        self.assertEqual(stats["pro_handicap_display"], "+4.687")
+        self.assertEqual(stats["strokes_gained"], 8.26)
+        self.assertEqual(stats["strokes_gained_tee"], 0.4)
+        self.assertEqual(stats["strokes_gained_approach"], 2.69)
+        self.assertEqual(stats["strokes_gained_greenside"], 0.29)
+        self.assertEqual(stats["strokes_gained_putting"], 4.89)
+        self.assertEqual(stats["strokes_gained_rank"], "1257th")
+        self.assertEqual(stats["best_round"],
+                         {"score": 57, "course": "Wolf Creek"})
+        # Golf+ displays 465.75 m as 509.4 YDS (metres rounded first).
+        self.assertEqual(stats["longest_drive"],
+                         {"yards": 509.4, "course": "Canyons",
+                          "hole": 17})
+        self.assertEqual(stats["longest_hole_out"],
+                         {"yards": 225.7, "course": "Wolf Creek",
+                          "hole": 1})
+        self.assertEqual(stats["fairways_hit_pct"], 37.8)
+        self.assertEqual(stats["greens_in_reg_pct"], 58.6)
+        self.assertEqual(stats["birdies"], 3496)
+        self.assertEqual(stats["eagles"], 280)
+        self.assertEqual(stats["albatrosses"], 3)
+        self.assertEqual(stats["condors"], 0)
+        self.assertEqual(stats["hole_in_ones"], 6)
+        self.assertFalse(stats["partial"])
+        # Rounds / holes / shots are deliberately NOT on the card.
+        self.assertNotIn("numRoundsPlayed", stats)
+        self.assertNotIn("numHolesPlayed", stats)
+        self.assertNotIn("numShotsHit", stats)
+
+    def test_parse_pro_stats_rejects_bad_payload(self):
+        self.assertIsNone(cards.parse_pro_stats(None))
+        self.assertIsNone(cards.parse_pro_stats("nope"))
+        self.assertIsNone(cards.parse_pro_stats([]))
+
+    def test_partial_stats(self):
+        partial = cards.partial_stats(-5.9)
+        self.assertTrue(cards.is_partial(partial))
+        self.assertEqual(partial["pro_handicap_display"], "+5.9")
+        self.assertFalse(cards.is_partial(
+            cards.parse_pro_stats(RANKS_PAYLOAD)))
+        self.assertTrue(cards.is_partial(None))
+
+    def test_validate_featured(self):
+        good = {"course": "The Cliffs", "score": 58, "to_par": -13,
+                "date": "2026-11-14", "label": "Tournament Win"}
+        self.assertEqual(cards.validate_featured(good), good)
+        for bad in (
+            {"course": "", "score": 58, "to_par": -13,
+             "date": "2026-11-14", "label": "Win"},
+            {"course": "Cliffs", "score": 58, "to_par": -13,
+             "date": "14 Nov 2026", "label": "Win"},
+            {"course": "Cliffs", "score": 200, "to_par": -13,
+             "date": "2026-11-14", "label": "Win"},
+            {"course": "Cliffs", "score": 58, "to_par": -13,
+             "date": "2026-11-14", "label": ""},
+            "not a dict",
+        ):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                cards.validate_featured(bad)
+
+
+class FakeResponse:
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self.status = status
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def json(self):
+        return self._payload
+
+
+class FakeSession:
+    def __init__(self, routes):
+        self.routes = routes
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append(url)
+        for needle, result in self.routes:
+            if needle in url:
+                if isinstance(result, Exception):
+                    raise result
+                return FakeResponse(result)
+        return FakeResponse({}, status=404)
+
+
+class TestFetchProStats(unittest.IsolatedAsyncioTestCase):
+    async def test_maps_payload(self):
+        session = FakeSession([("round-stats-with-ranks", RANKS_PAYLOAD)])
+        stats = await golfplus.fetch_pro_stats(session, 1341525)
+        self.assertEqual(stats["pro_handicap_display"], "+4.687")
+        self.assertEqual(stats["strokes_gained"], 8.26)
+
+    async def test_unreachable_returns_none(self):
+        session = FakeSession([("round-stats-with-ranks",
+                                golfplus.GolfPlusError("boom"))])
+        self.assertIsNone(await golfplus.fetch_pro_stats(session, 1))
+
+
+class TestCardDb(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "test.db")
+        await db.init_db(self.db_path)
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+
+    async def _season_with_points(self, season_name="S1"):
+        sid = await db.create_season(self.db_path, GUILD, season_name,
+                                     "1")
+        return sid
+
+    async def test_mint_idempotent_and_sequenced(self):
+        card1, created1 = await db.mint_player_card(
+            self.db_path, GUILD, "111", "Alice")
+        self.assertTrue(created1)
+        self.assertEqual(card1["serial"], "GGA-S1-0001")
+        self.assertEqual(card1["rarity"], "common")
+        self.assertEqual(card1["edition"], "1/1")
+        self.assertEqual(card1["golfplus_username"], "Alice")
+        self.assertEqual(card1["avatar_traits"],
+                         cards.avatar_traits("111"))
+        card1b, created1b = await db.mint_player_card(
+            self.db_path, GUILD, "111", "Alice")
+        self.assertFalse(created1b)
+        self.assertEqual(card1b["serial"], "GGA-S1-0001")
+        self.assertEqual(card1b["id"], card1["id"])
+        card2, created2 = await db.mint_player_card(
+            self.db_path, GUILD, "222", "Bob")
+        self.assertTrue(created2)
+        self.assertEqual(card2["serial"], "GGA-S1-0002")
+        self.assertEqual(await db.count_player_cards(self.db_path), 2)
+
+    async def test_mint_stores_stats_and_featured(self):
+        stats = cards.parse_pro_stats(RANKS_PAYLOAD)
+        featured = {"course": "The Cliffs", "score": 58, "to_par": -13,
+                    "date": "2026-11-14", "label": "Tournament Win"}
+        card, _ = await db.mint_player_card(
+            self.db_path, GUILD, "111", "Alumec", stats=stats,
+            featured=featured)
+        self.assertEqual(card["stats"]["strokes_gained"], 8.26)
+        self.assertEqual(card["featured"], featured)
+        self.assertEqual(
+            (await db.get_card_by_serial(self.db_path, "GGA-S1-0001"))
+            ["discord_id"], "111")
+
+    async def test_rarity_from_season_points(self):
+        sid = await self._season_with_points()
+        # 10th -> uncommon; 1st -> rare; two wins, same season -> epic.
+        await db.record_season_points(
+            self.db_path, sid, 1,
+            [("10", 10, 5), ("1", 1, 20)])
+        await db.record_season_points(
+            self.db_path, sid, 2, [("2", 1, 20)])
+        await db.record_season_points(
+            self.db_path, sid, 3, [("2", 1, 20)])
+        self.assertEqual(
+            await db.compute_card_rarity(self.db_path, GUILD, "10"),
+            "uncommon")
+        self.assertEqual(
+            await db.compute_card_rarity(self.db_path, GUILD, "1"),
+            "rare")
+        self.assertEqual(
+            await db.compute_card_rarity(self.db_path, GUILD, "2"),
+            "epic")
+        self.assertEqual(
+            await db.compute_card_rarity(self.db_path, GUILD, "9"),
+            "common")
+
+    async def test_season_champion_is_legendary(self):
+        sid = await self._season_with_points()
+        await db.record_season_points(
+            self.db_path, sid, 1,
+            [("1", 1, 30), ("2", 2, 20)])
+        await db.complete_season(self.db_path, sid)
+        self.assertEqual(
+            await db.compute_card_rarity(self.db_path, GUILD, "1"),
+            "legendary")
+        self.assertEqual(
+            await db.compute_card_rarity(self.db_path, GUILD, "2"),
+            "uncommon")
+
+    async def test_refresh_rarity_upgrades_in_place(self):
+        sid = await self._season_with_points()
+        card, _ = await db.mint_player_card(self.db_path, GUILD, "7",
+                                            "Seven")
+        self.assertEqual(card["rarity"], "common")
+        await db.record_season_points(self.db_path, sid, 1,
+                                      [("7", 1, 20)])
+        refreshed = await db.refresh_card_rarity(self.db_path, GUILD, "7")
+        self.assertEqual(refreshed["rarity"], "rare")
+        self.assertEqual(refreshed["serial"], card["serial"])
+        self.assertEqual(refreshed["id"], card["id"])
+        self.assertIsNone(await db.refresh_card_rarity(
+            self.db_path, GUILD, "nobody"))
+
+    async def test_refresh_rarities_for_players(self):
+        sid = await self._season_with_points()
+        await db.mint_player_card(self.db_path, GUILD, "7", "Seven")
+        await db.mint_player_card(self.db_path, GUILD, "8", "Eight")
+        await db.record_season_points(self.db_path, sid, 1,
+                                      [("7", 1, 20), ("8", 5, 10)])
+        changed = await db.refresh_card_rarities_for_players(
+            self.db_path, GUILD, ["7", "8", "nobody"])
+        self.assertEqual(changed, 2)
+        self.assertEqual((await db.get_player_card(
+            self.db_path, GUILD, "7"))["rarity"], "rare")
+        self.assertEqual((await db.get_player_card(
+            self.db_path, GUILD, "8"))["rarity"], "uncommon")
+
+    async def test_featured_set_and_clear(self):
+        await db.mint_player_card(self.db_path, GUILD, "111", "Alumec")
+        featured = {"course": "The Cliffs", "score": 58, "to_par": -13,
+                    "date": "2026-11-14", "label": "Tournament Win"}
+        card = await db.set_card_featured(self.db_path, GUILD, "111",
+                                          featured)
+        self.assertEqual(card["featured"], featured)
+        cleared = await db.set_card_featured(self.db_path, GUILD, "111",
+                                             None)
+        self.assertIsNone(cleared["featured"])
+        with self.assertRaises(ValueError):
+            await db.set_card_featured(self.db_path, GUILD, "111",
+                                       {"course": "X"})
+        self.assertIsNone(await db.set_card_featured(
+            self.db_path, GUILD, "nobody", featured))
+
+    async def test_fill_card_stats_only_when_partial(self):
+        partial = cards.partial_stats(-5.9)
+        card, _ = await db.mint_player_card(
+            self.db_path, GUILD, "111", "Alumec", stats=partial)
+        self.assertTrue(cards.is_partial(card["stats"]))
+        full = cards.parse_pro_stats(RANKS_PAYLOAD)
+        filled, was_filled = await db.fill_card_stats(
+            self.db_path, GUILD, "111", full)
+        self.assertTrue(was_filled)
+        self.assertEqual(filled["stats"]["strokes_gained"], 8.26)
+        # A full snapshot is frozen: a second fill does nothing.
+        other = dict(full, strokes_gained=0.0)
+        same, was_filled2 = await db.fill_card_stats(
+            self.db_path, GUILD, "111", other)
+        self.assertFalse(was_filled2)
+        self.assertEqual(same["stats"]["strokes_gained"], 8.26)
+
+
+if __name__ == "__main__":
+    unittest.main()

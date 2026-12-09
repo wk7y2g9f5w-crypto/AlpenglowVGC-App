@@ -47,6 +47,7 @@ BOT_DIR = Path(
 load_dotenv(BOT_DIR / ".env", override=False)
 sys.path.insert(0, str(BOT_DIR))
 
+from src import cards  # noqa: E402
 from src import db  # noqa: E402
 from src import config  # noqa: E402
 from src import scoring_logic as sl  # noqa: E402
@@ -1781,6 +1782,40 @@ async def _validate_season_pick(season_id: int | None,
     return season
 
 
+GOLFPLUS_API_BASE = "https://api.golfplusvr.com"
+
+
+async def fetch_golfplus_pro_stats(user_id: int) -> dict | None:
+    """Raw Pro round-stats payload for a Golf+ userId, or None.
+
+    Best-effort: any transport/API failure returns None — the caller
+    mints with the handicap it already has instead of failing.
+    Single function so unit tests can monkeypatch it.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                f"{GOLFPLUS_API_BASE}/users/round-stats-with-ranks"
+                f"?difficulty=pro&userId={user_id}",
+                headers={"User-Agent": "AlpenglowVGC-gate/1.0"},
+            )
+            if resp.status_code != 200:
+                return None
+            return resp.json()
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+        return None
+
+
+async def _refresh_card_rarities(guild_id, discord_ids) -> None:
+    """Guarded card-rarity refresh after points change — a card
+    failure must never break the points award itself."""
+    try:
+        await db.refresh_card_rarities_for_players(
+            DB_PATH, guild_id, discord_ids)
+    except Exception:
+        pass
+
+
 async def _reaward_completed_points(t: dict) -> None:
     """Re-award season points for a completed tournament after a change
     that can move its ranking (a round's format, the team-scoring
@@ -1802,6 +1837,9 @@ async def _reaward_completed_points(t: dict) -> None:
             [(r["player_discord_id"], r["position"], r["points"])
              for r in rows],
         )
+        await _refresh_card_rarities(
+            t.get("guild_id") or GUILD_ID,
+            [r["player_discord_id"] for r in rows])
 
 
 async def _apply_tournament_season(t: dict,
@@ -1835,6 +1873,9 @@ async def _apply_tournament_season(t: dict,
                     [(r["player_discord_id"], r["position"], r["points"])
                      for r in rows],
                 )
+                await _refresh_card_rarities(
+                    t.get("guild_id") or GUILD_ID,
+                    [r["player_discord_id"] for r in rows])
     return {
         "previous_season_ids": current_ids,
         "points_removed": removed_points,
@@ -3142,6 +3183,9 @@ async def _finish_tournament(t: dict, award_points: bool) -> dict:
                 names = ", ".join(s["name"] for s in seasons)
                 season_msg = (f" Season points awarded to {awarded} player(s)"
                               f" in {names}.")
+                await _refresh_card_rarities(
+                    t.get("guild_id") or GUILD_ID,
+                    [r["player_discord_id"] for r in points_rows])
         except Exception as e:  # never break the finalize itself
             print(f"season points award failed for tournament {t['id']}: {e}")
             season_msg = " (season points could not be awarded — check the logs)"
@@ -6423,6 +6467,142 @@ async def my_stats(user: CurrentUser) -> dict:
         "match_record": {"wins": rec["w"], "losses": rec["l"], "ties": rec["t"]},
         "confirmed_matches": len(matches),
     }
+
+
+# --------------------------------------------------------------------------
+# GGA trading cards (Cayden, 2026-12-09): one card per player per
+# card-season, minted at signup, serial GGA-S1-0001..., rarity from
+# tournament wins / finishes. In-app only — no blockchain.
+# --------------------------------------------------------------------------
+class FeaturedRoundUpdate(BaseModel):
+    featured: dict | None = None
+
+
+@app.get("/api/players/me/card")
+async def get_my_card(user: CurrentUser) -> dict:
+    """The caller's card. 404 when none — GET never auto-mints."""
+    card = await db.get_player_card(DB_PATH, GUILD_ID, user["discord_id"])
+    if card is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "card_not_found",
+                    "message": "No trading card yet — mint one first."},
+        )
+    return {"card": card}
+
+
+@app.post("/api/players/me/card/mint")
+async def mint_my_card(user: CurrentUser) -> dict:
+    """Mint the caller's card from their verified gate profile.
+
+    Idempotent: minting twice returns the same serial. A card minted
+    while Golf+ was unreachable carries a partial stats snapshot; the
+    first mint call after that fills in the full stats (a full
+    snapshot is frozen and never changes).
+    """
+    pid = user["discord_id"]
+    profile = await db.get_gate_profile(DB_PATH, GUILD_ID, pid)
+    if profile is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "no_gate_profile",
+                    "message": "Verify your Golf+ account in Discord first."},
+        )
+    existing = await db.get_player_card(DB_PATH, GUILD_ID, pid)
+    if existing is not None:
+        if cards.is_partial(existing.get("stats")):
+            payload = await fetch_golfplus_pro_stats(
+                profile["golf_user_id"])
+            stats = (cards.parse_pro_stats(payload)
+                     if payload is not None else None)
+            if stats is not None:
+                existing, _ = await db.fill_card_stats(
+                    DB_PATH, GUILD_ID, pid, stats)
+        return {"card": existing, "created": False}
+    payload = await fetch_golfplus_pro_stats(profile["golf_user_id"])
+    stats = (cards.parse_pro_stats(payload)
+             if payload is not None else None)
+    if stats is None:
+        stats = cards.partial_stats(profile.get("pro_handicap"))
+    card, created = await db.mint_player_card(
+        DB_PATH, GUILD_ID, pid, profile["golf_username"], stats=stats)
+    return {"card": card, "created": created}
+
+
+@app.get("/api/players/{discord_id}/card")
+async def get_player_card_route(discord_id: str,
+                                user: CurrentUser) -> dict:
+    """One player's card: the owner, or crew. "me" maps to the caller."""
+    target = user["discord_id"] if discord_id == "me" else discord_id
+    if target != user["discord_id"]:
+        crew = await fetch_crew_status(user["discord_id"])
+        if crew is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not verify crew status — try again shortly.",
+            )
+        if not crew:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "not_crew"},
+            )
+    card = await db.get_player_card(DB_PATH, GUILD_ID, target)
+    if card is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "card_not_found"},
+        )
+    return {"card": card}
+
+
+@app.post("/api/players/{discord_id}/card/refresh-rarity")
+async def refresh_card_rarity_route(discord_id: str,
+                                    user: CrewUser) -> dict:
+    """Crew: recompute one card's rarity from current season points,
+    in place (same serial)."""
+    card = await db.refresh_card_rarity(DB_PATH, GUILD_ID, discord_id)
+    if card is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "card_not_found"},
+        )
+    return {"card": card}
+
+
+@app.post("/api/players/{discord_id}/card/featured")
+async def set_card_featured_route(discord_id: str,
+                                  body: FeaturedRoundUpdate,
+                                  user: CrewUser) -> dict:
+    """Crew: set (or, with {"featured": null}, clear) a card's featured
+    round. The correction path for featured rounds — featured rounds
+    are user-stated, never invented by the system."""
+    try:
+        card = await db.set_card_featured(
+            DB_PATH, GUILD_ID, discord_id, body.featured)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(e),
+        )
+    if card is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "card_not_found"},
+        )
+    return {"card": card}
+
+
+@app.get("/api/cards/{serial}")
+async def get_card_by_serial_route(serial: str,
+                                   user: CurrentUser) -> dict:
+    """Look a card up by serial (e.g. GGA-S1-0001)."""
+    card = await db.get_card_by_serial(DB_PATH, serial)
+    if card is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "card_not_found"},
+        )
+    return {"card": card}
 
 
 def _pct(num: int, den: int) -> float | None:

@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import discord
 
-from src import db, gate_config as gc, golfplus
+from src import cards, db, gate_config as gc, golfplus
 from src.cogs import gate
 
 
@@ -373,6 +373,51 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
                 ix, "Alumec", "A friend", "34", None, "   ")
             mock_verify.assert_not_called()
         self.assertIn("Pick a timezone", ix.response.sent[0][0])
+
+    async def test_mint_failure_does_not_break_verification(self):
+        # Trading cards (Cayden, 2026-12-09): the mint runs best-effort
+        # after verification — a mint failure must never fail the verify.
+        ix = self._interaction()
+
+        async def _verify(session, name):
+            return ok_verification()
+
+        async def _boom(*args, **kwargs):
+            raise RuntimeError("mint exploded")
+
+        with patch.object(golfplus, "verify_username",
+                          side_effect=_verify), \
+                patch.object(db, "mint_player_card",
+                             side_effect=_boom):
+            await gate.handle_verification(
+                ix, "Alumec", "A friend", "34", "America/Denver", "")
+        self.assertEqual(len(ix.followup.sent), 1)
+        content, _ = ix.followup.sent[0]
+        self.assertIn("Verified as **Alumec**", content)
+        profile = await db.get_gate_profile(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
+        self.assertIsNotNone(profile)
+
+    async def test_happy_path_mints_card(self):
+        # Trading cards (Cayden, 2026-12-09): a successful verification
+        # mints the member's S1 card (partial stats — handicap only).
+        ix = self._interaction()
+
+        async def _verify(session, name):
+            return ok_verification()
+
+        with patch.object(golfplus, "verify_username",
+                          side_effect=_verify):
+            await gate.handle_verification(
+                ix, "Alumec", "A friend", "34", "America/Denver", "")
+        card = await db.get_player_card(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
+        self.assertIsNotNone(card)
+        self.assertEqual(card["serial"], "GGA-S1-0001")
+        self.assertEqual(card["rarity"], "common")
+        self.assertEqual(card["golfplus_username"], "Alumec")
+        self.assertTrue(cards.is_partial(card["stats"]))
+        self.assertEqual(card["stats"]["pro_handicap_display"], "+5.9")
 
     async def test_reverify_adds_new_tour_keeps_old_role(self):
         teams = FakeRole("Teams")

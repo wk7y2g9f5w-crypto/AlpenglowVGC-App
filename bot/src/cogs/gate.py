@@ -36,6 +36,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from src import cards
 from src import db
 from src import gate_config as gc
 from src import golfplus
@@ -472,6 +473,17 @@ async def handle_verification(interaction: discord.Interaction,
                         config=cfg),
         ephemeral=True,
     )
+    # Trading card (Cayden, 2026-12-09): mint on verification,
+    # best-effort — a mint failure must never break a verification.
+    # The snapshot here is partial (handicap only, no extra Golf+ call);
+    # the API fills in the full stats the first time the card is read.
+    try:
+        await db.mint_player_card(
+            db_path, interaction.guild.id, str(member.id),
+            result.user["username"],
+            stats=cards.partial_stats(result.handicap))
+    except Exception:
+        log.warning("card mint failed for %s", member.id, exc_info=True)
     # Live board: a new signup appears on #gate-status right away.
     # Best-effort — a board failure must never break a verification.
     try:

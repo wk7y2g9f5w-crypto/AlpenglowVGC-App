@@ -1039,6 +1039,14 @@ class Tournaments(commands.Cog):
                     [(r["player_discord_id"], r["position"], r["points"])
                      for r in points_rows],
                 )
+            # Trading cards: a win here can raise a card's rarity.
+            # Guarded — a card failure must never break the completion.
+            try:
+                await db.refresh_card_rarities_for_players(
+                    self.bot.db_path, t.get("guild_id"),
+                    [r["player_discord_id"] for r in points_rows])
+            except Exception:
+                pass
             if seasons:
                 names = ", ".join(f"**{s['name']}**" for s in seasons)
                 season_msg = (f" Season points awarded to {awarded} player(s)"

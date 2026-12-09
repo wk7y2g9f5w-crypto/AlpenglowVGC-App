@@ -219,6 +219,13 @@ class Seasons(commands.Cog):
                 [(r["player_discord_id"], r["position"], r["points"])
                  for r in rows],
             )
+            # Trading cards: the moved results can raise a rarity.
+            try:
+                await db.refresh_card_rarities_for_players(
+                    path, guild_id,
+                    [r["player_discord_id"] for r in rows])
+            except Exception:
+                pass
             retro = f" Its results were already final, so {n} player(s) were awarded points now."
         await interaction.followup.send(
             f"✅ **{t['name']}** now counts toward season "

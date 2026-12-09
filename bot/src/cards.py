@@ -1,0 +1,295 @@
+"""GGA trading-card minting — pure logic shared by the bot and the API.
+
+Cayden's rulings (2026-12-09, see the spec in
+~/workspace/goals/alpenglow-vgc-mobile-companion-app/files/gga-trading-cards-spec.md):
+
+- One card per player per card-season (card-season "S1" is a trading-card
+  season, NOT an Alpenglow season id). Serials are sequential,
+  ``GGA-S1-0001``, ``GGA-S1-0002``, ... in verification order. Edition is
+  ``1/1``. In-app only — no blockchain, no wallet, no crypto.
+- Rarity comes from tournament wins / finishes, never from handicap and
+  never random: Common (no top-10) / Uncommon (Top 10) / Rare (tournament
+  win) / Epic (Major win, or 2+ wins in a season) / Legendary (Season
+  Champion). Major-win Epic is deferred — tournaments carry no major flag
+  yet — so Epic here is 2+ wins in one season only.
+- Stats come from Golf+'s round-stats endpoint and are a frozen snapshot
+  at mint time. Rounds played / holes / shots are deliberately NOT on the
+  card (Cayden, 2026-12-09).
+- Avatar traits are deterministic data only (no image generation here):
+  the same Discord id always yields the same traits.
+
+This module is pure (stdlib only, no DB, no HTTP) so both the bot
+(``src/cards.py``) and the API (which imports ``src`` from the bot dir)
+can use it. Keep the copy in ~/workspace/golf-tournament-bot/src/cards.py
+byte-identical — the API test suite imports ``src`` from there, exactly
+like db.py (see ~/AGENTS.md).
+"""
+import hashlib
+import random
+from datetime import datetime, timezone
+
+CARD_SEASON = "S1"
+
+RARITIES = ("common", "uncommon", "rare", "epic", "legendary")
+RARITY_LABELS = {
+    "common": "Common",
+    "uncommon": "Uncommon",
+    "rare": "Rare",
+    "epic": "Epic",
+    "legendary": "Legendary",
+}
+
+# Seeded avatar traits (Josh golf-ball-head style). Cap/jersey colours
+# start with the GGA team colours; the full combination + serial is what
+# makes a card unique — traits alone are not guaranteed unique.
+CAP_COLOURS = ("navy", "black", "teal", "green", "red", "white",
+               "royal", "gold")
+CAP_STYLES = ("backwards", "forwards")
+JERSEY_COLOURS = ("black", "navy", "teal", "green", "red", "white",
+                  "royal", "grey")
+FACIAL_HAIR = ("goatee", "mustache", "full beard", "clean shaven")
+EXPRESSIONS = ("smile", "grin", "focused", "wink")
+BACKGROUNDS = ("stadium lights", "golf course", "night sky", "sunset",
+               "clubhouse")
+POSES = ("club over shoulder", "club in hand", "arms crossed",
+         "pointing")
+
+YARDS_PER_METRE = 1.09361
+
+
+def format_serial(card_season: str, n: int) -> str:
+    """Serial for the n-th card of a card-season: GGA-S1-0001."""
+    return f"GGA-{card_season}-{int(n):04d}"
+
+
+def display_handicap(api_value) -> str:
+    """Golf+ API value -> the number members see: -4.687 -> "+4.687".
+
+    The API negates plus-handicaps; same convention as
+    golfplus.display_handicap.
+    """
+    if api_value is None:
+        return "—"
+    try:
+        value = float(api_value)
+    except (TypeError, ValueError):
+        return "—"
+    shown = -value if value < 0 else value
+    text = f"{shown:g}"
+    return f"+{text}" if value < 0 else text
+
+
+def _title(s) -> str | None:
+    """Golf+ course slug -> display name: "wolf creek" -> "Wolf Creek"."""
+    if not s:
+        return None
+    return " ".join(w[:1].upper() + w[1:] for w in str(s).split())
+
+
+def _metres_to_yards(metres) -> float | None:
+    """Golf+ stores distances in metres and displays yards.
+
+    Golf+ rounds the metres to one decimal first (465.75 m displays as
+    465.8 m / 509.4 YDS), so the conversion does the same — converting
+    the raw 465.750488 m directly would give 509.3 YDS, not the 509.4
+    the stats page shows.
+    """
+    if metres is None:
+        return None
+    try:
+        return round(round(float(metres), 1) * YARDS_PER_METRE, 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def _num(payload: dict, key):
+    try:
+        value = payload.get(key)
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _int(payload: dict, key) -> int:
+    try:
+        return int(payload.get(key) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def parse_pro_stats(payload) -> dict | None:
+    """Map a round-stats-with-ranks payload to the card stats snapshot.
+
+    Returns None when the payload is not a usable stats dict. Only the
+    fields the card shows are kept — rounds played, holes played and
+    shots hit are deliberately dropped (Cayden, 2026-12-09).
+    """
+    if not isinstance(payload, dict):
+        return None
+    handicap = _num(payload, "handicap")
+    fairways_hit = _num(payload, "numFairwaysHit")
+    fairways_played = _num(payload, "numHolesWithFairwaysPlayed")
+    greens = _num(payload, "numGreensInRegulation")
+    holes = _num(payload, "numHolesPlayed")
+    stats = {
+        "pro_handicap": handicap,
+        "pro_handicap_display": display_handicap(handicap),
+        "strokes_gained": _round2(_num(payload, "strokesGained")),
+        "strokes_gained_tee": _round2(
+            _num(payload, "strokesGainedOffTheTee")),
+        "strokes_gained_approach": _round2(
+            _num(payload, "strokesGainedApproachTheGreen")),
+        "strokes_gained_greenside": _round2(
+            _num(payload, "strokesGainedAroundTheGreen")),
+        "strokes_gained_putting": _round2(
+            _num(payload, "strokesGainedPutting")),
+        "strokes_gained_rank": payload.get("strokesGainedRanking"),
+        "best_round": _best_round(payload),
+        "longest_drive": _longest(payload, "Drive"),
+        "longest_hole_out": _longest(payload, "HoleOut"),
+        "fairways_hit_pct": _pct(fairways_hit, fairways_played),
+        "greens_in_reg_pct": _pct(greens, holes),
+        "birdies": _int(payload, "numBirdies"),
+        "eagles": _int(payload, "numEagles"),
+        "albatrosses": _int(payload, "numAlbatrosses"),
+        "condors": _int(payload, "numCondors"),
+        "hole_in_ones": _int(payload, "numHoleInOnes"),
+        "stats_as_of": datetime.now(timezone.utc).date().isoformat(),
+        "partial": False,
+    }
+    return stats
+
+
+def _round2(value):
+    return None if value is None else round(value, 2)
+
+
+def _pct(num, den):
+    if not num or not den:
+        return None
+    return round(100 * num / den, 1)
+
+
+def _best_round(payload: dict):
+    score = payload.get("bestRoundScore")
+    if score is None:
+        return None
+    try:
+        return {"score": int(score),
+                "course": _title(payload.get("bestRoundCourse"))}
+    except (TypeError, ValueError):
+        return None
+
+
+def _longest(payload: dict, kind: str):
+    metres = _num(payload, f"longest{kind}Distance")
+    if metres is None:
+        return None
+    hole = payload.get(f"longest{kind}Hole")
+    try:
+        hole = int(hole) if hole is not None else None
+    except (TypeError, ValueError):
+        hole = None
+    return {"yards": _metres_to_yards(metres),
+            "course": _title(payload.get(f"longest{kind}Course")),
+            "hole": hole}
+
+
+def partial_stats(pro_handicap) -> dict:
+    """Stats snapshot when Golf+ is unreachable at mint time.
+
+    The card still mints — verification must never fail because of a
+    card — carrying only the handicap already on the gate profile.
+    A later full fetch fills it in (db.fill_card_stats only fills
+    partial snapshots; a full snapshot never changes).
+    """
+    return {
+        "pro_handicap": (None if pro_handicap is None
+                         else float(pro_handicap)),
+        "pro_handicap_display": display_handicap(pro_handicap),
+        "stats_as_of": None,
+        "partial": True,
+    }
+
+
+def is_partial(stats) -> bool:
+    """True when a stored stats snapshot still needs a full Golf+ fetch."""
+    return not isinstance(stats, dict) or bool(stats.get("partial"))
+
+
+def avatar_traits(discord_id) -> dict:
+    """Deterministic avatar traits, seeded by Discord id.
+
+    The same id always yields the same traits — traits are generated
+    once at mint and stored, never re-rolled.
+    """
+    seed = int.from_bytes(
+        hashlib.sha256(str(discord_id).encode("utf-8")).digest()[:8],
+        "big")
+    rng = random.Random(seed)
+    return {
+        "cap_colour": rng.choice(CAP_COLOURS),
+        "cap_style": rng.choice(CAP_STYLES),
+        "jersey_colour": rng.choice(JERSEY_COLOURS),
+        "facial_hair": rng.choice(FACIAL_HAIR),
+        "expression": rng.choice(EXPRESSIONS),
+        "background": rng.choice(BACKGROUNDS),
+        "pose": rng.choice(POSES),
+    }
+
+
+def rarity_for_finishes(best_position, wins_by_season,
+                        is_season_champion: bool) -> str:
+    """Best finish -> rarity. Precedence: legendary > epic > rare >
+    uncommon > common.
+
+    ``best_position`` is the player's best (lowest) season_points
+    position across all seasons, or None when they have no finishes.
+    ``wins_by_season`` is the win count per season (position-1 rows).
+    """
+    if is_season_champion:
+        return "legendary"
+    if any((w or 0) >= 2 for w in (wins_by_season or [])):
+        return "epic"
+    if best_position is not None and best_position <= 1:
+        return "rare"
+    if best_position is not None and best_position <= 10:
+        return "uncommon"
+    return "common"
+
+
+def validate_featured(featured) -> dict:
+    """Normalize a featured round, or raise ValueError.
+
+    A featured round is user-stated (Alumec's Cliffs win, 2026-11-14,
+    is NOT verifiable in Golf+'s API — its handicap list only covers
+    the last 20 rounds), so it is an optional manual field, never
+    invented by the system.
+    """
+    if not isinstance(featured, dict):
+        raise ValueError("featured round must be an object")
+    course = str(featured.get("course") or "").strip()
+    label = str(featured.get("label") or "").strip()
+    if not course:
+        raise ValueError("featured round needs a course")
+    if not label:
+        raise ValueError("featured round needs a label")
+    if len(label) > 80:
+        raise ValueError("featured label is too long (max 80 chars)")
+    try:
+        score = int(featured["score"])
+        to_par = int(featured["to_par"])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError(
+            "featured round needs an integer score and to_par") from None
+    if not 30 <= score <= 150:
+        raise ValueError("featured score looks invalid")
+    if not -30 <= to_par <= 30:
+        raise ValueError("featured to_par looks invalid")
+    date = str(featured.get("date") or "").strip()
+    try:
+        datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        raise ValueError("featured date must be YYYY-MM-DD") from None
+    return {"course": course, "score": score, "to_par": to_par,
+            "date": date, "label": label}
