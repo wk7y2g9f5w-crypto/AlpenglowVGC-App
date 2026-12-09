@@ -1,9 +1,12 @@
 """Golf+ course list for the tournament-creation course picker.
 
-Verified September 2026 from Golf+ sources. Golf+ adds courses regularly,
-so extend COURSES freely — the autocomplete picks up new entries
-automatically. Free-text course names are still accepted everywhere;
-this list only powers the suggestions.
+Verified September 2026 from Golf+ sources; extended December 2026 with
+the GGA ProTour Regular Season 2 courses (Muirfield Village, Spyglass
+Hill, Buffalo Ridge, Fields Ranch West, Omni La Costa North, Te Arai
+South, Royal Portrush Valley Links, and the Golf+ original Cliffs).
+Golf+ adds courses regularly, so extend COURSES freely — the
+autocomplete picks up new entries automatically. Free-text course names
+are still accepted everywhere; this list only powers the suggestions.
 """
 
 COURSES = [
@@ -29,6 +32,18 @@ COURSES = [
     "Payne's Valley",
     "Torrey Pines North Course",
     "Torrey Pines South Course",
+    # Added 2026-12-08 for the GGA ProTour Regular Season 2 schedule.
+    "Muirfield Village",
+    "Spyglass Hill",
+    "Buffalo Ridge",
+    "Fields Ranch West",
+    "Omni La Costa North",
+    "Te Arai South",
+    "Royal Portrush Valley Links",
+    # Golf+ fictional original "Cliffs" — Cayden lifted the licensed-only
+    # ruling 2026-12-08 so it could join the schedule. No COURSE_PARS
+    # entry yet (back-9 pars unpublished; see below).
+    "Cliffs",
 ]
 
 
@@ -48,7 +63,8 @@ def course_choices(current: str, limit: int = 25) -> list[tuple[str, str]]:
 
 
 # Official hole-by-hole pars, researched 2026-09-25 from official /
-# authoritative scorecards (primary source per course in comments).
+# authoritative scorecards (primary source per course in comments),
+# extended 2026-12-08 for the ProTour Season 2 courses.
 # Each entry was verified: 18 holes, pars 3-6, sum == official total par.
 # Keys must match COURSES entries exactly. Courses without an entry
 # simply don't auto-fill — pars stay manual.
@@ -130,6 +146,39 @@ COURSE_PARS = {
 
     # Source: https://www.espn.ph/golf/player/scorecards/_/id/4425906/tournamentId/401811930 (total par 72, 2026 Farmers Insurance Open South Course card; corroborated by Gallus Golf scorecards)
     "Torrey Pines South Course": [4, 4, 3, 4, 4, 5, 4, 3, 5, 4, 3, 4, 5, 4, 4, 3, 4, 5],
+
+    # Added 2026-12-08 for the GGA ProTour Regular Season 2 schedule.
+    # Source: https://www.pgatour.com/tournaments/2026/the-memorial-tournament-presented-by-workday/R2026023/course-stats (total par 72, Memorial Tournament championship tees; corroborated by Shark Club, GolfCore, AllSquare)
+    "Muirfield Village": [4, 4, 4, 3, 5, 4, 5, 3, 4, 4, 5, 3, 4, 4, 5, 3, 4, 4],
+
+    # Source: https://en.wikipedia.org/wiki/Spyglass_Hill_Golf_Course (total par 72; corroborated by GolfPass)
+    "Spyglass Hill": [5, 4, 3, 4, 3, 4, 5, 4, 4, 4, 5, 3, 4, 5, 3, 4, 4, 4],
+
+    # Source: https://www.parthecourse.com/golf-courses/big-cedar-golf-buffalo-ridge-course-hollister-missouri/scorecard (total par 71; corroborated by Mulliganist and TheGrint)
+    # Note: do not confuse with Golf+'s separate "Buffalo Ridge • Putting Course" (all par 2s, total 36).
+    "Buffalo Ridge": [5, 4, 4, 3, 4, 4, 3, 5, 3, 4, 3, 4, 4, 5, 4, 4, 3, 5],
+
+    # Source: https://www.golfcore.org/courses/fields-ranch-west-course/ (total par 72; corroborated by TheGrint, Mulliganist, Golf Course Geek, Tee18)
+    # Note: one outlier (thecaddiereport.com) lists hole 10 as par 4 (total 73); five agreeing sources say par 3, total 72.
+    "Fields Ranch West": [5, 4, 3, 4, 3, 5, 4, 4, 5, 3, 4, 3, 4, 4, 4, 3, 5, 5],
+
+    # Source: https://mulliganist.com/courses/la-costa-north/ (total par 72, Omni's Gil Hanse Design 2024 scorecard; corroborated by TheGrint and Golf+'s in-game front-9 PAR row)
+    # Note: Golf+ calls this "Omni La Costa North", not "Champions Course" — the North Course was called Champions until the 2024 Gil Hanse redesign. NCAA setups re-route holes; standard card used here.
+    "Omni La Costa North": [4, 5, 3, 4, 4, 5, 4, 3, 4, 5, 4, 3, 4, 4, 4, 3, 4, 5],
+
+    # Source: https://sharkclub.golf/courses/te_arai_links_south_course.html (total par 72; corroborated by TheGrint, PARennial, and Golf+'s in-game PAR row)
+    # Note: the Asia-Pacific Amateur setup plays it as par 71 (hole 1 as par 4); standard/in-game card is par 72.
+    "Te Arai South": [5, 4, 4, 4, 3, 4, 5, 3, 4, 4, 4, 3, 5, 4, 4, 4, 3, 5],
+
+    # Source: https://thegrint.com/golf-courses/uk-ireland/northern-ireland/royal-portrush-golf-club/valley-links (total par 72; Golf+'s in-game front-9 PAR row agrees)
+    # Note: the ladies' card plays holes 3 and 13 as par 5 (total 73); men's standard is 72.
+    "Royal Portrush Valley Links": [5, 3, 4, 5, 4, 3, 4, 5, 3, 4, 4, 5, 4, 5, 3, 4, 3, 4],
+
+    # "Cliffs" (Golf+ fictional original; total par 71): NO entry yet.
+    # Front 9 verified from Golf+ Tour pages: [4, 5, 4, 3, 4, 4, 4, 3, 4]
+    # = 35, so the back 9 sums to 36 — but the individual back-9 hole
+    # pars are not published anywhere. Read them from inside the game
+    # and add the full 18 here; until then Cliffs pars stay manual.
 }
 
 

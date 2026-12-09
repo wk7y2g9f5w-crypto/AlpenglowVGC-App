@@ -45,11 +45,14 @@ class TestCourseChoices(unittest.TestCase):
                             for n, v in got))
 
     def test_list_is_nontrivial(self):
-        # Real licensed courses only — fictional Golf+ originals (Alpine,
-        # Castle Hill, Links, The Cliffs) were removed per Cayden 2026-09-25.
+        # Real licensed courses, plus the Golf+ original Cliffs — Cayden
+        # lifted the licensed-only ruling 2026-12-08 so Cliffs could join
+        # the ProTour schedule. The other fictional originals (Alpine,
+        # Castle Hill, Links) stay out.
         self.assertGreaterEqual(len(COURSES), 15)
-        for fictional in ("Alpine", "Castle Hill", "Links", "The Cliffs"):
+        for fictional in ("Alpine", "Castle Hill", "Links"):
             self.assertNotIn(fictional, COURSES)
+        self.assertIn("Cliffs", COURSES)
 
 
 class TestCoursePars(unittest.TestCase):
