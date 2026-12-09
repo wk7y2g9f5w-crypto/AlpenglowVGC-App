@@ -33,6 +33,9 @@ const _courseArt = {
   'omni-la-costa-north': 'Omni La Costa North',
   'te-arai-south': 'Te Arai South',
   'royal-portrush-valley-links': 'Royal Portrush Valley Links',
+  'torrey-pines-north-course': 'Torrey Pines North Course',
+  'torrey-pines-south-course': 'Torrey Pines South Course',
+  'paynes-valley': "Payne's Valley",
 };
 
 /// Asset path for a course's background art, or null when the course has
