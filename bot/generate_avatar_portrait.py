@@ -52,6 +52,23 @@ Step 2 — place the generated portrait:
     AVATAR_PORTRAITS in src/cards.py (mirrored to the
     golf-tournament-bot copy).
 
+Avatar stash (Cayden, 2026-12-09): 45 pre-generated random male
+portraits live in
+~/workspace/goals/alpenglow-vgc-mobile-companion-app/files/avatar-stash/
+(available/ + used/ + registry.json with each avatar's 14-key
+feature set; ~half with caps, half without; no long/ponytail hair;
+every set differs from every other in 4+ fields). Assign the next
+available one to a new member with:
+    python3 generate_avatar_portrait.py <discord_id> --assign-stash
+    [--db <path>] [--stash-pick stash-07]
+That copies the portrait into app/assets/avatars/, registers the
+id, moves the stash file to used/, records the player in
+registry.json, and — when --db points at a DB holding the card —
+writes the stash feature set onto the card's avatar_features_json
+so the stored look matches the portrait. With no --db (or no card
+in it) the assignment still stands; the portrait is what the app
+shows. --dry-run prints the pick and changes nothing.
+
 Rules the prompt enforces (do not soften these):
 - Head is ALWAYS a dimpled golf-ball head, Josh style: chunky,
   dimpled, no neck. Never a human head. The hair, eyes, eyebrows,
@@ -72,6 +89,8 @@ Test the script without touching the app assets with --assets-dir:
 """
 import argparse
 import asyncio
+import datetime
+import json
 import os
 import re
 import shutil
@@ -101,6 +120,9 @@ STYLE_ANCHOR = (
 
 MAX_BYTES = 2 * 1024 * 1024
 PHOTO_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
+DEFAULT_STASH_DIR = os.path.expanduser(
+    "~/workspace/goals/alpenglow-vgc-mobile-companion-app/files/"
+    "avatar-stash")
 
 
 def portrait_prompt(features, has_photo):
@@ -110,21 +132,32 @@ def portrait_prompt(features, has_photo):
     likeness, described the same way); ``has_photo`` says a card
     photo is attached as the likeness reference.
     """
+    hair_desc = (
+        "bald head, no hair"
+        if features["hair"] == "bald"
+        else f"{features['hair_colour']} {features['hair']} hair"
+    )
     likeness = (
         "Likeness: the attached card photo — use the person's hair, "
         "facial hair and expression from the photo as the likeness. "
         if has_photo else
         f"Features (chosen at random at mint time — this is a DIFFERENT "
         f"person from the reference mascot, not a copy of him): "
-        f"{features['hair_colour']} {features['hair']} hair, "
+        f"{hair_desc}, "
         f"{features['eyes']} {features['eye_colour']} eyes, "
         f"{features['eyebrows']} eyebrows, {features['ears']} ears, "
         f"{features['nose']} nose, {features['facial_hair']}, "
         f"{features['expression']} expression. "
     )
+    cap = (
+        "No cap — bare head, hair fully visible. "
+        if features["cap_style"] == "none"
+        else f"Cap: {features['cap_colour']} baseball cap, worn "
+        f"{features['cap_style']}. "
+    )
     return (
         "Josh-style GGA trading-card portrait, square head-and-shoulders "
-        "shot. THE HEAD IS ALWAYS A DIMPLED GOLF-BALL HEAD, Josh style: "
+        "shot of a MALE golfer. THE HEAD IS ALWAYS A DIMPLED GOLF-BALL HEAD, Josh style: "
         "chunky, dimpled white golf-ball head, no neck. Never a normal "
         "human head. The hair, eyes, eyebrows, ears, nose and facial "
         "hair come ONLY from the features above (or the photo) — do NOT "
@@ -132,7 +165,7 @@ def portrait_prompt(features, has_photo):
         "mustache unless the features say so; this portrait must look "
         "like a visibly different person from the reference. "
         f"{likeness}"
-        f"Cap: {features['cap_colour']} cap, worn {features['cap_style']}. "
+        f"{cap}"
         f"Jersey: plain {features['jersey_colour']} jersey with NO "
         f"number, NO text, NO logo. "
         f"Background: {features['background']}. "
@@ -230,6 +263,119 @@ async def _card_source(db_path, discord_id):
     return features, photo is not None, photo_path, fresh
 
 
+def _load_stash_registry(stash_dir):
+    """registry.json: {stash_id: {file, features, status, ...}}."""
+    path = os.path.join(stash_dir, "registry.json")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _save_stash_registry(stash_dir, registry):
+    path = os.path.join(stash_dir, "registry.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(registry, f, indent=2)
+
+
+def _pick_stash_avatar(registry, pick=None):
+    """First available stash avatar, or the picked one if available."""
+    avatars = registry.get("avatars", {})
+    if pick:
+        entry = avatars.get(pick)
+        if entry is None:
+            raise ValueError(f"{pick} is not in the stash registry")
+        if entry.get("status") != "available":
+            raise ValueError(
+                f"{pick} is {entry.get('status')}, not available")
+        return pick, entry
+    for sid in sorted(avatars):
+        if avatars[sid].get("status") == "available":
+            return sid, avatars[sid]
+    raise ValueError("stash is empty — no available avatars left")
+
+
+async def _write_card_features(db_path, discord_id, features):
+    """Write the stash feature set onto the player's card, if it has one.
+
+    Best-effort: returns False (with a printed note) when the DB is
+    missing, has no card for this player, or aiosqlite is unavailable.
+    The assignment itself never depends on this — the portrait file +
+    AVATAR_PORTRAITS registration are what the app shows.
+    """
+    if not os.path.exists(db_path):
+        print(f"NOTE: no DB at {db_path} — card features not updated.")
+        return False
+    try:
+        import aiosqlite
+        from src import gate_config as gc
+    except Exception as exc:
+        print(f"NOTE: could not open DB ({exc}) — card features not "
+              f"updated.")
+        return False
+    try:
+        async with aiosqlite.connect(db_path) as conn:
+            for guild_id in (gc.ALPENGLOW_GUILD_ID, gc.GGA_GUILD_ID):
+                cur = await conn.execute(
+                    "UPDATE player_cards SET avatar_features_json = ? "
+                    "WHERE guild_id = ? AND discord_id = ?",
+                    (json.dumps(features), guild_id, discord_id))
+                if cur.rowcount:
+                    await conn.commit()
+                    print(f"Card features updated to the stash set "
+                          f"(guild {guild_id}).")
+                    return True
+    except Exception as exc:
+        print(f"NOTE: could not update card features ({exc}).")
+        return False
+    print("NOTE: no card for this player in the DB — card features "
+          "not updated (portrait assignment still stands).")
+    return False
+
+
+def _assign_stash(discord_id, args):
+    """Assign the next available stash avatar to a player.
+
+    Copies the portrait into app assets, registers the id, moves the
+    stash file to used/, and records the player in registry.json.
+    Returns 0 on success, 2 when there is nothing to assign.
+    """
+    try:
+        registry = _load_stash_registry(args.stash_dir)
+        sid, entry = _pick_stash_avatar(registry, args.stash_pick)
+    except (OSError, ValueError) as exc:
+        print(f"Cannot assign a stash avatar: {exc}")
+        return 2
+    src = os.path.join(args.stash_dir, "available", entry["file"])
+    size = _validate_portrait(src)
+    dest = os.path.join(args.assets_dir, f"{discord_id}.webp")
+    if args.dry_run:
+        print(f"DRY RUN: would assign {sid} ({entry['file']}, "
+              f"{size} bytes, features {entry['features']}) to "
+              f"{discord_id} — copy to {dest}, register in "
+              f"AVATAR_PORTRAITS, move to used/.")
+        return 0
+    os.makedirs(args.assets_dir, exist_ok=True)
+    shutil.copyfile(src, dest)
+    print(f"\nAssigned {sid} to {discord_id}: {dest} ({size} bytes)")
+    changed = _registry_edit(args.cards_py, discord_id)
+    print(f"Registered in AVATAR_PORTRAITS: "
+          f"{'added' if changed else 'already present'}")
+    if os.path.exists(args.mirror_cards_py):
+        shutil.copyfile(args.cards_py, args.mirror_cards_py)
+        print("Mirrored cards.py to golf-tournament-bot (byte-identical).")
+    os.makedirs(os.path.join(args.stash_dir, "used"), exist_ok=True)
+    shutil.move(src, os.path.join(args.stash_dir, "used", entry["file"]))
+    entry["status"] = "used"
+    entry["used_by_discord_id"] = discord_id
+    entry["used_at"] = (datetime.datetime.now(datetime.timezone.utc)
+                        .isoformat())
+    _save_stash_registry(args.stash_dir, registry)
+    print(f"Moved {entry['file']} to used/; registry updated.")
+    asyncio.run(_write_card_features(
+        args.db, discord_id, entry["features"]))
+    print("Next: flutter analyze + flutter test, then push.")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Print the portrait prompt for a player, or place "
@@ -241,14 +387,29 @@ def main():
                         help="bot DB to read the card from")
     parser.add_argument("--place", metavar="FILE.webp",
                         help="generated portrait to place + register")
+    parser.add_argument("--assign-stash", action="store_true",
+                        help="assign the next available stash avatar")
+    parser.add_argument("--stash-pick", metavar="STASH-ID",
+                        help="assign a specific available stash avatar")
+    parser.add_argument("--stash-dir", default=DEFAULT_STASH_DIR,
+                        help="stash dir (override for testing)")
+    parser.add_argument("--cards-py", default=CARDS_PY,
+                        help="cards.py to register in (override for "
+                             "testing)")
+    parser.add_argument("--mirror-cards-py", default=MIRROR_CARDS_PY,
+                        help="golf-tournament-bot cards.py mirror")
     parser.add_argument("--assets-dir", default=DEFAULT_ASSETS_DIR,
                         help="avatars dir (override for testing)")
     parser.add_argument("--dry-run", action="store_true",
-                        help="with --place: validate only, change nothing")
+                        help="with --place/--assign-stash: validate "
+                             "only, change nothing")
     args = parser.parse_args()
 
     did = str(args.discord_id).strip()
     print(f"Player: {did} {args.username or ''}".rstrip())
+
+    if args.assign_stash:
+        return _assign_stash(did, args)
 
     if not args.place:
         features, has_photo, photo_path, fresh = asyncio.run(
@@ -286,11 +447,11 @@ def main():
     os.makedirs(args.assets_dir, exist_ok=True)
     shutil.copyfile(args.place, dest)
     print(f"\nPlaced: {dest} ({size} bytes)")
-    changed = _registry_edit(CARDS_PY, did)
+    changed = _registry_edit(args.cards_py, did)
     print(f"Registered in src/cards.py AVATAR_PORTRAITS: "
           f"{'added' if changed else 'already present'}")
-    if os.path.exists(MIRROR_CARDS_PY):
-        shutil.copyfile(CARDS_PY, MIRROR_CARDS_PY)
+    if os.path.exists(args.mirror_cards_py):
+        shutil.copyfile(args.cards_py, args.mirror_cards_py)
         print("Mirrored cards.py to golf-tournament-bot (byte-identical).")
     else:
         print("NOTE: golf-tournament-bot mirror not found — copy "

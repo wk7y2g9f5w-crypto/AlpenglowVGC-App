@@ -48,7 +48,7 @@ RARITY_LABELS = {
 # makes a card unique — traits alone are not guaranteed unique.
 CAP_COLOURS = ("navy", "black", "teal", "green", "red", "white",
                "royal", "gold")
-CAP_STYLES = ("backwards", "forwards")
+CAP_STYLES = ("backwards", "forwards", "none")
 JERSEY_COLOURS = ("black", "navy", "teal", "green", "red", "white",
                   "royal", "grey")
 FACIAL_HAIR = ("goatee", "mustache", "full beard", "clean shaven")
@@ -258,8 +258,8 @@ def avatar_traits(discord_id) -> dict:
 # looking like the same person (Cayden, 2026-12-09: HASKE23's first
 # portrait was "way too close to Josh"). Nothing here may default to
 # Josh's own face: the prompt must read every feature from the set.
-HAIR_STYLES = ("swept up", "side part", "curly", "flat", "spiky", "long",
-               "bald", "buzz cut", "afro", "mohawk", "ponytail")
+HAIR_STYLES = ("swept up", "side part", "curly", "flat", "spiky",
+               "bald", "buzz cut", "afro", "mohawk")
 HAIR_COLOURS = ("black", "dark brown", "brown", "blond", "ginger",
                 "red", "grey", "white")
 EYE_COLOURS = ("brown", "blue", "green", "hazel", "grey")
