@@ -358,6 +358,7 @@ def is_valid_avatar_features(features) -> bool:
 # the card JSON and the app shows it instead of the placeholder.
 AVATAR_PORTRAITS = frozenset({
     "636300639814549513",  # Alumec — Josh (v2 portrait, no jersey number)
+    "634406291439091743",
 })
 
 
