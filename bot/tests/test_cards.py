@@ -72,11 +72,14 @@ class TestCardsPure(unittest.TestCase):
         # Random at mint (Cayden, 2026-12-09): exact keys, values in
         # their pools, valid per the validator — and NOT the seeded
         # traits (no 'hair' key there, so a traits dict is invalid
-        # as a feature set).
+        # as a feature set). Every visible feature is randomized
+        # (hair style AND colour, eyes, eyebrows, ears, nose) so no
+        # two portraits come out looking like the same person.
         features = cards.random_avatar_features()
         self.assertTrue(cards.is_valid_avatar_features(features))
         self.assertEqual(set(features), {
-            "hair", "cap_colour", "cap_style", "jersey_colour",
+            "hair", "hair_colour", "eyes", "eye_colour", "eyebrows",
+            "ears", "nose", "cap_colour", "cap_style", "jersey_colour",
             "facial_hair", "expression", "background", "pose"})
         self.assertFalse(cards.is_valid_avatar_features(
             cards.avatar_traits("636300639814549513")))
@@ -84,6 +87,28 @@ class TestCardsPure(unittest.TestCase):
         self.assertFalse(cards.is_valid_avatar_features(None))
         bad = dict(features, cap_colour="purple")
         self.assertFalse(cards.is_valid_avatar_features(bad))
+        # Two independent rolls look like different people.
+        other = cards.random_avatar_features()
+        differing = sum(
+            features[k] != other[k] for k in features)
+        self.assertGreaterEqual(differing, 3)
+
+    def test_fill_avatar_features_upgrades_old_sets(self):
+        # Cards minted before hair colour / eyes / ears existed carry
+        # the old 8-key set: fill keeps their rolled keys (a blue cap
+        # stays blue) and randomly fills only the missing ones.
+        old = {"hair": "curly", "cap_colour": "red",
+               "cap_style": "forwards", "jersey_colour": "teal",
+               "facial_hair": "clean shaven", "expression": "grin",
+               "background": "golf course", "pose": "arms crossed"}
+        filled = cards.fill_avatar_features(old)
+        self.assertTrue(cards.is_valid_avatar_features(filled))
+        for key, value in old.items():
+            self.assertEqual(filled[key], value)
+        # An invalid stored value gets re-rolled, not kept.
+        bad = dict(old, cap_colour="purple")
+        self.assertNotEqual(
+            cards.fill_avatar_features(bad)["cap_colour"], "purple")
 
     def test_rarity_ladder(self):
         f = cards.rarity_for_finishes

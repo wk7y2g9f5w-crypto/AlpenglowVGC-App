@@ -54,8 +54,11 @@ Step 2 — place the generated portrait:
 
 Rules the prompt enforces (do not soften these):
 - Head is ALWAYS a dimpled golf-ball head, Josh style: chunky,
-  dimpled, no neck, dark swept-up hair (or the random hair), darker
-  goatee to a point past the chin, mustache kept. Never a human head.
+  dimpled, no neck. Never a human head. The hair, eyes, eyebrows,
+  ears, nose and facial hair come ONLY from the stored random set
+  (or the card photo) — never Josh's own swept-up dark hair, goatee
+  or mustache unless the set says so. No two portraits may look like
+  the same person (Cayden, 2026-12-09).
 - NO number anywhere on the jersey (Cayden, 2026-12-09) — plain
   jersey in the trait colour.
 - No text, no letters, no logos anywhere in the image.
@@ -111,16 +114,23 @@ def portrait_prompt(features, has_photo):
         "Likeness: the attached card photo — use the person's hair, "
         "facial hair and expression from the photo as the likeness. "
         if has_photo else
-        f"Features (chosen at random at mint time): "
-        f"{features['hair']} hair, {features['facial_hair']}, "
+        f"Features (chosen at random at mint time — this is a DIFFERENT "
+        f"person from the reference mascot, not a copy of him): "
+        f"{features['hair_colour']} {features['hair']} hair, "
+        f"{features['eyes']} {features['eye_colour']} eyes, "
+        f"{features['eyebrows']} eyebrows, {features['ears']} ears, "
+        f"{features['nose']} nose, {features['facial_hair']}, "
         f"{features['expression']} expression. "
     )
     return (
         "Josh-style GGA trading-card portrait, square head-and-shoulders "
         "shot. THE HEAD IS ALWAYS A DIMPLED GOLF-BALL HEAD, Josh style: "
-        "chunky, dimpled white golf-ball head, no neck, dark swept-up "
-        "hair, darker goatee to a point past the chin, mustache kept. "
-        "Never a normal human head. "
+        "chunky, dimpled white golf-ball head, no neck. Never a normal "
+        "human head. The hair, eyes, eyebrows, ears, nose and facial "
+        "hair come ONLY from the features above (or the photo) — do NOT "
+        "copy the reference mascot's swept-up dark hair, goatee or "
+        "mustache unless the features say so; this portrait must look "
+        "like a visibly different person from the reference. "
         f"{likeness}"
         f"Cap: {features['cap_colour']} cap, worn {features['cap_style']}. "
         f"Jersey: plain {features['jersey_colour']} jersey with NO "
@@ -201,9 +211,15 @@ async def _card_source(db_path, discord_id):
             photo = None
     features = (card or {}).get("avatar_features") or {}
     fresh = False
-    if not cards.is_valid_avatar_features(features):
+    if not features:
         features = cards.random_avatar_features()
         fresh = True
+    elif not cards.is_valid_avatar_features(features):
+        # Old-version stored set (e.g. the 8-key set from before hair
+        # colour / eyes / ears existed): keep the keys it already has
+        # and randomly fill only the missing ones — never throw the
+        # whole stored look away for a fresh roll.
+        features = cards.fill_avatar_features(features)
     photo_path = None
     if photo is not None:
         ext = PHOTO_EXT.get(photo.get("content_type"), "jpg")

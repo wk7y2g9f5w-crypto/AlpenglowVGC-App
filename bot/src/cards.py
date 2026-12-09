@@ -253,7 +253,20 @@ def avatar_traits(discord_id) -> dict:
 # seeded from the Discord id and not from any real trait. The head is
 # ALWAYS a dimpled golf-ball head, Josh style, whatever the features
 # are (see generate_avatar_portrait.py — that rule is never optional).
-HAIR_STYLES = ("swept up", "side part", "curly", "flat", "spiky", "long")
+# Every visible feature is randomized — hair style AND colour, eyes,
+# eyebrows, ears, nose, facial hair — so no two portraits come out
+# looking like the same person (Cayden, 2026-12-09: HASKE23's first
+# portrait was "way too close to Josh"). Nothing here may default to
+# Josh's own face: the prompt must read every feature from the set.
+HAIR_STYLES = ("swept up", "side part", "curly", "flat", "spiky", "long",
+               "bald", "buzz cut", "afro", "mohawk", "ponytail")
+HAIR_COLOURS = ("black", "dark brown", "brown", "blond", "ginger",
+                "red", "grey", "white")
+EYE_COLOURS = ("brown", "blue", "green", "hazel", "grey")
+EYE_SHAPES = ("round", "wide", "narrow")
+EYEBROWS = ("thick", "thin", "arched", "straight", "bushy")
+EARS = ("small", "sticking out", "covered by hair")
+NOSES = ("small", "round", "pointed")
 
 
 def random_avatar_features() -> dict:
@@ -266,6 +279,12 @@ def random_avatar_features() -> dict:
     rng = random.SystemRandom()
     return {
         "hair": rng.choice(HAIR_STYLES),
+        "hair_colour": rng.choice(HAIR_COLOURS),
+        "eyes": rng.choice(EYE_SHAPES),
+        "eye_colour": rng.choice(EYE_COLOURS),
+        "eyebrows": rng.choice(EYEBROWS),
+        "ears": rng.choice(EARS),
+        "nose": rng.choice(NOSES),
         "cap_colour": rng.choice(CAP_COLOURS),
         "cap_style": rng.choice(CAP_STYLES),
         "jersey_colour": rng.choice(JERSEY_COLOURS),
@@ -276,14 +295,15 @@ def random_avatar_features() -> dict:
     }
 
 
-def is_valid_avatar_features(features) -> bool:
-    """True when a feature set has exactly the known keys, each value
-    in its pool. Used by the portrait-generation script to reject a
-    hand-edited or stale set before it reaches the prompt."""
-    if not isinstance(features, dict):
-        return False
-    pools = {
+def _avatar_feature_pools() -> dict:
+    return {
         "hair": HAIR_STYLES,
+        "hair_colour": HAIR_COLOURS,
+        "eyes": EYE_SHAPES,
+        "eye_colour": EYE_COLOURS,
+        "eyebrows": EYEBROWS,
+        "ears": EARS,
+        "nose": NOSES,
         "cap_colour": CAP_COLOURS,
         "cap_style": CAP_STYLES,
         "jersey_colour": JERSEY_COLOURS,
@@ -292,6 +312,35 @@ def is_valid_avatar_features(features) -> bool:
         "background": BACKGROUNDS,
         "pose": POSES,
     }
+
+
+def fill_avatar_features(features) -> dict:
+    """Upgrade a stored feature set to the current keys.
+
+    Cards minted before hair colour / eyes / eyebrows / ears / nose
+    existed carry the old 8-key set. Keep every key they already have
+    (their portrait must stay consistent with what was rolled at mint
+    — e.g. a blue cap stays blue) and randomly fill only the missing
+    or invalid keys. The result always passes
+    is_valid_avatar_features(). A fresh full roll is only for players
+    with no stored set at all.
+    """
+    pools = _avatar_feature_pools()
+    rng = random.SystemRandom()
+    stored = features if isinstance(features, dict) else {}
+    return {
+        k: stored[k] if stored.get(k) in pool else rng.choice(pool)
+        for k, pool in pools.items()
+    }
+
+
+def is_valid_avatar_features(features) -> bool:
+    """True when a feature set has exactly the known keys, each value
+    in its pool. Used by the portrait-generation script to reject a
+    hand-edited or stale set before it reaches the prompt."""
+    if not isinstance(features, dict):
+        return False
+    pools = _avatar_feature_pools()
     return set(features) == set(pools) and all(
         features[k] in pools[k] for k in pools)
 
