@@ -3,12 +3,13 @@
 Verified September 2026 from Golf+ sources; extended December 2026 with
 the GGA ProTour Regular Season 2 courses (Muirfield Village, Spyglass
 Hill, Buffalo Ridge, Fields Ranch West, Omni La Costa North, Te Arai
-South, Royal Portrush Valley Links, and the Golf+ original Cliffs).
+South, Royal Portrush Valley Links, and the Golf+ original Cliffs) and
+with the GGAccessible Season 2 courses (Pinehurst No. 10, Fazio Canyon,
+Tobacco Road, TPC River Highlands, Bellerive Country Club, Royal Dornoch).
 Golf+ adds courses regularly, so extend COURSES freely — the
 autocomplete picks up new entries automatically. Free-text course names
 are still accepted everywhere; this list only powers the suggestions.
 """
-
 COURSES = [
     "Valhalla Golf Club",
     "Wolf Creek Golf Club",
@@ -41,9 +42,16 @@ COURSES = [
     "Te Arai South",
     "Royal Portrush Valley Links",
     # Golf+ fictional original "Cliffs" — Cayden lifted the licensed-only
-    # ruling 2026-12-08 so it could join the schedule. No COURSE_PARS
-    # entry yet (back-9 pars unpublished; see below).
+    # ruling 2026-12-08 so it could join the schedule. Pars from Cayden's
+    # in-game scorecard (see COURSE_PARS below).
     "Cliffs",
+    # Added 2026-12-10 for the GGAccessible Season 2 schedule.
+    "Pinehurst No. 10",
+    "Fazio Canyon",
+    "Tobacco Road",
+    "TPC River Highlands",
+    "Bellerive Country Club",
+    "Royal Dornoch",
 ]
 
 
@@ -180,6 +188,47 @@ COURSE_PARS = {
     # Front 9 corroborated by Golf+ Tour pages; the back 9 was unpublished
     # anywhere until Cayden sent the in-game scorecard.
     "Cliffs": [4, 5, 4, 3, 4, 4, 4, 3, 4, 4, 4, 4, 3, 5, 3, 4, 5, 4],
+
+    # Added 2026-12-10 for the GGAccessible Season 2 schedule.
+    # Source: https://www.pinehurst.com/golf/courses/no-10/ (total par 70,
+    # Blue tees; corroborated by golfcore.org, mulliganist.com, tfd.golf)
+    # Note: No. 10 is the Tom Doak course opened 2024 — not Pinehurst No. 2.
+    "Pinehurst No. 10": [4, 3, 5, 4, 4, 4, 3, 4, 4, 5, 3, 5, 4, 3, 4, 4, 3, 4],
+
+    # Source: Golf+ in-game scorecard (golfplusvr.com "Fazio Canyons Daily
+    # Tournament": front 9 [4, 4, 3, 4, 5, 4, 5, 3, 4] = 36, total par 72;
+    # full row corroborated by the Barton Creek scorecard at
+    # bestapproach.com/scorecards/BARY_faziocanyon — par 3s on 3/8/11/17,
+    # par 5s on 5/7/14/18, matching the PGA Tour's published distribution)
+    # Note: the course is Fazio Canyons at Omni Barton Creek Resort, Austin
+    # (Tom Fazio, 1999); Golf+ lists it as "Fazio Canyons" (plural) — the
+    # GGA schedule calls it "Fazio Canyon".
+    "Fazio Canyon": [4, 4, 3, 4, 5, 4, 5, 3, 4, 4, 3, 4, 4, 5, 4, 4, 3, 5],
+
+    # Source: https://www.golfcore.org/courses/tobacco-road-golf-club/
+    # (total par 71; corroborated by mulliganist.com — the club's own
+    # published hole guide — zommagolf.com and golfcoursegeek.com)
+    "Tobacco Road": [5, 4, 3, 5, 4, 3, 4, 3, 4, 4, 5, 4, 5, 3, 4, 4, 3, 4],
+
+    # Source: https://golftracker.ai/courses/connecticut/cromwell/tpc-river-highlands
+    # (total par 70; corroborated by allsquaregolf.com, golfcoursegeek.com,
+    # otisgolf.com)
+    "TPC River Highlands": [4, 4, 4, 4, 3, 5, 4, 3, 4, 4, 3, 4, 5, 4, 4, 3, 4, 4],
+
+    # Source: Golf+ in-game scorecard (golfplusvr.com "Bellerive Daily
+    # Tournament" and VR BMW Championship pages: front 9
+    # [4, 4, 3, 5, 4, 3, 4, 5, 4] = 36, total par 72; full row corroborated
+    # by the GolfPass scorecard)
+    # Note: the PGA Tour championship setup plays holes 4 and 10 as par 4
+    # (total par 70) — Golf+ and the standard member card are par 72,
+    # which is used here (same reasoning as Valhalla / Pinehurst No. 2).
+    "Bellerive Country Club": [4, 4, 3, 5, 4, 3, 4, 5, 4, 5, 4, 4, 3, 4, 4, 3, 5, 4],
+
+    # Source: https://royaldornoch.com/championship-course-2/ (total par 70,
+    # Championship Course; corroborated by golfpass.com, thegrint.com,
+    # hiddenscotland.com)
+    # Note: the ladies' card is par 76 — not used.
+    "Royal Dornoch": [4, 3, 4, 4, 4, 3, 4, 4, 5, 3, 4, 5, 3, 4, 4, 4, 4, 4],
 }
 
 

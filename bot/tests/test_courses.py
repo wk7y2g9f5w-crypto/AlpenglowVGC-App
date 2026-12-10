@@ -21,7 +21,8 @@ class TestCourseChoices(unittest.TestCase):
         got = course_choices("TPC")
         names = [n for n, _ in got]
         self.assertEqual(
-            names, ["TPC Sawgrass", "TPC Scottsdale", "TPC Southwind"]
+            names, ["TPC Sawgrass", "TPC Scottsdale", "TPC Southwind",
+                    "TPC River Highlands"]
         )
 
     def test_partial_word_matches(self):
