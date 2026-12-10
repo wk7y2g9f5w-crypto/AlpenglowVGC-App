@@ -168,5 +168,68 @@ class TestVerifyUsername(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ranks["handicap"], -5.9)
 
 
+class TestFetchProfileImageUrl(unittest.IsolatedAsyncioTestCase):
+    """profileImageUrl (Cayden, 2026-12-09): the player's Golf+ avatar
+    photo, used as the likeness reference for their portrait. Exact
+    match only; the URL is signed/expiring — the caller downloads +
+    stores a copy, never hotlinks it."""
+
+    AVATAR_URL = ("https://scontent-ord5-2.oculuscdn.com/v/t64.5771-25/"
+                  "908839740_1843806830287403_2481990230962627606_n.png")
+
+    def _search(self, users):
+        return session_for({"users": users})
+
+    async def test_exact_match_with_avatar(self):
+        session = self._search([
+            {"userId": 1694338, "username": "Alumach",
+             "discriminator": "4923"},
+            {"userId": 1341525, "username": "Alumec",
+             "discriminator": "8204",
+             "profileImageUrl": self.AVATAR_URL},
+        ])
+        url = await golfplus.fetch_profile_image_url(session, "Alumec")
+        self.assertEqual(url, self.AVATAR_URL)
+
+    async def test_exact_match_without_avatar_is_none(self):
+        session = self._search([
+            {"userId": 1341525, "username": "Alumec",
+             "discriminator": "8204"},
+        ])
+        url = await golfplus.fetch_profile_image_url(session, "Alumec")
+        self.assertIsNone(url)
+
+    async def test_no_exact_match_is_none(self):
+        # A prefix match on someone else's avatar is not this player.
+        session = self._search([
+            {"userId": 1694338, "username": "Alumach",
+             "discriminator": "4923",
+             "profileImageUrl": self.AVATAR_URL},
+        ])
+        url = await golfplus.fetch_profile_image_url(session, "Alumec")
+        self.assertIsNone(url)
+
+    async def test_ambiguous_is_none(self):
+        session = self._search([
+            {"userId": 1, "username": "Alumec",
+             "profileImageUrl": self.AVATAR_URL},
+            {"userId": 2, "username": "Alumec",
+             "profileImageUrl": self.AVATAR_URL},
+        ])
+        url = await golfplus.fetch_profile_image_url(session, "Alumec")
+        self.assertIsNone(url)
+
+    async def test_search_failure_is_none(self):
+        session = session_for(aiohttp.ClientError("boom"))
+        url = await golfplus.fetch_profile_image_url(session, "Alumec")
+        self.assertIsNone(url)
+
+    async def test_empty_name_is_none(self):
+        session = self._search([])
+        url = await golfplus.fetch_profile_image_url(session, "   ")
+        self.assertIsNone(url)
+        self.assertEqual(session.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

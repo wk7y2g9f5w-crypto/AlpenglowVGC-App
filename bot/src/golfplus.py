@@ -103,6 +103,29 @@ async def search_users(session, name: str) -> list[dict]:
     return users
 
 
+async def fetch_profile_image_url(session, name: str) -> str | None:
+    """profileImageUrl for a Golf+ username, or None.
+
+    Same search endpoint verify_username uses; exact-match only.
+    Returns None when Golf+ is unreachable, the name has no exact
+    match, more than one player shares it, or the player has no
+    profile image. The URL is signed/expiring (Oculus CDN) — the
+    caller must download + store a copy, never hotlink it.
+    """
+    clean = (name or "").strip()
+    if not clean:
+        return None
+    try:
+        users = await search_users(session, clean)
+    except GolfPlusError:
+        return None
+    matches = exact_matches(users, clean)
+    if len(matches) != 1:
+        return None
+    url = matches[0].get("profileImageUrl")
+    return url if isinstance(url, str) and url.strip() else None
+
+
 async def fetch_pro_handicap(session, user_id) -> float | None:
     """Pro handicap for a Golf+ userId, or None when the field is absent."""
     data = await _get_json(

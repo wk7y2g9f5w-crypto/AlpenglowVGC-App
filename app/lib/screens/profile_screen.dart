@@ -241,9 +241,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// shown on the card — the card always shows the generated dimpled
   /// golf-ball-head portrait — and it can be removed at any time, in
   /// which case the portrait falls back to the random features stored
-  /// on the card.
+  /// on the card. The reference can be a photo the player takes, or
+  /// their Golf+ avatar photo (pulled from their verified Golf+
+  /// account — that is what makes it "of them"). One reference per
+  /// player; picking one replaces the other.
   Widget _buildCardPhotoSection(TradingCard card) {
+    final source = card.avatarSource;
     final hasPhoto = card.hasCardPhoto;
+    final isGolfplus = source == 'golfplus';
     return Card(
       margin: EdgeInsets.zero,
       child: Padding(
@@ -261,23 +266,31 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           TextStyle(fontWeight: FontWeight.bold)),
                 ),
                 if (hasPhoto)
-                  const Chip(
-                    label: Text('Photo on file'),
+                  Chip(
+                    label: Text(isGolfplus
+                        ? 'Golf+ avatar on file'
+                        : 'Photo on file'),
                     visualDensity: VisualDensity.compact,
                   ),
               ],
             ),
             const SizedBox(height: 4),
             Text(
-              hasPhoto
-                  ? 'Your photo is on file as the likeness reference for '
-                      'your card portrait. It is never shown on the card '
-                      '— the card always shows a dimpled golf-ball-head '
-                      'portrait.'
-                  : 'Take a photo and your card portrait can look like '
-                      'you (as a dimpled golf-ball head, Josh style). '
-                      'Skip it and your portrait uses random features '
-                      'instead. The photo is never shown on the card.',
+              isGolfplus
+                  ? 'Your Golf+ avatar is on file as the likeness '
+                      'reference for your card portrait. It is never '
+                      'shown on the card — the card always shows a '
+                      'dimpled golf-ball-head portrait.'
+                  : hasPhoto
+                      ? 'Your photo is on file as the likeness reference for '
+                          'your card portrait. It is never shown on the card '
+                          '— the card always shows a dimpled golf-ball-head '
+                          'portrait.'
+                      : 'Take a photo and your card portrait can look like '
+                          'you (as a dimpled golf-ball head, Josh style), '
+                          'or use your Golf+ avatar instead. Skip it and '
+                          'your portrait uses random features instead. '
+                          'The photo is never shown on the card.',
               style: const TextStyle(color: Colors.grey),
             ),
             const SizedBox(height: 8),
@@ -290,7 +303,20 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   label: Text(
                       hasPhoto ? 'Replace photo' : 'Take card photo'),
                 ),
-                if (hasPhoto)
+                if (!isGolfplus)
+                  OutlinedButton.icon(
+                    onPressed: _photoBusy ? null : _useGolfplusAvatar,
+                    icon: const Icon(Icons.sports_esports_outlined,
+                        size: 18),
+                    label: const Text('Use my Golf+ avatar'),
+                  ),
+                if (isGolfplus)
+                  OutlinedButton.icon(
+                    onPressed: _photoBusy ? null : _removeGolfplusAvatar,
+                    icon: const Icon(Icons.delete_outline, size: 18),
+                    label: const Text('Remove Golf+ avatar'),
+                  ),
+                if (hasPhoto && !isGolfplus)
                   OutlinedButton.icon(
                     onPressed: _photoBusy ? null : _removeCardPhoto,
                     icon: const Icon(Icons.delete_outline, size: 18),
@@ -302,6 +328,50 @@ class _ProfileScreenState extends State<ProfileScreen> {
         ),
       ),
     );
+  }
+
+  Future<void> _useGolfplusAvatar() async {
+    if (_photoBusy) return;
+    setState(() => _photoBusy = true);
+    try {
+      await _api.useGolfplusAvatar();
+      if (!mounted) return;
+      showSnack(context,
+          'Golf+ avatar saved — it will be used as the likeness for '
+          'your portrait.');
+      await _loadCard();
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
+    } catch (e) {
+      if (mounted) {
+        showSnack(context, 'Couldn\'t use your Golf+ avatar: $e',
+            error: true);
+      }
+    } finally {
+      if (mounted) setState(() => _photoBusy = false);
+    }
+  }
+
+  Future<void> _removeGolfplusAvatar() async {
+    if (_photoBusy) return;
+    setState(() => _photoBusy = true);
+    try {
+      await _api.removeGolfplusAvatar();
+      if (!mounted) return;
+      showSnack(context,
+          'Golf+ avatar removed — your portrait will use the random '
+          'features on your card.');
+      await _loadCard();
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
+    } catch (e) {
+      if (mounted) {
+        showSnack(context, 'Couldn\'t remove the Golf+ avatar: $e',
+            error: true);
+      }
+    } finally {
+      if (mounted) setState(() => _photoBusy = false);
+    }
   }
 
   Future<void> _pickCardPhoto() async {

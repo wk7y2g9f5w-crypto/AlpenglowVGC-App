@@ -272,4 +272,54 @@ void main() {
     expect(partial.avatarFeatures, isNull);
     expect(partial.hasCardPhoto, isFalse);
   });
+
+  test('avatar_source tracks where the likeness reference came from',
+      () {
+    // Golf+ avatar reference (Cayden, 2026-12-09).
+    final golfplus = TradingCard.fromJson({
+      'golfplus_username': 'Alumec',
+      'discord_id': '636300639814549513',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0001',
+      'rarity': 'common',
+      'has_card_photo': true,
+      'avatar_source': 'golfplus',
+    });
+    expect(golfplus.hasCardPhoto, isTrue);
+    expect(golfplus.avatarSource, 'golfplus');
+
+    // Uploaded photo.
+    final upload = TradingCard.fromJson({
+      'golfplus_username': 'Bob',
+      'discord_id': '999',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0009',
+      'rarity': 'common',
+      'has_card_photo': true,
+      'avatar_source': 'upload',
+    });
+    expect(upload.avatarSource, 'upload');
+
+    // No reference on file, and older payloads without the field:
+    // null, never a crash.
+    final none = TradingCard.fromJson({
+      'golfplus_username': 'Bob',
+      'discord_id': '999',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0010',
+      'rarity': 'common',
+      'has_card_photo': false,
+    });
+    expect(none.avatarSource, isNull);
+    final blank = TradingCard.fromJson({
+      'golfplus_username': 'Bob',
+      'discord_id': '999',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0011',
+      'rarity': 'common',
+      'has_card_photo': true,
+      'avatar_source': '  ',
+    });
+    expect(blank.avatarSource, isNull);
+  });
 }

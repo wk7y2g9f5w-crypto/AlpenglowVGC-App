@@ -326,6 +326,52 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await db.delete_card_photo(
             self.db_path, GUILD, "111"))
 
+    async def test_card_photo_source_golfplus_replaces_upload(self):
+        # One likeness reference per player; latest choice wins, and
+        # the card JSON reports which source is on file.
+        png = bytes.fromhex(
+            "89504e470d0a1a0a0000000d494844520000000100000001080200"
+            "0000907753de0000000c4944415478da6360000000020001e221"
+            "bc330000000049454e44ae426082")
+        card, _ = await db.mint_player_card(
+            self.db_path, GUILD, "111", "Alice")
+        self.assertIsNone(card["avatar_source"])
+        await db.save_card_photo(
+            self.db_path, GUILD, "111", png, "image/png")
+        self.assertEqual(
+            await db.get_card_photo_source(self.db_path, GUILD, "111"),
+            "upload")
+        got = await db.get_player_card(self.db_path, GUILD, "111")
+        self.assertTrue(got["has_card_photo"])
+        self.assertEqual(got["avatar_source"], "upload")
+        # Choosing the Golf+ avatar replaces the upload.
+        await db.save_card_photo(
+            self.db_path, GUILD, "111", png, "image/png",
+            source="golfplus")
+        got = await db.get_card_photo(self.db_path, GUILD, "111")
+        self.assertEqual(got["source"], "golfplus")
+        fetched = await db.get_player_card(self.db_path, GUILD, "111")
+        self.assertTrue(fetched["has_card_photo"])
+        self.assertEqual(fetched["avatar_source"], "golfplus")
+        # Source-filtered delete only removes a matching source: an
+        # upload delete leaves the Golf+ reference alone.
+        self.assertFalse(await db.delete_card_photo(
+            self.db_path, GUILD, "111", source="upload"))
+        self.assertTrue(await db.has_card_photo(
+            self.db_path, GUILD, "111"))
+        self.assertTrue(await db.delete_card_photo(
+            self.db_path, GUILD, "111", source="golfplus"))
+        self.assertIsNone(await db.get_card_photo_source(
+            self.db_path, GUILD, "111"))
+        self.assertIsNone(
+            (await db.get_player_card(self.db_path, GUILD, "111"))
+            ["avatar_source"])
+        # Unknown sources are rejected, never stored.
+        with self.assertRaises(ValueError):
+            await db.save_card_photo(
+                self.db_path, GUILD, "111", png, "image/png",
+                source="mystery")
+
     async def test_mint_stores_stats_and_featured(self):
         stats = cards.parse_pro_stats(RANKS_PAYLOAD)
         featured = {"course": "The Cliffs", "score": 58, "to_par": -13,

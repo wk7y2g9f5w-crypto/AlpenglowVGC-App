@@ -91,7 +91,8 @@ class CardsApiTestCase(ApiTestCase):
         # Random features are stored at mint (never re-rolled) and no
         # card photo is on file yet.
         self.assertEqual(set(card["avatar_features"]), {
-            "hair", "cap_colour", "cap_style", "jersey_colour",
+            "hair", "hair_colour", "eyes", "eye_colour", "eyebrows",
+            "ears", "nose", "cap_colour", "cap_style", "jersey_colour",
             "facial_hair", "expression", "background", "pose"})
         self.assertFalse(card["has_card_photo"])
         self.assertEqual(card["stats"]["best_round"],
@@ -175,6 +176,131 @@ class CardsApiTestCase(ApiTestCase):
         r = self._photo(data=big)
         self.assertEqual(r.status_code, 413, r.text)
         self.assertEqual(r.json()["code"], "photo_too_large")
+
+    # -- Golf+ avatar (likeness reference, never shown) --------------
+    AVATAR_URL = ("https://scontent-ord5-2.oculuscdn.com/v/t64.5771-25/"
+                  "avatar.png")
+
+    def _fake_golfplus_avatar(self, url=None, download=None):
+        orig_url = main.fetch_golfplus_profile_image_url
+        orig_dl = main.download_golfplus_avatar
+
+        async def fake_url(username):
+            return url
+
+        async def fake_dl(u):
+            return download
+
+        main.fetch_golfplus_profile_image_url = fake_url
+        main.download_golfplus_avatar = fake_dl
+        self.addCleanup(setattr, main,
+                        "fetch_golfplus_profile_image_url", orig_url)
+        self.addCleanup(setattr, main,
+                        "download_golfplus_avatar", orig_dl)
+
+    def _golfplus_avatar(self, uid="123"):
+        return self.client.post(
+            "/api/players/me/card/golfplus-avatar",
+            headers=self.h(uid))
+
+    def test_golfplus_avatar_use_success(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._fake_golfplus_avatar(
+            url=self.AVATAR_URL, download=(self.PHOTO_PNG, "image/png"))
+        r = self._golfplus_avatar()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["stored"])
+        self.assertTrue(r.json()["has_card_photo"])
+        self.assertEqual(r.json()["avatar_source"], "golfplus")
+        self.assertEqual(r.json()["bytes"], len(self.PHOTO_PNG))
+        card = self.client.get("/api/players/me/card",
+                               headers=self.h("123")).json()["card"]
+        self.assertTrue(card["has_card_photo"])
+        self.assertEqual(card["avatar_source"], "golfplus")
+        self.assertNotIn("photo", card)
+
+    def test_golfplus_avatar_requires_gate_profile(self):
+        self._fake_golfplus_avatar(
+            url=self.AVATAR_URL, download=(self.PHOTO_PNG, "image/png"))
+        r = self._golfplus_avatar()
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "no_gate_profile")
+
+    def test_golfplus_avatar_missing_when_golfplus_has_none(self):
+        self._seed_profile()
+        self._fake_golfplus_avatar(url=None)
+        r = self._golfplus_avatar()
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "golfplus_avatar_missing")
+
+    def test_golfplus_avatar_download_failure(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._fake_golfplus_avatar(url=self.AVATAR_URL, download=None)
+        r = self._golfplus_avatar()
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertEqual(r.json()["code"],
+                         "golfplus_avatar_download_failed")
+        # Nothing stored: the card is still without a reference.
+        card = self.client.get("/api/players/me/card",
+                               headers=self.h("123")).json()["card"]
+        self.assertFalse(card["has_card_photo"])
+        self.assertIsNone(card["avatar_source"])
+
+    def test_golfplus_avatar_delete_only_when_golfplus(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._fake_golfplus_avatar(
+            url=self.AVATAR_URL, download=(self.PHOTO_PNG, "image/png"))
+        self.assertEqual(self._golfplus_avatar().status_code, 200)
+        d = self.client.delete(
+            "/api/players/me/card/golfplus-avatar",
+            headers=self.h("123"))
+        self.assertEqual(d.status_code, 200, d.text)
+        self.assertTrue(d.json()["deleted"])
+        card = self.client.get("/api/players/me/card",
+                               headers=self.h("123")).json()["card"]
+        self.assertFalse(card["has_card_photo"])
+        self.assertIsNone(card["avatar_source"])
+        d2 = self.client.delete(
+            "/api/players/me/card/golfplus-avatar",
+            headers=self.h("123"))
+        self.assertEqual(d2.status_code, 404, d2.text)
+        self.assertEqual(d2.json()["code"], "golfplus_avatar_missing")
+        # An uploaded photo is NOT removed by the Golf+ delete.
+        self.assertEqual(self._photo().status_code, 200)
+        d3 = self.client.delete(
+            "/api/players/me/card/golfplus-avatar",
+            headers=self.h("123"))
+        self.assertEqual(d3.status_code, 404, d3.text)
+        card2 = self.client.get("/api/players/me/card",
+                                headers=self.h("123")).json()["card"]
+        self.assertTrue(card2["has_card_photo"])
+        self.assertEqual(card2["avatar_source"], "upload")
+
+    def test_golfplus_avatar_replaces_upload_and_vice_versa(self):
+        # One likeness reference per player; latest choice wins.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self.assertEqual(self._photo().status_code, 200)
+        card = self.client.get("/api/players/me/card",
+                               headers=self.h("123")).json()["card"]
+        self.assertEqual(card["avatar_source"], "upload")
+        self._fake_golfplus_avatar(
+            url=self.AVATAR_URL, download=(self.PHOTO_PNG, "image/png"))
+        self.assertEqual(self._golfplus_avatar().status_code, 200)
+        card2 = self.client.get("/api/players/me/card",
+                                headers=self.h("123")).json()["card"]
+        self.assertEqual(card2["avatar_source"], "golfplus")
+        self.assertEqual(self._photo().status_code, 200)
+        card3 = self.client.get("/api/players/me/card",
+                                headers=self.h("123")).json()["card"]
+        self.assertEqual(card3["avatar_source"], "upload")
 
     def test_mint_serials_sequence(self):
         self._seed_profile("123", "Alumec")

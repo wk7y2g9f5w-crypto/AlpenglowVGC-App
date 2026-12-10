@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 import datetime as _dt
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
@@ -1835,6 +1836,75 @@ async def fetch_golfplus_pro_stats(user_id: int) -> dict | None:
             return resp.json()
     except (httpx.HTTPError, httpx.InvalidURL, ValueError):
         return None
+
+
+async def fetch_golfplus_profile_image_url(golf_username: str
+                                           ) -> str | None:
+    """profileImageUrl for a Golf+ username, or None.
+
+    Same search endpoint the gate uses; exact-match only. None when
+    Golf+ is unreachable, the name has no exact match, or the player
+    has no profile image. The URL is signed/expiring (Oculus CDN) —
+    the caller downloads + stores a copy, never hotlinks it. Single
+    function so unit tests can monkeypatch it.
+    """
+    clean = (golf_username or "").strip()
+    if not clean:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                f"{GOLFPLUS_API_BASE}/users/search-by-gp-username"
+                f"?startsWith={quote(clean, safe='')}",
+                headers={"User-Agent": "AlpenglowVGC-gate/1.0"},
+            )
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+        return None
+    users = data.get("users") if isinstance(data, dict) else None
+    if not isinstance(users, list):
+        return None
+    needle = clean.lower()
+    matches = [u for u in users
+               if isinstance(u, dict)
+               and str(u.get("username", "")).lower() == needle]
+    if len(matches) != 1:
+        return None
+    url = matches[0].get("profileImageUrl")
+    return url if isinstance(url, str) and url.strip() else None
+
+
+async def download_golfplus_avatar(url: str
+                                   ) -> tuple[bytes, str] | None:
+    """Download a Golf+ avatar image: (bytes, content_type), or None.
+
+    Server-side download with a timeout and the same 5 MB cap as an
+    uploaded card photo. The image kind comes from the bytes
+    (magic-byte sniff), never from a header or the URL. None on any
+    transport failure, a non-200 status, an over-cap body, or bytes
+    that are not a JPEG / PNG / WebP image.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            async with client.stream(
+                    "GET", url,
+                    headers={"User-Agent": "AlpenglowVGC-gate/1.0"},
+            ) as resp:
+                if resp.status_code != 200:
+                    return None
+                data = b""
+                async for chunk in resp.aiter_bytes():
+                    data += chunk
+                    if len(data) > MAX_CARD_PHOTO_BYTES:
+                        return None
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+        return None
+    content_type = _sniff_card_photo_bytes(data)
+    if content_type is None:
+        return None
+    return data, content_type
 
 
 async def _refresh_card_rarities(guild_id, discord_ids) -> None:
@@ -6838,18 +6908,28 @@ CARD_PHOTO_TYPES = {
 }
 
 
+def _sniff_card_photo_bytes(data: bytes) -> str | None:
+    """Image kind from the bytes alone (magic-byte sniff), or None.
+
+    The content type comes from what the bytes are, never from a
+    header or a URL — a Golf+ CDN download is sniffed this way.
+    """
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
 def _sniff_card_photo(data: bytes, content_type: str) -> str | None:
     """Magic-byte check: returns the matching image kind, or None
     when the bytes are not that kind of image."""
-    if content_type == "image/jpeg" and data[:3] == b"\xff\xd8\xff":
-        return "jpeg"
-    if content_type == "image/png" and data[:8] == (
-            b"\x89PNG\r\n\x1a\n"):
-        return "png"
-    if (content_type == "image/webp" and data[:4] == b"RIFF"
-            and data[8:12] == b"WEBP"):
-        return "webp"
-    return None
+    kind = _sniff_card_photo_bytes(data)
+    if kind is None or CARD_PHOTO_TYPES.get(content_type) != kind[6:]:
+        return None
+    return kind
 
 
 @app.post("/api/players/me/card/photo")
@@ -6904,6 +6984,68 @@ async def delete_my_card_photo(user: CurrentUser) -> dict:
     deleted = await db.delete_card_photo(DB_PATH, GUILD_ID,
                                          user["discord_id"])
     return {"deleted": deleted, "has_card_photo": False}
+
+
+@app.post("/api/players/me/card/golfplus-avatar")
+async def use_my_golfplus_avatar(user: CurrentUser) -> dict:
+    """Use the caller's Golf+ avatar photo as the likeness reference.
+
+    Requires a verified gate profile. Pulls profileImageUrl from the
+    player's own verified Golf+ account — that is what makes it "of
+    them" (Cayden, 2026-12-09) — downloads it server-side and stores
+    a copy with source='golfplus'. The CDN URL is signed/expiring
+    and is never hotlinked or stored. Replaces an uploaded photo:
+    one likeness reference per player, latest choice wins. The
+    avatar image itself is never shown on the card.
+    """
+    profile = await db.get_gate_profile(DB_PATH, GUILD_ID,
+                                        user["discord_id"])
+    if profile is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "no_gate_profile",
+                    "message": "Verify your Golf+ account in Discord "
+                               "first."},
+        )
+    url = await fetch_golfplus_profile_image_url(
+        profile["golf_username"])
+    if url is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "golfplus_avatar_missing",
+                    "message": "Golf+ has no avatar photo for that "
+                               "username."},
+        )
+    downloaded = await download_golfplus_avatar(url)
+    if downloaded is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "golfplus_avatar_download_failed",
+                    "message": "Could not download a valid avatar "
+                               "image from Golf+ — try again shortly."},
+        )
+    data, content_type = downloaded
+    await db.save_card_photo(DB_PATH, GUILD_ID, user["discord_id"],
+                             data, content_type, source="golfplus")
+    return {"stored": True, "has_card_photo": True,
+            "avatar_source": "golfplus",
+            "content_type": content_type, "bytes": len(data)}
+
+
+@app.delete("/api/players/me/card/golfplus-avatar")
+async def remove_my_golfplus_avatar(user: CurrentUser) -> dict:
+    """Remove the Golf+ avatar reference — only when that is what is
+    on file. An uploaded photo is left untouched (404)."""
+    deleted = await db.delete_card_photo(DB_PATH, GUILD_ID,
+                                         user["discord_id"],
+                                         source="golfplus")
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "golfplus_avatar_missing",
+                    "message": "No Golf+ avatar on file."},
+        )
+    return {"deleted": True, "has_card_photo": False}
 
 
 def _pct(num: int, den: int) -> float | None:

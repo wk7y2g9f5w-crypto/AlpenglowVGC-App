@@ -658,12 +658,19 @@ CREATE INDEX IF NOT EXISTS idx_player_cards_player
 -- the card (the card always shows the generated dimpled golf-ball
 -- head) and is never served by any GET endpoint — it exists only so
 -- the portrait generator can see it. One photo per player per guild;
--- re-uploading replaces it.
+-- re-uploading replaces it. `source` is 'upload' (the player took a
+-- photo) or 'golfplus' (their Golf+ avatar photo, pulled from their
+-- verified Golf+ account — that is what makes it "of them", Cayden
+-- 2026-12-09); setting one source replaces the other, latest choice
+-- wins. The Golf+ CDN URL is signed/expiring, so only the
+-- downloaded copy is stored — the URL itself is never kept.
 CREATE TABLE IF NOT EXISTS card_photos(
   guild_id TEXT NOT NULL,
   discord_id TEXT NOT NULL,
   photo BLOB NOT NULL,
   content_type TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'upload'
+    CHECK(source IN ('upload', 'golfplus')),
   uploaded_at TEXT NOT NULL,
   PRIMARY KEY (guild_id, discord_id)
 );
@@ -893,6 +900,16 @@ async def _migrate(db_path: str) -> None:
             await con.execute(
                 "ALTER TABLE player_cards ADD COLUMN"
                 " avatar_features_json TEXT NOT NULL DEFAULT '{}'")
+            await con.commit()
+        # Trading cards (Cayden, 2026-12-09): card_photos.source
+        # ('upload' | 'golfplus') records where the likeness
+        # reference came from. Pre-existing rows are uploads.
+        cur = await con.execute("PRAGMA table_info(card_photos)")
+        cp_cols = [r[1] for r in await cur.fetchall()]
+        if "source" not in cp_cols:
+            await con.execute(
+                "ALTER TABLE card_photos ADD COLUMN"
+                " source TEXT NOT NULL DEFAULT 'upload'")
             await con.commit()
         # Gate-status board (Cayden 2026-12-02): first_verified_at never
         # moves on re-verify, so "new signups" measures from first signup.
@@ -1901,6 +1918,13 @@ def card_to_json(row: dict | None) -> dict | None:
         row["avatar_traits"] = {}
     if row.get("avatar_features") is None:
         row["avatar_features"] = {}
+    # Where the likeness reference on file came from: 'upload' (the
+    # player took a photo), 'golfplus' (their Golf+ avatar photo), or
+    # None (no reference on file). Callers that know the photo state
+    # (get_player_card and friends) put it on the row before calling
+    # this; anything else reports None. The photo itself is never in
+    # the JSON.
+    row.setdefault("avatar_source", None)
     # Bundled generated portrait, when one exists for this player
     # (cards.AVATAR_PORTRAITS). None -> the app shows the trait-drawn
     # placeholder. Alumec's portrait is Josh (see cards.py).
@@ -1921,24 +1945,31 @@ async def has_card_photo(db_path, guild_id, discord_id: str) -> bool:
 
 
 async def save_card_photo(db_path, guild_id, discord_id: str,
-                          photo: bytes, content_type: str) -> None:
+                          photo: bytes, content_type: str,
+                          source: str = "upload") -> None:
     """Store (or replace) one player's card photo. One photo per
-    player per guild; re-uploading replaces the previous one."""
+    player per guild; re-uploading replaces the previous one — and
+    setting one source replaces the other (latest choice wins)."""
+    if source not in ("upload", "golfplus"):
+        raise ValueError(f"unknown card photo source: {source!r}")
     await _execute(
         db_path,
         "INSERT INTO card_photos"
-        " (guild_id, discord_id, photo, content_type, uploaded_at)"
-        " VALUES (?,?,?,?,?)"
+        " (guild_id, discord_id, photo, content_type, source,"
+        " uploaded_at)"
+        " VALUES (?,?,?,?,?,?)"
         " ON CONFLICT(guild_id, discord_id) DO UPDATE SET"
         " photo=excluded.photo, content_type=excluded.content_type,"
-        " uploaded_at=excluded.uploaded_at",
-        (str(guild_id), discord_id, photo, content_type, utcnow_iso()),
+        " source=excluded.source, uploaded_at=excluded.uploaded_at",
+        (str(guild_id), discord_id, photo, content_type, source,
+         utcnow_iso()),
     )
 
 
 async def get_card_photo(db_path, guild_id,
                          discord_id: str) -> dict | None:
-    """One player's stored card photo (bytes + content_type), or None.
+    """One player's stored card photo (bytes + content_type + source),
+    or None.
 
     Internal only — for the portrait-generation script, which exports
     the photo as the likeness reference. There is NO API GET endpoint
@@ -1946,20 +1977,49 @@ async def get_card_photo(db_path, guild_id,
     """
     return await _fetchone(
         db_path,
-        "SELECT photo, content_type FROM card_photos"
+        "SELECT photo, content_type, source FROM card_photos"
         " WHERE guild_id = ? AND discord_id = ?",
         (str(guild_id), discord_id),
     )
 
 
-async def delete_card_photo(db_path, guild_id,
-                            discord_id: str) -> bool:
-    """Remove one player's card photo (opt-out). True when one existed."""
-    _, rowcount = await _execute(
+async def get_card_photo_source(db_path, guild_id,
+                                discord_id: str) -> str | None:
+    """'upload' | 'golfplus' for the likeness reference on file, or
+    None when there is none."""
+    row = await _fetchone(
         db_path,
-        "DELETE FROM card_photos WHERE guild_id = ? AND discord_id = ?",
+        "SELECT source FROM card_photos"
+        " WHERE guild_id = ? AND discord_id = ?",
         (str(guild_id), discord_id),
     )
+    if row is None:
+        return None
+    source = row.get("source")
+    return source if source in ("upload", "golfplus") else None
+
+
+async def delete_card_photo(db_path, guild_id,
+                            discord_id: str,
+                            source: str | None = None) -> bool:
+    """Remove one player's card photo (opt-out). True when one
+    existed. With `source` set, only a photo of that source is
+    removed — deleting a Golf+ avatar reference must not remove an
+    uploaded photo (and vice versa)."""
+    if source is None:
+        _, rowcount = await _execute(
+            db_path,
+            "DELETE FROM card_photos"
+            " WHERE guild_id = ? AND discord_id = ?",
+            (str(guild_id), discord_id),
+        )
+    else:
+        _, rowcount = await _execute(
+            db_path,
+            "DELETE FROM card_photos"
+            " WHERE guild_id = ? AND discord_id = ? AND source = ?",
+            (str(guild_id), discord_id, source),
+        )
     return rowcount > 0
 
 
@@ -1976,6 +2036,8 @@ async def get_player_card(db_path, guild_id, discord_id: str,
     if card is not None:
         card["has_card_photo"] = await has_card_photo(
             db_path, guild_id, discord_id)
+        card["avatar_source"] = await get_card_photo_source(
+            db_path, guild_id, discord_id)
     return card
 
 
@@ -1991,8 +2053,10 @@ async def get_player_cards(db_path, guild_id,
     )
     cards_out = [card_to_json(r) for r in rows]
     has_photo = await has_card_photo(db_path, guild_id, discord_id)
+    source = await get_card_photo_source(db_path, guild_id, discord_id)
     for card in cards_out:
         card["has_card_photo"] = has_photo
+        card["avatar_source"] = source
     return cards_out
 
 
@@ -2015,6 +2079,8 @@ async def get_card_by_serial(db_path, serial: str) -> dict | None:
     ))
     if card is not None:
         card["has_card_photo"] = await has_card_photo(
+            db_path, card["guild_id"], card["discord_id"])
+        card["avatar_source"] = await get_card_photo_source(
             db_path, card["guild_id"], card["discord_id"])
     return card
 

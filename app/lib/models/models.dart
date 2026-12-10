@@ -1832,6 +1832,13 @@ class TradingCard {
   /// reference only — the photo itself is never shown on the card).
   final bool hasCardPhoto;
 
+  /// Where the likeness reference on file came from: 'upload' (the
+  /// player took a photo) or 'golfplus' (their Golf+ avatar photo,
+  /// pulled from their verified Golf+ account — that is what makes
+  /// it "of them", Cayden 2026-12-09). Null when no reference is on
+  /// file. The reference itself is never shown on the card.
+  final String? avatarSource;
+
   /// Bundled generated portrait asset (e.g.
   /// `assets/avatars/636300639814549513.webp`), or null when the
   /// player has no portrait yet — then the card shows the
@@ -1856,6 +1863,7 @@ class TradingCard {
     this.avatarAsset,
     this.avatarFeatures,
     this.hasCardPhoto = false,
+    this.avatarSource,
   });
 
   factory TradingCard.fromJson(Map<String, dynamic> j) {
@@ -1890,6 +1898,10 @@ class TradingCard {
           ? AvatarTraits.fromJson(featuresRaw)
           : null,
       hasCardPhoto: j['has_card_photo'] == true,
+      avatarSource:
+          (j['avatar_source'] as String?)?.trim().isNotEmpty == true
+              ? (j['avatar_source'] as String).trim()
+              : null,
     );
   }
 

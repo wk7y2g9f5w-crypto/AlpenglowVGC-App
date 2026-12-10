@@ -30,11 +30,14 @@ Step 1 — print the exact prompt for a player:
     python3 generate_avatar_portrait.py <discord_id> [--db <path>]
 
     Reads the player's card from the DB (default: the local bot DB)
-    and prints the stored random feature set, or — when a card photo
-    is on file — exports it as <discord_id>-card-photo.<ext> in the
-    current directory and tells you to attach it as the likeness
-    reference. The prompt to use is printed in full, with the two
-    reference images to attach:
+    and prints the stored random feature set, or — when a likeness
+    reference is on file — exports it in the current directory and
+    tells you to attach it as the likeness reference: an uploaded
+    photo as <discord_id>-card-photo.<ext>, a Golf+ avatar reference
+    (source 'golfplus' — the player's own Golf+ avatar photo,
+    pulled from their verified Golf+ account) as
+    <discord_id>-golfplus-avatar.<ext>. The prompt to use is printed
+    in full, with the two reference images to attach:
       * ~/workspace/goals/gga-team-league-format/files/avatar-head-josh-v2.png
         (the Josh head reference — the head is ALWAYS this)
       * ~/workspace/golf-companion-app/app/assets/avatars/636300639814549513.webp
@@ -125,30 +128,46 @@ DEFAULT_STASH_DIR = os.path.expanduser(
     "avatar-stash")
 
 
-def portrait_prompt(features, has_photo):
+def portrait_prompt(features, has_photo, likeness_kind="photo"):
     """Exact image-generation prompt for one player's portrait.
 
     ``features`` is the stored random set (or the photo-derived
-    likeness, described the same way); ``has_photo`` says a card
-    photo is attached as the likeness reference.
+    likeness, described the same way); ``has_photo`` says a likeness
+    reference is attached. ``likeness_kind`` is 'photo' (an uploaded
+    card photo) or 'golfplus' (the player's own Golf+ avatar photo) —
+    the prompt names the source so the generator reads the right
+    likeness. Defaults to 'photo': existing callers are unchanged.
     """
     hair_desc = (
         "bald head, no hair"
         if features["hair"] == "bald"
         else f"{features['hair_colour']} {features['hair']} hair"
     )
-    likeness = (
-        "Likeness: the attached card photo — use the person's hair, "
-        "facial hair and expression from the photo as the likeness. "
-        if has_photo else
-        f"Features (chosen at random at mint time — this is a DIFFERENT "
-        f"person from the reference mascot, not a copy of him): "
-        f"{hair_desc}, "
-        f"{features['eyes']} {features['eye_colour']} eyes, "
-        f"{features['eyebrows']} eyebrows, {features['ears']} ears, "
-        f"{features['nose']} nose, {features['facial_hair']}, "
-        f"{features['expression']} expression. "
-    )
+    if has_photo and likeness_kind == "golfplus":
+        likeness = (
+            "Likeness: the attached Golf+ avatar image — use the "
+            "avatar's hair, facial hair and expression from the "
+            "image as the likeness. (This is the player's own Golf+ "
+            "avatar, pulled from their verified Golf+ account.) "
+        )
+    elif has_photo:
+        likeness = (
+            "Likeness: the attached card photo — use the person's "
+            "hair, facial hair and expression from the photo as the "
+            "likeness. "
+        )
+    else:
+        likeness = (
+            f"Features (chosen at random at mint time — this is a "
+            f"DIFFERENT person from the reference mascot, not a "
+            f"copy of him): "
+            f"{hair_desc}, "
+            f"{features['eyes']} {features['eye_colour']} eyes, "
+            f"{features['eyebrows']} eyebrows, {features['ears']} "
+            f"ears, {features['nose']} nose, "
+            f"{features['facial_hair']}, "
+            f"{features['expression']} expression. "
+        )
     cap = (
         "No cap — bare head, hair fully visible. "
         if features["cap_style"] == "none"
@@ -216,9 +235,12 @@ def _validate_portrait(path):
 
 
 async def _card_source(db_path, discord_id):
-    """Stored random features + card-photo presence for one player.
+    """Stored random features + likeness-reference presence for one
+    player.
 
-    Returns (features, has_photo, photo_path_or_None). A missing or
+    Returns (features, has_photo, photo_path_or_None, fresh, source).
+    ``source`` is 'upload' (a card photo the player took),
+    'golfplus' (their Golf+ avatar photo), or None. A missing or
     empty stored set rolls a FRESH random set — callers must not use
     that fresh roll for a player who already has a card (their stored
     set is the truth); it is only for pre-mint players.
@@ -254,13 +276,17 @@ async def _card_source(db_path, discord_id):
         # whole stored look away for a fresh roll.
         features = cards.fill_avatar_features(features)
     photo_path = None
+    source = None
     if photo is not None:
+        source = photo.get("source") or "upload"
         ext = PHOTO_EXT.get(photo.get("content_type"), "jpg")
+        stem = ("golfplus-avatar" if source == "golfplus"
+                else "card-photo")
         photo_path = os.path.join(
-            os.getcwd(), f"{discord_id}-card-photo.{ext}")
+            os.getcwd(), f"{discord_id}-{stem}.{ext}")
         with open(photo_path, "wb") as f:
             f.write(photo["photo"])
-    return features, photo is not None, photo_path, fresh
+    return features, photo is not None, photo_path, fresh, source
 
 
 def _load_stash_registry(stash_dir):
@@ -412,9 +438,13 @@ def main():
         return _assign_stash(did, args)
 
     if not args.place:
-        features, has_photo, photo_path, fresh = asyncio.run(
+        features, has_photo, photo_path, fresh, source = asyncio.run(
             _card_source(args.db, did))
-        print(f"Card photo on file: {'yes' if has_photo else 'no'}")
+        if has_photo:
+            print(f"Likeness reference on file: "
+                  f"{'Golf+ avatar' if source == 'golfplus' else 'card photo'}")
+        else:
+            print("Likeness reference on file: no")
         if photo_path:
             print(f"Likeness reference exported to: {photo_path} "
                   f"(attach it to the generation call)")
@@ -428,9 +458,12 @@ def main():
         print(f"Reference head: {JOSH_HEAD_REFERENCE}")
         print(f"Style anchor: {STYLE_ANCHOR}")
         print()
+        ref_note = (" + the Golf+ avatar image" if source == "golfplus"
+                    else " + the card photo" if has_photo else "")
         print("Prompt (attach the Josh head reference + style anchor"
-              + (" + the card photo" if has_photo else "") + "):")
-        print(portrait_prompt(features, has_photo))
+              + ref_note + "):")
+        print(portrait_prompt(features, has_photo,
+                              likeness_kind=source or "photo"))
         print()
         print("Step 2, once the portrait is generated:")
         print(f"  python3 generate_avatar_portrait.py {did} "

@@ -739,6 +739,26 @@ class ApiClient {
     await _delete('/api/players/me/card/photo');
   }
 
+  /// Use the caller's Golf+ avatar photo as the likeness reference
+  /// (POST /api/players/me/card/golfplus-avatar).
+  ///
+  /// Pulls profileImageUrl from the player's own verified Golf+
+  /// account — that is what makes it "of them" (Cayden, 2026-12-09)
+  /// — and stores a downloaded copy. Replaces an uploaded photo:
+  /// one likeness reference per player, latest choice wins. The
+  /// avatar image is NEVER shown on the card.
+  Future<Map<String, dynamic>> useGolfplusAvatar() async {
+    final body = await _post('/api/players/me/card/golfplus-avatar');
+    return (body as Map<String, dynamic>? ?? {});
+  }
+
+  /// Remove the Golf+ avatar reference (DELETE
+  /// /api/players/me/card/golfplus-avatar). Only removes it when
+  /// that is what is on file — an uploaded photo is left untouched.
+  Future<void> removeGolfplusAvatar() async {
+    await _delete('/api/players/me/card/golfplus-avatar');
+  }
+
   /// Multipart variant of [_send]: same 401-renew-once behaviour,
   /// adapted for [http.MultipartRequest] (which answers with a
   /// StreamedResponse instead of a Response).
