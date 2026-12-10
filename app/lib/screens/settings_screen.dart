@@ -502,13 +502,13 @@ class _CardPrivacyToggleState extends State<_CardPrivacyToggle> {
   }
 }
 
-/// Crew-only portrait queue (Cayden, 2026-12-09): players with a
-/// likeness on file but no generated portrait yet — mostly players
-/// who uploaded a photo before portrait automation deployed, when
-/// no generation trigger existed for them. "Generate all" processes
-/// the whole queue at once, oldest first, one at a time in the
-/// background; portraits appear on cards as they finish. Public so
-/// widget tests can drive it; the parent gates it on isCrew, so
+/// Crew-only portrait queue (Cayden, 2026-12-09; retry-only since
+/// 2026-12-10): players with a likeness on file but no generated
+/// portrait yet. New likenesses auto-run on capture, so this
+/// normally holds only failed / skipped items — "Retry failed"
+/// re-runs them, oldest first, one at a time in the background;
+/// portraits appear on cards as they finish. Public so widget
+/// tests can drive it; the parent gates it on isCrew, so
 /// non-crew never see it.
 class PortraitQueueSection extends StatefulWidget {
   final ApiClient api;
@@ -634,7 +634,7 @@ class _PortraitQueueSectionState extends State<PortraitQueueSection> {
           if (queue.isNotEmpty) ...[
             Text(
               '${queue.length} portrait${queue.length == 1 ? '' : 's'} '
-              'waiting',
+              'to retry',
               style: const TextStyle(color: Colors.grey),
             ),
             const SizedBox(height: 4),
@@ -656,8 +656,8 @@ class _PortraitQueueSectionState extends State<PortraitQueueSection> {
                       width: 18,
                       height: 18,
                       child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Icon(Icons.auto_fix_high),
-              label: const Text('Generate all'),
+                  : const Icon(Icons.refresh),
+              label: const Text('Retry failed'),
             ),
           ],
           if (blocked.isNotEmpty) ...[

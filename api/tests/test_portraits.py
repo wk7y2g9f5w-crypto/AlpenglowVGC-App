@@ -232,6 +232,34 @@ class PortraitsApiTestCase(ApiTestCase):
         return self.client.post("/api/players/me/card/mint",
                                 headers=self.h(uid))
 
+    # -- mint by username (in-app, no Discord verification) --------
+    GOLF_USER = {"userId": 1341525, "username": "Alumec",
+                 "discriminator": "8204"}
+
+    def _fake_member(self, value=True):
+        orig = main.fetch_guild_member
+
+        async def fake(discord_id):
+            return value
+
+        main.fetch_guild_member = fake
+        self.addCleanup(setattr, main, "fetch_guild_member", orig)
+
+    def _fake_golfplus_user(self, user):
+        orig = main.fetch_golfplus_user
+
+        async def fake(username):
+            return user
+
+        main.fetch_golfplus_user = fake
+        self.addCleanup(setattr, main, "fetch_golfplus_user", orig)
+
+    def _mint_by_username(self, uid="123", username="Alumec"):
+        return self.client.post(
+            "/api/players/me/card/mint-by-username",
+            headers=self.h(uid),
+            json={"golfplus_username": username})
+
     def _minted(self, uid="123"):
         self._seed_profile(uid)
         self._fake_stats(RANKS_PAYLOAD)
@@ -305,22 +333,116 @@ class PortraitsApiTestCase(ApiTestCase):
         self.assertEqual(card["portrait_status"], "pending")
         self.assertIsNone(card["avatar_url"])
 
-    def test_golfplus_avatar_queues_without_scheduling(self):
-        # Golf+ likenesses wait in the crew queue (Cayden,
-        # 2026-12-09 -- the queue is the review gate): the endpoint
-        # stores + marks pending but NEVER schedules a generation.
+    def test_golfplus_avatar_schedules_generation_immediately(self):
+        # Auto-run (Cayden, 2026-12-10): a Golf+ likeness generates
+        # in the background exactly like an uploaded photo — no crew
+        # step, no Generate-all tap, no review gate.
         self._minted("123")
         self._fake_golfplus_avatar()
         r = self._golfplus_avatar("123")
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["avatar_source"], "golfplus")
         self.assertEqual(r.json()["portrait_status"], "pending")
-        self.assertEqual(self.scheduled, [])
+        self.assertEqual(self.scheduled, [("123", False)])
         self.assertEqual(self._portrait_status("123"), "pending")
+        self._set_fake_key()
+        self._fake_generate()
+        self.assertEqual(self._run_worker("123"), "ready")
+        card = self._card("123")
+        self.assertEqual(card["portrait_status"], "ready")
+        self.assertEqual(card["avatar_url"],
+                         "/api/players/123/card/portrait")
+
+    def test_mint_with_golfplus_avatar_auto_generates(self):
+        # Mint downloads the Golf+ avatar AND schedules its
+        # generation — no crew step between mint and portrait.
+        self._seed_profile("123")
+        self._fake_stats(RANKS_PAYLOAD)
+        self._fake_golfplus_avatar()
+        r = self._mint("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.scheduled, [("123", False)])
+        self.assertEqual(self._portrait_status("123"), "pending")
+        self._set_fake_key()
+        self._fake_generate()
+        self.assertEqual(self._run_worker("123"), "ready")
+
+    def test_mint_by_username_with_golfplus_avatar_auto_generates(self):
+        # In-app mint (no Discord verification) does the same:
+        # Golf+ avatar downloaded at mint, generation scheduled.
+        self._fake_member(True)
+        self._fake_golfplus_user(dict(self.GOLF_USER))
+        self._fake_stats(RANKS_PAYLOAD)
+        self._fake_golfplus_avatar()
+        r = self._mint_by_username()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["created"])
+        self.assertEqual(self.scheduled, [("123", False)])
+        self.assertEqual(self._portrait_status("123"), "pending")
+        self._set_fake_key()
+        self._fake_generate()
+        self.assertEqual(self._run_worker("123"), "ready")
+
+    def test_card_read_triggers_pending_golfplus_generation(self):
+        # The gate bot stores the likeness + marks pending (it runs
+        # in another process and cannot schedule here): the first
+        # card read starts the generation — no crew tap, no refresh.
+        self._minted("123")
+        run(db.save_card_photo(self.db_path, GUILD, "123",
+                               self.PHOTO_PNG, "image/png",
+                               source="golfplus"))
+        run(db.mark_portrait_pending(self.db_path, GUILD, "123"))
+        self.assertEqual(self._portrait_status("123"), "pending")
+        self.scheduled.clear()
+        card = self._card("123")
+        self.assertEqual(card["portrait_status"], "pending")
+        self.assertEqual(self.scheduled, [("123", False)])
+
+    def test_golfplus_blocked_mint_never_schedules(self):
+        # A crew-blocked Golf+ avatar is never even stored at mint,
+        # so nothing schedules.
+        self._seed_profile("123")
+        self._fake_stats(RANKS_PAYLOAD)
+        self.assertEqual(self._mint("123").status_code, 200)
         self._crew(True)
-        self.assertEqual([q["discord_id"] for q in self._queue()],
-                         ["123"])
-        self.assertEqual(self._queue()[0]["source"], "golfplus")
+        self.assertEqual(self._block("123", True).status_code, 200)
+        self._fake_golfplus_avatar()
+        self.assertEqual(self._mint("123").status_code, 200)
+        self.assertEqual(self.scheduled, [])
+        self.assertFalse(run(db.has_card_photo(
+            self.db_path, GUILD, "123")))
+
+    def test_locked_golfplus_set_returns_429_and_never_schedules(self):
+        # Time-locked (4 successes used in the window): setting a
+        # Golf+ avatar is refused exactly like a photo upload, and
+        # nothing schedules.
+        self._minted("123")
+        self._set_fake_key()
+        self._fake_generate()
+        for _ in range(4):
+            self.assertEqual(self._photo().status_code, 200)
+            self.assertEqual(self._run_worker("123"), "ready")
+        self._fake_golfplus_avatar()
+        self.scheduled.clear()
+        r = self._golfplus_avatar("123")
+        self.assertEqual(r.status_code, 429, r.text)
+        self.assertEqual(r.json()["code"], "portrait_locked")
+        self.assertEqual(r.json()["reason"], "grace_regens_used")
+        self.assertEqual(self.scheduled, [])
+
+    def test_unblock_schedules_generation(self):
+        # Unblocking resumes auto-run: the likeness on file
+        # generates without a crew tap afterwards.
+        self._minted("123")
+        self._fake_golfplus_avatar()
+        self.assertEqual(self._golfplus_avatar("123").status_code, 200)
+        self.assertEqual(self.scheduled, [("123", False)])
+        self._crew(True)
+        self.assertEqual(self._block("123", True).status_code, 200)
+        self.scheduled.clear()
+        r = self._block("123", False)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.scheduled, [("123", False)])
 
     def test_upload_before_mint_then_mint_triggers_generation(self):
         # A likeness uploaded before the card exists (photo upload
@@ -789,6 +911,23 @@ class PortraitsApiTestCase(ApiTestCase):
                       "ball", prompt)
         self.assertIn("Do NOT copy the photo's skin", prompt)
         self.assertIn("Morph the head into a golf ball", prompt)
+        # Coloured-hair + cartoon ruling (Cayden, 2026-12-10 --
+        # BDOG420.2022: hair/beard must be coloured cartoon hair,
+        # never white ball material; style is chunky cartoon, not a
+        # realistic statue).
+        self.assertIn("bold cartoon hair in their feature colour",
+                      prompt)
+        self.assertIn("NEVER render hair, eyebrows, beard or "
+                      "mustache as white dimpled ball material",
+                      prompt)
+        self.assertIn("NOT a marble statue", prompt)
+        # A bald head still names the beard colour (stash-10: bald,
+        # dark brown goatee) so the generator colours the beard.
+        bald = dict(features)
+        bald.update({"hair": "bald", "hair_colour": "dark brown",
+                     "facial_hair": "goatee"})
+        self.assertIn("dark brown goatee",
+                      cards.portrait_prompt(bald, False))
         # Hands are fine (Cayden, 2026-12-09 23:17 MST): no ban on
         # hands, arms, or body parts below the head.
         self.assertNotIn("no hands", prompt.lower())
@@ -1222,6 +1361,10 @@ class PortraitsApiTestCase(ApiTestCase):
         self.assertEqual(r.json()["backfilled"], 1)
         self.assertEqual(r.json()["players"][0]["discord_id"], "123")
         self.assertEqual(r.json()["players"][0]["source"], "golfplus")
+        # Auto-run (Cayden, 2026-12-10): the backfill itself
+        # scheduled the generation — it did not wait for the batch
+        # loop or a crew tap.
+        self.assertEqual(self.scheduled, [("123", False)])
         self._wait_batch_done()
         self.assertEqual(self._portrait_status("123"), "ready")
 

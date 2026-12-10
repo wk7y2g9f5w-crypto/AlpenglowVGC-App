@@ -427,21 +427,41 @@ def portrait_prompt(features, has_photo, likeness_kind="photo"):
     the photo's human face -- skin tone, nose, lips, beard -- onto
     the ball): the ENTIRE head, face included, is white dimpled
     golf-ball surface. There is NO skin, NO flesh tone, NO realistic
-    human skin anywhere on the head or face. The eyes, eyebrows,
-    nose, lips, ears, beard and mustache are part of the golf ball
-    itself, formed from the same white dimpled material as the rest
-    of the head -- keep the person's key identifying features (face
-    shape, beard style and colour, eye shape, nose shape, smile)
-    but render them entirely in golf-ball white. Do NOT overlay the
-    photo's face onto the ball. Do NOT copy the photo's skin. Morph
-    the head into a golf ball. Hands are fine -- no ban on hands,
-    arms or the pose below the head.
+    human skin anywhere on the head or face. The eyes, nose, lips
+    and ears are part of the golf ball itself, formed from the same
+    white dimpled material as the rest of the head -- keep the
+    person's key identifying features (face shape, eye shape, nose
+    shape, smile) but render them entirely in golf-ball white.
+    Do NOT overlay the photo's face onto the ball. Do NOT copy the
+    photo's skin. Morph the head into a golf ball. Hands are fine --
+    no ban on hands, arms or the pose below the head.
+
+    COLOURED-HAIR + CARTOON RULE (Cayden, 2026-12-10 -- BDOG420.2022
+    GGA-S1-0005: the no-skin fix overcorrected and made hair/beard
+    ball-white, so portraits came out monochrome like a marble
+    statue): the HAIR, EYEBROWS, BEARD and MUSTACHE are HAIR, not
+    ball -- render them as bold cartoon hair in their feature colour
+    (ginger, dark brown, blond, grey, black, red -- exactly the
+    colour the features say), clearly coloured and clearly distinct
+    from the white ball. NEVER render hair, eyebrows, beard or
+    mustache as white dimpled ball material, and never wash the hair
+    out to white. Style is bold chunky 3D cartoon like the reference
+    mascot -- big expressive cartoon eyes, simplified rounded shapes,
+    clean bright colours, smooth cartoon shading. NOT a realistic
+    render, NOT a marble statue, NOT photorealistic.
     """
     hair_desc = (
         "bald head, no hair"
         if features["hair"] == "bald"
         else f"{features['hair_colour']} {features['hair']} hair"
     )
+    # A bald head drops the hair colour from the feature line, but a
+    # beard/mustache still carries that colour (e.g. stash-10: bald,
+    # dark brown goatee) -- name it with the facial hair so the
+    # generator colours the beard instead of guessing.
+    facial_hair_desc = features["facial_hair"]
+    if features["hair"] == "bald" and facial_hair_desc != "clean shaven":
+        facial_hair_desc = f"{features['hair_colour']} {facial_hair_desc}"
     if has_photo and likeness_kind == "golfplus":
         likeness = (
             "Likeness: the attached Golf+ avatar image — use the "
@@ -467,7 +487,7 @@ def portrait_prompt(features, has_photo, likeness_kind="photo"):
             f"{features['eyes']} {features['eye_colour']} eyes, "
             f"{features['eyebrows']} eyebrows, {features['ears']} "
             f"ears, {features['nose']} nose, "
-            f"{features['facial_hair']}, "
+            f"{facial_hair_desc}, "
             f"{features['expression']} expression. "
         )
     cap = (
@@ -477,18 +497,24 @@ def portrait_prompt(features, has_photo, likeness_kind="photo"):
         f"{features['cap_style']}. "
     )
     return (
-        "Josh-style GGA trading-card portrait, square head-and-shoulders "
+        "Bold chunky cartoon Josh-style GGA trading-card portrait, "
+        "square head-and-shoulders "
         "shot of a MALE golfer. THE HEAD IS ALWAYS A DIMPLED GOLF-BALL HEAD, Josh style: "
         "chunky, dimpled white golf-ball head, no neck. Never a normal "
         "human head. THE ENTIRE HEAD, FACE INCLUDED, IS WHITE DIMPLED "
         "GOLF-BALL SURFACE: no skin, no flesh tone, no realistic human "
-        "skin anywhere on the head or face. The eyes, eyebrows, nose, "
-        "lips, ears, beard and mustache are part of the golf ball "
+        "skin anywhere on the head or face. The eyes, nose, lips and "
+        "ears are part of the golf ball "
         "itself, formed from the same white dimpled material as the "
         "rest of the head — keep the person's key identifying "
-        "features (face shape, beard style and colour, eye shape, "
+        "features (face shape, eye shape, "
         "nose shape, smile) but render them entirely in golf-ball "
-        "white. Do NOT overlay the photo's face onto the ball. Do "
+        "white. The HAIR, EYEBROWS, BEARD and MUSTACHE are HAIR, not "
+        "ball: render them as bold cartoon hair in their feature "
+        "colour, clearly coloured and clearly distinct from the white "
+        "ball. NEVER render hair, eyebrows, beard or mustache as white "
+        "dimpled ball material, and never wash the hair out to white. "
+        "Do NOT overlay the photo's face onto the ball. Do "
         "NOT copy the photo's skin. Morph the head into a golf ball. "
         "The hair, eyes, eyebrows, ears, nose and facial "
         "hair come ONLY from the features above (or the photo) — do NOT "
@@ -501,9 +527,11 @@ def portrait_prompt(features, has_photo, likeness_kind="photo"):
         f"number, NO text, NO logo. "
         f"Background: {features['background']}. "
         f"Pose: {features['pose']}. "
-        "Same painterly stadium-light style and quality as the "
-        "reference portrait. No text, no letters, no numbers, no "
-        "logos anywhere."
+        "Bold chunky 3D cartoon style like the reference mascot — big "
+        "expressive cartoon eyes, simplified rounded shapes, clean "
+        "bright colours, smooth cartoon shading. NOT a realistic "
+        "render, NOT a marble statue, NOT photorealistic. No text, no "
+        "letters, no numbers, no logos anywhere."
     )
 
 

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
@@ -52,6 +54,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
   _CardState _cardState = _CardState.loading;
   bool _cardRefreshing = false;
 
+  /// Poll timer while a portrait is generating: re-fetches the card
+  /// every few seconds so the finished portrait appears without a
+  /// manual refresh (Cayden, 2026-12-10 — auto queue and run).
+  /// Only runs while portrait_status is 'pending'; null otherwise.
+  Timer? _portraitPoll;
+
   /// True while a card photo is being picked or uploaded.
   bool _photoBusy = false;
 
@@ -74,10 +82,40 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   @override
   void dispose() {
+    _stopPortraitPoll();
     _tzCtrl.dispose();
     _handleCtrl.dispose();
     _usernameCtrl.dispose();
     super.dispose();
+  }
+
+  /// Start polling the card while its portrait is 'pending', so a
+  /// background generation shows up on its own (Cayden, 2026-12-10
+  /// — no manual refresh). Silent: never shows a spinner, never
+  /// touches the card state on a failed tick. Stops the moment the
+  /// status leaves 'pending' (ready / failed / none).
+  void _maybeStartPortraitPoll() {
+    if (_card?.portraitPending != true || _portraitPoll != null) return;
+    _portraitPoll = Timer.periodic(const Duration(seconds: 5), (_) async {
+      if (!mounted) return;
+      try {
+        final card = await _api.getMyTradingCard();
+        if (!mounted) return;
+        if (card == null) {
+          _stopPortraitPoll();
+          return;
+        }
+        setState(() => _card = card);
+        if (!card.portraitPending) _stopPortraitPoll();
+      } catch (_) {
+        // Transient — keep polling; the next tick retries.
+      }
+    });
+  }
+
+  void _stopPortraitPoll() {
+    _portraitPoll?.cancel();
+    _portraitPoll = null;
   }
 
   Future<_ProfileData> _load() async {
@@ -121,6 +159,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// theirs immediately. Any failure degrades to an empty state —
   /// never a crash, never a blocked Profile screen.
   Future<void> _loadCard() async {
+    _stopPortraitPoll();
     setState(() => _cardState = _CardState.loading);
     try {
       final card =
@@ -130,6 +169,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
         _card = card;
         _cardState = _CardState.ready;
       });
+      _maybeStartPortraitPoll();
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -167,6 +207,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
         _card = card;
         _cardState = _CardState.ready;
       });
+      _maybeStartPortraitPoll();
       showSnack(context, 'Your trading card is ready.');
     } on ApiException catch (e) {
       if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
@@ -192,6 +233,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
         _card = card;
         _cardState = _CardState.ready;
       });
+      _maybeStartPortraitPoll();
       showSnack(context, 'Card refreshed.');
     } on ApiException catch (e) {
       if (!mounted) return;

@@ -2520,7 +2520,9 @@ async def void_generated_portrait(db_path, guild_id,
 
 async def list_portrait_queue(db_path, guild_id) -> list[dict]:
     """Players with a likeness on file but no ready generated
-    portrait — the crew portrait queue (2026-12-09).
+    portrait — the portrait status / retry queue (2026-12-09;
+    since 2026-12-10 new likenesses auto-run on capture, so this
+    normally holds only failed / skipped items).
 
     One row per player: discord_id, golfplus_username (from the
     card when minted, else the gate profile), source ('upload' |

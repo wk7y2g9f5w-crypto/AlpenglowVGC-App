@@ -1,5 +1,5 @@
 // Portrait-queue tests: queue-entry parsing and the crew-only
-// Settings section (count, names, "Generate all").
+// Settings section (count, names, "Retry failed").
 //
 // The section widget is public (PortraitQueueSection) so tests can
 // drive it with a fake ApiClient subclass — the real ApiClient hits
@@ -114,7 +114,7 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    testWidgets('shows count, names and Generate all', (tester) async {
+    testWidgets('shows count, names and Retry failed', (tester) async {
       final api = _FakeApiClient()
         ..queue = const [
           PortraitQueueEntry(
@@ -123,13 +123,13 @@ void main() {
         ];
       await pumpSection(tester, api);
       expect(find.text('Portrait queue'), findsOneWidget);
-      expect(find.textContaining('2 portraits waiting'), findsOneWidget);
+      expect(find.textContaining('2 portraits to retry'), findsOneWidget);
       expect(find.textContaining('G00DKN1GHT'), findsOneWidget);
       expect(find.textContaining('Haske23'), findsOneWidget);
-      expect(find.text('Generate all'), findsOneWidget);
+      expect(find.text('Retry failed'), findsOneWidget);
     });
 
-    testWidgets('Generate all reports the scheduled count', (tester) async {
+    testWidgets('Retry failed reports the scheduled count', (tester) async {
       final api = _FakeApiClient()
         ..queue = const [
           PortraitQueueEntry(
@@ -138,7 +138,7 @@ void main() {
         ]
         ..processResult = const {'scheduled': 2, 'players': []};
       await pumpSection(tester, api);
-      await tester.tap(find.text('Generate all'));
+      await tester.tap(find.text('Retry failed'));
       await tester.pumpAndSettle();
       expect(api.processCalls, 1);
       expect(find.textContaining('Generating 2 portraits'), findsOneWidget);
@@ -150,7 +150,7 @@ void main() {
       expect(
           find.text('No portraits waiting — everyone has one.'),
           findsOneWidget);
-      expect(find.text('Generate all'), findsNothing);
+      expect(find.text('Retry failed'), findsNothing);
     });
 
     testWidgets('load failure shows an error, not a spinner forever',
@@ -160,7 +160,7 @@ void main() {
       await pumpSection(tester, api);
       expect(find.text('Could not load the portrait queue.'),
           findsOneWidget);
-      expect(find.text('Generate all'), findsNothing);
+      expect(find.text('Retry failed'), findsNothing);
     });
 
     testWidgets('process failure shows an error snackbar', (tester) async {
@@ -171,7 +171,7 @@ void main() {
         ]
         ..processError = ApiException('boom', statusCode: 500);
       await pumpSection(tester, api);
-      await tester.tap(find.text('Generate all'));
+      await tester.tap(find.text('Retry failed'));
       await tester.pumpAndSettle();
       expect(api.processCalls, 1);
       expect(find.text('boom'), findsOneWidget);
@@ -224,13 +224,13 @@ void main() {
           findsOneWidget);
       expect(find.textContaining('LogoAvatar'), findsOneWidget);
       expect(find.text('Allow Golf+ portrait'), findsOneWidget);
-      expect(find.text('Generate all'), findsNothing);
+      expect(find.text('Retry failed'), findsNothing);
       await tester.tap(find.text('Allow Golf+ portrait'));
       await tester.pumpAndSettle();
       expect(api.blockCalls, [('111', false)]);
     });
 
-    testWidgets('Generate all mentions the skipped count',
+    testWidgets('Retry failed mentions the skipped count',
         (tester) async {
       final api = _FakeApiClient()
         ..queue = const [
@@ -245,7 +245,7 @@ void main() {
           ],
         };
       await pumpSection(tester, api);
-      await tester.tap(find.text('Generate all'));
+      await tester.tap(find.text('Retry failed'));
       await tester.pumpAndSettle();
       expect(find.textContaining('1 skipped'), findsOneWidget);
     });

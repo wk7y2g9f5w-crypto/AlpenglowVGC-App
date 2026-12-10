@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../models/models.dart';
@@ -32,6 +34,12 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
   bool _error = false;
   bool _actionBusy = false;
 
+  /// Poll timer while the player's portrait is generating:
+  /// re-fetches the card every few seconds so the finished portrait
+  /// appears without a manual refresh (Cayden, 2026-12-10 — auto
+  /// queue and run). Only runs while portrait_status is 'pending'.
+  Timer? _portraitPoll;
+
   /// Crew viewing someone else's card (never their own -- the own
   /// profile screen is where a player manages their portrait).
   bool get _isCrewViewingOther =>
@@ -45,7 +53,43 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
     _load();
   }
 
+  @override
+  void dispose() {
+    _stopPortraitPoll();
+    super.dispose();
+  }
+
+  /// Start polling the card while its portrait is 'pending', so a
+  /// background generation shows up on its own (Cayden, 2026-12-10
+  /// — no manual refresh). Silent: never shows a spinner, never
+  /// touches the card state on a failed tick. Stops the moment the
+  /// status leaves 'pending' (ready / failed / none).
+  void _maybeStartPortraitPoll() {
+    if (_card?.portraitPending != true || _portraitPoll != null) return;
+    _portraitPoll = Timer.periodic(const Duration(seconds: 5), (_) async {
+      if (!mounted) return;
+      try {
+        final card = await widget.api.getPlayerCard(widget.discordId);
+        if (!mounted) return;
+        if (card == null) {
+          _stopPortraitPoll();
+          return;
+        }
+        setState(() => _card = card);
+        if (!card.portraitPending) _stopPortraitPoll();
+      } catch (_) {
+        // Transient — keep polling; the next tick retries.
+      }
+    });
+  }
+
+  void _stopPortraitPoll() {
+    _portraitPoll?.cancel();
+    _portraitPoll = null;
+  }
+
   Future<void> _load() async {
+    _stopPortraitPoll();
     setState(() {
       _loading = true;
       _error = false;
@@ -64,6 +108,7 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
         _me = me;
         _loading = false;
       });
+      _maybeStartPortraitPoll();
     } catch (_) {
       if (!mounted) return;
       setState(() {

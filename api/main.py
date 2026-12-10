@@ -6858,6 +6858,14 @@ async def get_my_card(user: CurrentUser) -> dict:
         if claimed is not None:
             card = await db.get_player_card(
                 DB_PATH, GUILD_ID, user["discord_id"])
+    # Auto-run (Cayden, 2026-12-10): a likeness stored by the bot at
+    # gate verification (the bot runs in another process and cannot
+    # schedule here) starts generating on the first card read — no
+    # crew tap, no refresh. Only a 'pending' portrait triggers;
+    # ready / failed / none never re-schedule from a read, and the
+    # worker's own eligibility check still applies.
+    if card.get("portrait_status") == "pending":
+        await _trigger_portrait_generation(user["discord_id"])
     return {"card": cards.public_card_view(card, True)}
 
 
@@ -7025,6 +7033,12 @@ async def get_player_card_route(discord_id: str,
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "card_not_found"},
         )
+    # Auto-run (Cayden, 2026-12-10): same read-trigger as the own
+    # card — a 'pending' likeness (e.g. stored by the bot at gate
+    # verification) starts generating on the first read, whoever
+    # reads it. Ready / failed / none never re-schedule here.
+    if card.get("portrait_status") == "pending":
+        await _trigger_portrait_generation(target)
     sees_stats = True
     if target != user["discord_id"] and card.get("hide_stats"):
         crew = await fetch_crew_status(user["discord_id"])
@@ -7093,10 +7107,12 @@ async def set_card_featured_route(discord_id: str,
 @app.get("/api/cards/portrait-queue")
 async def list_portrait_queue(user: CrewUser) -> dict:
     """Crew: players with a likeness on file but no generated
-    portrait yet, oldest first -- the portrait work queue -- plus
+    portrait yet, oldest first -- the portrait status view -- plus
     the crew-blocked Golf+ avatars, so crew can review and
-    unblock them. Placed-portrait players never appear (nothing
-    to generate for them).
+    unblock them. New likenesses auto-run on capture (Cayden,
+    2026-12-10), so this is normally short: failed / skipped
+    items waiting on a manual retry. Placed-portrait players never
+    appear (nothing to generate for them).
 
     Defined BEFORE /api/cards/{serial} below: Starlette matches
     routes in registration order, and {serial} would otherwise
@@ -7111,11 +7127,12 @@ async def list_portrait_queue(user: CrewUser) -> dict:
 async def get_queue_golfplus_avatar(discord_id: str,
                                     user: CrewUser) -> Response:
     """Crew: the stored Golf+ avatar image for one queued player,
-    so crew can judge whether it is human-like before it
-    generates (Cayden, 2026-12-09 -- the queue is the review
-    gate). Only a source='golfplus' likeness is ever served: an
-    uploaded photo is NEVER served by any endpoint (404 for any
-    other source)."""
+    so crew can judge whether it is human-like — to void a bad
+    generated portrait, or to block / unblock the likeness
+    (Cayden, 2026-12-10 — the queue is no longer a pre-generation
+    review gate; likenesses auto-run on capture). Only a
+    source='golfplus' likeness is ever served: an uploaded photo
+    is NEVER served by any endpoint (404 for any other source)."""
     photo = await db.get_card_photo(DB_PATH, GUILD_ID, discord_id)
     if photo is None or (photo.get("source") or "") != "golfplus":
         raise HTTPException(
@@ -7161,27 +7178,29 @@ async def _run_portrait_batch(discord_ids: list[str]) -> None:
 
 @app.post("/api/cards/portrait-queue/process")
 async def process_portrait_queue(user: CrewUser) -> dict:
-    """Crew: generate every waiting portrait, oldest first, one at a
-    time, in the background -- the single action for the whole queue.
+    """Crew: retry the portraits that did not make themselves —
+    failed / skipped items and players minted before Golf+ auto-run
+    shipped (Cayden, 2026-12-10 — new likenesses auto-run on
+    capture, so this is a RETRY / backfill action, not the path
+    portraits normally get made).
 
-    Closes the pre-automation gap (Cayden, 2026-12-09): players who
-    uploaded a photo before the automation deployed never got a
-    generation trigger -- viewing a card is a pure read. It also
-    backfills players minted before the Golf+ auto-download shipped:
+    Backfills players minted before the Golf+ auto-download shipped:
     anyone with a Golf+ user id but no likeness on file gets their
-    Golf+ avatar fetched + queued (best effort, 20s budget -- a
-    slow Golf+ API must never stall the batch). Returns immediately
-    with the players scheduled plus the ones skipped by the
-    portrait rules (each with its reason + next-eligible date);
-    the generations run sequentially in the background task, so
-    the response never waits for OpenAI. A second tap while a
+    Golf+ avatar fetched + stored + generated at once (best effort,
+    20s budget — a slow Golf+ API must never stall the batch).
+    Then snapshots the queue oldest-first, skips players already
+    being generated, marks the rest `pending`, and runs them
+    SEQUENTIALLY in one background task, so the response never
+    waits for OpenAI. Returns immediately with the players
+    scheduled plus the ones skipped by the portrait rules (each
+    with its reason + next-eligible date). A second tap while a
     batch is running returns already_running with nothing scheduled.
     """
     global _portrait_batch_running
     if _portrait_batch_running:
         return {"scheduled": 0, "players": [], "skipped": [],
                 "backfilled": 0, "already_running": True}
-    backfilled = await _backfill_golfplus_likenesses()
+    backfilled, backfill_started = await _backfill_golfplus_likenesses()
     queue = await db.list_portrait_queue(DB_PATH, GUILD_ID)
     players: list[dict] = []
     skipped: list[dict] = []
@@ -7214,6 +7233,15 @@ async def process_portrait_queue(user: CrewUser) -> dict:
         players.append(q)
     for p in players:
         await db.mark_portrait_pending(DB_PATH, GUILD_ID, p["discord_id"])
+    # Backfilled likenesses were already scheduled by the backfill
+    # itself (auto-run): count them as scheduled so the response is
+    # honest even though the in-flight guard kept them out of the
+    # batch loop above. (With the fake scheduler in tests they are
+    # already in `players` — the merge is a no-op there.)
+    have = {p["discord_id"] for p in players}
+    for q in queue:
+        if q["discord_id"] in backfill_started and q["discord_id"] not in have:
+            players.append(q)
     if not players:
         return {"scheduled": 0, "players": [], "skipped": skipped,
                 "backfilled": backfilled}
@@ -7224,22 +7252,27 @@ async def process_portrait_queue(user: CrewUser) -> dict:
             "skipped": skipped, "backfilled": backfilled}
 
 
-async def _backfill_golfplus_likenesses() -> int:
+async def _backfill_golfplus_likenesses() -> tuple[int, list[str]]:
     """Fetch + store Golf+ avatars for minted players who have a
     Golf+ user id but no likeness on file (Cayden, 2026-12-09 --
     the automatic first generation applies to existing members
     too, not just new mints). Best effort per player; a 20s total
     budget keeps a slow Golf+ API from stalling the batch. Returns
-    how many likenesses were stored.
+    (likenesses stored, discord ids whose generation actually
+    started). A newly stored likeness auto-runs at once (Cayden,
+    2026-12-10) — the batch no longer waits for a crew tap to
+    start it; a time-locked / blocked player stores the likeness
+    but never starts (their id is not in the started list).
     """
     import time
     deadline = time.monotonic() + 20.0
     stored = 0
+    started: list[str] = []
     try:
         players = await db.list_players_without_likeness(
             DB_PATH, GUILD_ID)
     except Exception:
-        return 0
+        return 0, []
     for p in players:
         if time.monotonic() > deadline:
             break
@@ -7247,9 +7280,11 @@ async def _backfill_golfplus_likenesses() -> int:
             if await _ensure_golfplus_likeness(
                     p["discord_id"], p.get("golfplus_username") or ""):
                 stored += 1
+                if await _trigger_portrait_generation(p["discord_id"]):
+                    started.append(str(p["discord_id"]))
         except Exception:
             continue
-    return stored
+    return stored, started
 
 
 @app.get("/api/cards/{serial}")
@@ -7460,16 +7495,15 @@ async def use_my_golfplus_avatar(user: CurrentUser) -> dict:
     data, content_type = downloaded
     await db.save_card_photo(DB_PATH, GUILD_ID, user["discord_id"],
                              data, content_type, source="golfplus")
-    # Portrait queue (Cayden, 2026-12-09): a Golf+ likeness is
-    # marked 'pending' synchronously so it shows in the crew queue,
-    # but it is NEVER auto-generated — the queue is the review gate
-    # (crew checks the avatar is human-like, then Generate all /
-    # regenerate makes it).
+    # Auto-run (Cayden, 2026-12-10): a Golf+ likeness generates in
+    # the background exactly like an uploaded photo — no crew review
+    # step, no Generate-all tap. Marked 'pending' synchronously so
+    # the card JSON reads 'pending' from the moment it lands.
     placed = cards.avatar_asset_path(user["discord_id"]) is not None
     if not placed:
         await db.mark_portrait_pending(DB_PATH, GUILD_ID,
                                        user["discord_id"])
-        # Golf+ likenesses wait in the crew queue (Cayden, 2026-12-09 — the queue is the review gate): marked pending above, never auto-generated.
+        _schedule_portrait_generation(user["discord_id"])
     return {"stored": True, "has_card_photo": True,
             "avatar_source": "golfplus",
             "content_type": content_type, "bytes": len(data),
@@ -7939,10 +7973,10 @@ async def _trigger_portrait_generation(discord_id: str) -> bool:
     (defensive trigger for the mint paths — normally a likeness only
     exists after an upload, which already scheduled one). Skips
     silently when the portrait rules forbid a generation (mint /
-    refresh must never fail because of portrait logic), and never
-    auto-generates a Golf+ likeness: Golf+ avatars wait in the crew
-    queue (Cayden, 2026-12-09 — the queue is the review gate), so
-    they are only marked pending here.
+    refresh must never fail because of portrait logic). Photo and
+    Golf+ likenesses BOTH auto-run (Cayden, 2026-12-10 — auto queue
+    and run, no crew review step: any likeness generates in the
+    background as soon as it lands).
     """
     did = str(discord_id)
     elig = await db.portrait_eligibility(DB_PATH, GUILD_ID, did)
@@ -7951,9 +7985,6 @@ async def _trigger_portrait_generation(discord_id: str) -> bool:
     photo = await db.get_card_photo(DB_PATH, GUILD_ID, did)
     if photo is None:
         return False
-    if (photo.get("source") or "upload") == "golfplus":
-        await db.mark_portrait_pending(DB_PATH, GUILD_ID, did)
-        return True
     return _schedule_portrait_generation(did)
 
 
@@ -8000,9 +8031,10 @@ async def _ensure_golfplus_likeness(discord_id: str,
     file — the automatic first generation (Cayden, 2026-12-09).
     Never raises, never overwrites an existing likeness, never
     stores one for a blocked or placed player. Returns True when a
-    likeness was stored. The portrait itself is NOT triggered here
-    — Golf+ likenesses wait in the crew queue; the mint path marks
-    them pending via _trigger_portrait_generation.
+    likeness was stored. The portrait itself is triggered by the
+    caller via _trigger_portrait_generation (mint paths) or right
+    after the backfill store — Golf+ likenesses auto-run like photo
+    uploads (Cayden, 2026-12-10, no crew review step).
     """
     did = str(discord_id)
     try:
@@ -8143,6 +8175,12 @@ async def set_golfplus_portrait_block(discord_id: str,
     blocked = await db.set_golfplus_portrait_blocked(
         DB_PATH, GUILD_ID, discord_id, bool(body.blocked),
         blocked_by=user["discord_id"])
+    if not blocked:
+        # Auto-run resumes (Cayden, 2026-12-10): the likeness is
+        # back on the table, so it generates like any other — no
+        # crew tap needed after unblocking. Skips silently when
+        # the portrait rules forbid it.
+        await _trigger_portrait_generation(discord_id)
     return {"discord_id": str(discord_id), "golfplus_blocked": blocked}
 
 
