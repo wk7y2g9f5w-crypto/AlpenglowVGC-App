@@ -3276,6 +3276,20 @@ async def refresh_card_rarity(db_path, guild_id, discord_id: str,
         return None
     rarity = await compute_card_rarity(db_path, guild_id, discord_id)
     if rarity != card["rarity"]:
+        # History first (Cayden, 2026-12-10): the version BEFORE the
+        # change is saved as its own copy, so the old card survives
+        # for collections. Snapshot before the UPDATE, never after —
+        # the saved version carries the OLD stats/rarity/featured/
+        # portrait reference. A history failure must never block the
+        # ladder upgrade itself, so the snapshot is best-effort here:
+        # unlike the Cayden-only regen (whose unguarded snapshot
+        # aborts the regen on failure), this path is automatic and
+        # routine, and the rarity update still lands.
+        try:
+            await snapshot_card_version(db_path, guild_id, discord_id,
+                                        "rarity_upgrade", card_season)
+        except Exception:
+            pass
         await _execute(
             db_path,
             "UPDATE player_cards SET rarity = ?, updated_at = ?"
@@ -3435,9 +3449,9 @@ async def snapshot_card_version(db_path, guild_id, discord_id: str,
     saved as its own copy, so old cards survive for collections).
 
     Shared by every change path — the Cayden-only regen calls it
-    before rewriting stats + rarity; the automatic rarity upgrade
-    is a later follow-up and reuses this helper (it must NOT be
-    retrofitted in the regen build). Returns the history row id, or
+    before rewriting stats + rarity, and the automatic rarity
+    upgrade calls it (reason 'rarity_upgrade') before writing the
+    new rarity. Returns the history row id, or
     None when the player has no card (nothing to snapshot). The
     portrait is referenced, not copied: portrait_version is the
     generated portrait's updated_at when one is ready, and

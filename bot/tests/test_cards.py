@@ -614,6 +614,73 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await db.get_player_card(
             self.db_path, GUILD, "8"))["rarity"], "uncommon")
 
+    async def test_refresh_rarity_upgrade_snapshots_old_version(self):
+        # The version BEFORE the ladder upgrade is saved as its own
+        # copy (Cayden, 2026-12-10) — the old card survives for
+        # collections while the live card carries the new rarity.
+        sid = await self._season_with_points()
+        stats = cards.parse_pro_stats(RANKS_PAYLOAD)
+        card, _ = await db.mint_player_card(self.db_path, GUILD, "7",
+                                            "Seven", stats=stats)
+        self.assertEqual(card["rarity"], "common")
+        await db.save_generated_portrait(self.db_path, GUILD, "7",
+                                         b"portrait-bytes", "image/png")
+        portrait = await db.get_generated_portrait(self.db_path, GUILD,
+                                                   "7")
+        await db.record_season_points(self.db_path, sid, 1,
+                                      [("7", 1, 20)])
+        refreshed = await db.refresh_card_rarity(self.db_path, GUILD,
+                                                 "7")
+        self.assertEqual(refreshed["rarity"], "rare")
+        self.assertEqual(refreshed["serial"], card["serial"])
+        versions = await db.list_card_versions(self.db_path, GUILD,
+                                               "7")
+        self.assertEqual(len(versions), 1)
+        saved = versions[0]
+        self.assertEqual(saved["serial"], card["serial"])
+        self.assertEqual(saved["reason"], "rarity_upgrade")
+        self.assertEqual(saved["rarity"], "common")
+        self.assertEqual(saved["stats"]["strokes_gained"], 8.26)
+        self.assertEqual(saved["portrait_version"],
+                         portrait["updated_at"])
+        self.assertIsNotNone(saved["saved_at"])
+
+    async def test_refresh_rarity_unchanged_snapshots_nothing(self):
+        # A refresh that leaves rarity unchanged must snapshot
+        # nothing — no history spam from routine refreshes.
+        await db.mint_player_card(self.db_path, GUILD, "7", "Seven")
+        refreshed = await db.refresh_card_rarity(self.db_path, GUILD,
+                                                 "7")
+        self.assertEqual(refreshed["rarity"], "common")
+        self.assertEqual(await db.list_card_versions(self.db_path,
+                                                     GUILD, "7"), [])
+        # Still nothing after a second no-change refresh.
+        await db.refresh_card_rarity(self.db_path, GUILD, "7")
+        self.assertEqual(await db.list_card_versions(self.db_path,
+                                                     GUILD, "7"), [])
+
+    async def test_refresh_rarities_for_players_snapshots_only_changed(
+            self):
+        sid = await self._season_with_points()
+        await db.mint_player_card(self.db_path, GUILD, "7", "Seven")
+        await db.mint_player_card(self.db_path, GUILD, "8", "Eight")
+        await db.record_season_points(self.db_path, sid, 1,
+                                      [("7", 1, 20)])
+        changed = await db.refresh_card_rarities_for_players(
+            self.db_path, GUILD, ["7", "8", "nobody"])
+        self.assertEqual(changed, 1)
+        self.assertEqual((await db.get_player_card(
+            self.db_path, GUILD, "7"))["rarity"], "rare")
+        self.assertEqual((await db.get_player_card(
+            self.db_path, GUILD, "8"))["rarity"], "common")
+        versions7 = await db.list_card_versions(self.db_path, GUILD,
+                                                "7")
+        self.assertEqual(len(versions7), 1)
+        self.assertEqual(versions7[0]["reason"], "rarity_upgrade")
+        self.assertEqual(versions7[0]["rarity"], "common")
+        self.assertEqual(await db.list_card_versions(self.db_path,
+                                                     GUILD, "8"), [])
+
     async def test_featured_set_and_clear(self):
         await db.mint_player_card(self.db_path, GUILD, "111", "Alumec")
         featured = {"course": "The Cliffs", "score": 58, "to_par": -13,
