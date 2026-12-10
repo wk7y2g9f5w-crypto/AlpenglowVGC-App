@@ -5,6 +5,7 @@ import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../widgets/common.dart';
 import '../widgets/course_art.dart';
+import '../widgets/gga_teams_join.dart';
 import 'tournament_detail_screen.dart';
 import 'create_tournament_screen.dart';
 import 'season_standings_screen.dart';
@@ -149,6 +150,13 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
               onSelectionChanged: (s) => _pickLeague(s.first),
             ),
           ),
+          // GGA Teams squads are admin-managed: unteamed players join
+          // a waitlist here instead of registering for an event.
+          if (_league == 'gga_teams')
+            GgaTeamsJoinSection(
+              auth: widget.auth,
+              settings: widget.settings,
+            ),
           Expanded(
             child: AsyncBody<List<Tournament>>(
         future: _future,

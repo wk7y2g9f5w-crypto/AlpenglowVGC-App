@@ -44,6 +44,13 @@ String friendlyApiMessage(ApiException e) {
       return 'Scores can only be entered after the tee time.';
     case 'already_registered':
       return 'You are already registered.';
+    case 'already_on_team':
+      return "You're already on a team for this event.";
+    case 'already_waitlisted':
+      return "You're already on the Join Teams waitlist.";
+    case 'teams_admin_only':
+      return 'Teams for this event are set by an admin — join the '
+          'waitlist from the Teams tab.';
     case 'not_in_tee_time':
       return "You're not in this tee time — join it first, then enter scores.";
     case 'player_not_in_tee_time':
@@ -395,6 +402,70 @@ class ApiClient {
     final body = await _post(
         '/api/tournaments/$tournamentId/teams/$teamId/members',
         {'player_discord_id': playerDiscordId});
+    return (body as Map<String, dynamic>?) ?? {};
+  }
+
+  // --- GGA Teams: placeholders + waitlist (Cayden 2026-12-10) -----------
+  // GGA Teams squads are admin-managed. Placeholders are invited names
+  // (not real players): a member row with a null discord_id and
+  // is_placeholder true. The waitlist is where unteamed players wait
+  // for an admin to place them.
+
+  /// Add an invited placeholder to a team (admin only). Returns the
+  /// updated team JSON.
+  Future<Map<String, dynamic>> addTeamPlaceholder(
+      String tournamentId, int teamId, String placeholderName) async {
+    final body = await _post(
+        '/api/tournaments/$tournamentId/teams/$teamId/placeholders',
+        {'placeholder_name': placeholderName});
+    return (body as Map<String, dynamic>?) ?? {};
+  }
+
+  /// Remove an invited placeholder from a team (admin only). Returns
+  /// the updated team JSON.
+  Future<Map<String, dynamic>> removeTeamPlaceholder(
+      String tournamentId, int teamId, String placeholderName) async {
+    final body = await _delete(
+        '/api/tournaments/$tournamentId/teams/$teamId/placeholders/${Uri.encodeComponent(placeholderName)}');
+    return (body as Map<String, dynamic>?) ?? {};
+  }
+
+  /// Remove a real member from a team (team creator or admin). Returns
+  /// the updated team JSON.
+  Future<Map<String, dynamic>> removeTeamMember(
+      String tournamentId, int teamId, String discordId) async {
+    final body = await _delete(
+        '/api/tournaments/$tournamentId/teams/$teamId/members/${Uri.encodeComponent(discordId)}');
+    return (body as Map<String, dynamic>?) ?? {};
+  }
+
+  /// Join the GGA Teams waitlist. 409 already_on_team /
+  /// already_waitlisted when the caller is already placed / waiting
+  /// (surfaced as ApiException with that code).
+  Future<Map<String, dynamic>> joinTeamsWaitlist() async {
+    final body = await _post('/api/teams/waitlist');
+    return (body as Map<String, dynamic>?) ?? {};
+  }
+
+  /// The Join Teams waitlist (admin/crew only).
+  Future<List<Map<String, dynamic>>> getTeamsWaitlist() async {
+    final body = await _get('/api/teams/waitlist');
+    final list = (body as Map<String, dynamic>?)?['entries'] as List? ?? [];
+    return list.whereType<Map<String, dynamic>>().toList();
+  }
+
+  /// Leave the waitlist (self). Returns {"removed": bool}.
+  Future<Map<String, dynamic>> leaveTeamsWaitlist() async {
+    final body = await _delete('/api/teams/waitlist/me');
+    return (body as Map<String, dynamic>?) ?? {};
+  }
+
+  /// Remove one player from the waitlist (admin). Returns
+  /// {"removed": bool}.
+  Future<Map<String, dynamic>> removeWaitlistEntry(
+      String discordId) async {
+    final body =
+        await _delete('/api/teams/waitlist/${Uri.encodeComponent(discordId)}');
     return (body as Map<String, dynamic>?) ?? {};
   }
 

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../models/gga_teams.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
@@ -141,12 +142,20 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
   bool get _isSharedFormat =>
       const {'alt_shot', 'scramble'}.contains(widget.tournament.format);
 
+  /// Whether this tee time needs a team rep to join: legacy team
+  /// formats always do; a GGA Teams Mixed event needs one only on
+  /// scramble rounds (strokeplay rounds are individual tee times).
+  bool _teeTimeNeedsTeam(TeeTime tt) =>
+      _isTeamFormat ||
+      (widget.tournament.league == 'gga_teams' &&
+          widget.tournament.roundFormat(tt.roundNumber) == 'scramble');
+
   /// Join (or request to join) a tee time. Team formats ask which team
   /// is being repped first.
   Future<void> _joinOrRequest(TeeTime tt,
       {required bool request, required bool isAdmin}) async {
     int? teamId;
-    if (_isTeamFormat) {
+    if (_teeTimeNeedsTeam(tt)) {
       teamId = await _pickTeam(isAdmin: isAdmin);
       if (teamId == null) return;
     }
@@ -177,7 +186,9 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
 
   /// Team picker dialog. Only a team's creator reps it (Cayden
   /// 2026-10-12), so non-admins pick from teams they created; admins
-  /// may put any team on the sheet (its creator reps it).
+  /// may put any team on the sheet (its creator reps it). GGA Teams
+  /// is the exception: any REAL member of the team may rep it (the
+  /// API enforces real membership — placeholders never count).
   Future<int?> _pickTeam({required bool isAdmin}) async {
     List<Map<String, dynamic>> teams;
     try {
@@ -186,20 +197,29 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
       if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
       return null;
     }
+    final isGgaTeams = widget.tournament.league == 'gga_teams';
     final pickable = isAdmin
         ? teams
-        : teams
-            .where((tm) =>
-                tm['created_by']?.toString() == widget.myDiscordId)
-            .toList();
+        : isGgaTeams
+            ? teams
+                .where((tm) => GgaTeam.fromJson(tm)
+                    .hasRealMember(widget.myDiscordId))
+                .toList()
+            : teams
+                .where((tm) =>
+                    tm['created_by']?.toString() == widget.myDiscordId)
+                .toList();
     if (!mounted) return null;
     if (pickable.isEmpty) {
       showSnack(
           context,
           isAdmin
               ? 'No teams yet — form one in the Teams tab.'
-              : 'Only a team\'s creator can rep it. Form a team first '
-                  '(Teams tab), or ask your team\'s creator or an admin.',
+              : isGgaTeams
+                  ? 'Only players on a team can join this tee time — '
+                      'join the waitlist from the Teams tab.'
+                  : 'Only a team\'s creator can rep it. Form a team first '
+                      '(Teams tab), or ask your team\'s creator or an admin.',
           error: true);
       return null;
     }

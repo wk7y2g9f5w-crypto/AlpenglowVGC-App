@@ -2248,10 +2248,51 @@ async def register(tournament_id: int, user: CurrentUser) -> dict:
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "registration_closed"},
         )
+    # GGA Teams tournaments are admin-managed (Cayden 2026-12-10): no
+    # self-registration — players join via their team's placeholder or
+    # the Join Teams waitlist.
+    if t["league"] == "gga_teams":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "teams_admin_only",
+                "message": "GGA Teams tournaments are admin-managed — "
+                           "join via your team's placeholder or the "
+                           "Join Teams waitlist.",
+            },
+        )
     # No timezone gate (Cayden 2026-10-12, mirrors the bot): an unset
     # timezone defaults to Eastern wherever times are parsed or shown.
     # Discord role assignment skipped: bot-only side effect.
     new = await db.register_player(DB_PATH, t["id"], user["discord_id"])
+    return {"registered": True, "already": not new}
+
+
+@app.post("/api/tournaments/{tournament_id}/register/{discord_id}")
+async def register_player_admin(tournament_id: int, discord_id: str,
+                                user: CurrentUser) -> dict:
+    """Admin registers one player for a tournament (GGA Teams rosters
+    are admin-managed, so this is the only way onto a GGA Teams event
+    besides a placeholder claim)."""
+    t = await _tournament_or_404(tournament_id)
+    if t["status"] != "registration_open":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "registration_closed"},
+        )
+    is_admin = await fetch_admin_status(user["discord_id"])
+    if is_admin is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not verify admin status — try again shortly.",
+        )
+    if not is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "admin_only",
+                    "message": "Only admins can register other players."},
+        )
+    new = await db.register_player(DB_PATH, t["id"], discord_id)
     return {"registered": True, "already": not new}
 
 
@@ -2299,6 +2340,16 @@ async def _team_json(team: dict) -> dict:
             "discord_id": m["discord_id"],
             "display_name": m["display_name"],
             "golfplus_handle": (p.get("golfplus_handle") if p else None),
+            "is_placeholder": False,
+        })
+    # GGA Teams roster placeholders ride along as members with no
+    # discord_id — a name holding a slot until its player shows up.
+    for ph in await db.get_team_placeholders(DB_PATH, team["id"]):
+        out.append({
+            "discord_id": None,
+            "display_name": ph["placeholder_name"],
+            "golfplus_handle": ph["placeholder_name"],
+            "is_placeholder": True,
         })
     return {
         "id": team["id"],
@@ -2434,6 +2485,166 @@ async def create_team(tournament_id: int, body: TeamCreate,
     return await _team_json(await db.get_team(DB_PATH, team_id))
 
 
+class TeamPlaceholderAdd(BaseModel):
+    """Hold a roster slot by name for a player not in the app yet
+    (GGA Teams: the placeholder is claimed when that player sets
+    their Golf+ handle)."""
+
+    placeholder_name: str
+
+
+@app.post("/api/tournaments/{tournament_id}/teams/{team_id}/placeholders")
+async def add_team_placeholder(tournament_id: int, team_id: int,
+                               body: TeamPlaceholderAdd,
+                               user: CurrentUser) -> dict:
+    """Admin holds a roster slot by name (a Squabbit/Golf+ username).
+    The per-format cap counts real members + placeholders."""
+    t = await _tournament_or_404(tournament_id)
+    _require_team_format(t)
+    team = await db.get_team(DB_PATH, team_id)
+    if team is None or team["tournament_id"] != t["id"]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "team_not_found"},
+        )
+    is_admin = await fetch_admin_status(user["discord_id"])
+    if is_admin is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not verify admin status — try again shortly.",
+        )
+    if not is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "admin_only",
+                    "message": "Only admins can add placeholders."},
+        )
+    name = (body.placeholder_name or "").strip()
+    if not name:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "placeholder_name_required",
+                    "message": "Enter a name for the placeholder."},
+        )
+    if await db.team_has_submitted_cards(DB_PATH, team_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "team_has_cards",
+                    "message": "This team has submitted scorecards and "
+                               "can't change its roster."},
+        )
+    cap = (3 if t.get("format") == "mixed"
+           else 2 if t.get("format") == "alt_shot" else 4)
+    if await db.team_slot_count(DB_PATH, team_id) >= cap:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "team_full",
+                    "message": f"This team is full ({cap})."},
+        )
+    placeholders = await db.get_team_placeholders(DB_PATH, team_id)
+    if any(p["placeholder_name"].lower() == name.lower()
+           for p in placeholders):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "placeholder_exists",
+                    "message": "That name is already a placeholder "
+                               "on this team."},
+        )
+    members = await db.get_team_members(DB_PATH, team_id)
+    for m in members:
+        p = await db.get_player(DB_PATH, m["discord_id"])
+        if (p and (p.get("golfplus_handle") or "").strip().lower()
+                == name.lower()):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "already_on_team",
+                        "message": "That player is already on this team."},
+            )
+    await db.add_team_placeholder(DB_PATH, team_id, name)
+    return await _team_json(await db.get_team(DB_PATH, team_id))
+
+
+@app.delete("/api/tournaments/{tournament_id}/teams/{team_id}/placeholders/{placeholder_name}")
+async def remove_team_placeholder(tournament_id: int, team_id: int,
+                                  placeholder_name: str,
+                                  user: CurrentUser) -> dict:
+    """Admin releases a held roster slot (name match is
+    case-insensitive)."""
+    t = await _tournament_or_404(tournament_id)
+    _require_team_format(t)
+    team = await db.get_team(DB_PATH, team_id)
+    if team is None or team["tournament_id"] != t["id"]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "team_not_found"},
+        )
+    is_admin = await fetch_admin_status(user["discord_id"])
+    if is_admin is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not verify admin status — try again shortly.",
+        )
+    if not is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "admin_only",
+                    "message": "Only admins can remove placeholders."},
+        )
+    placeholders = await db.get_team_placeholders(DB_PATH, team_id)
+    if not any(p["placeholder_name"].lower() == placeholder_name.lower()
+               for p in placeholders):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "placeholder_not_found"},
+        )
+    if await db.team_has_submitted_cards(DB_PATH, team_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "team_has_cards",
+                    "message": "This team has submitted scorecards and "
+                               "can't change its roster."},
+        )
+    await db.remove_team_placeholder(DB_PATH, team_id, placeholder_name)
+    return await _team_json(await db.get_team(DB_PATH, team_id))
+
+
+@app.delete("/api/tournaments/{tournament_id}/teams/{team_id}/members/{discord_id}")
+async def remove_team_member(tournament_id: int, team_id: int,
+                             discord_id: str, user: CurrentUser) -> dict:
+    """Remove a real member from a team. The team creator or an admin
+    may remove; a team with submitted scorecards can't change."""
+    t = await _tournament_or_404(tournament_id)
+    _require_team_format(t)
+    team = await db.get_team(DB_PATH, team_id)
+    if team is None or team["tournament_id"] != t["id"]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "team_not_found"},
+        )
+    me = user["discord_id"]
+    is_admin = await fetch_admin_status(me)
+    if team["created_by"] != me and not is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "not_team_creator"},
+        )
+    members = await db.get_team_members(DB_PATH, team_id)
+    if not any(m["discord_id"] == discord_id for m in members):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "member_not_found"},
+        )
+    if await db.team_has_submitted_cards(DB_PATH, team_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "team_has_cards",
+                    "message": "This team has submitted scorecards and "
+                               "can't change its roster."},
+        )
+    await db.remove_team_member(DB_PATH, team_id, discord_id)
+    return await _team_json(await db.get_team(DB_PATH, team_id))
+
+
 @app.delete("/api/tournaments/{tournament_id}/teams/{team_id}")
 async def delete_team(tournament_id: int, team_id: int,
                       user: CurrentUser) -> dict:
@@ -2499,7 +2710,8 @@ async def add_team_member(tournament_id: int, team_id: int,
         )
     cap = (3 if t.get("format") == "mixed"
            else 2 if t.get("format") == "alt_shot" else 4)
-    if len(members) >= cap:
+    # Placeholders hold slots too — the cap counts the whole roster.
+    if await db.team_slot_count(DB_PATH, team_id) >= cap:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "team_full",
@@ -2528,6 +2740,96 @@ async def tournament_players(tournament_id: int, user: CurrentUser) -> dict:
             for r in rows
         ],
     }
+
+
+# --------------------------------------------------------------------------
+# GGA Teams waitlist (Cayden 2026-12-10): players who want a team but
+# aren't on one yet. Joining is open to any authenticated player who
+# isn't already on a GGA team; the list itself is crew/admin-only.
+# --------------------------------------------------------------------------
+@app.post("/api/teams/waitlist")
+async def join_teams_waitlist(user: CurrentUser) -> dict:
+    me = user["discord_id"]
+    if await db.is_on_any_gga_team(DB_PATH, me):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "already_on_team",
+                    "message": "You're already on a GGA Teams roster."},
+        )
+    if await db.is_on_teams_waitlist(DB_PATH, GUILD_ID, me):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "already_waitlisted",
+                    "message": "You're already on the Join Teams waitlist."},
+        )
+    p = await db.get_player(DB_PATH, me)
+    handle = p.get("golfplus_handle") if p else None
+    await db.add_to_teams_waitlist(DB_PATH, GUILD_ID, me, handle)
+    entries = await db.get_teams_waitlist(DB_PATH, GUILD_ID)
+    entry = next((e for e in entries if e["discord_id"] == me), None)
+    return {
+        "discord_id": me,
+        "golfplus_handle": entry["golfplus_handle"] if entry else handle,
+        "created_at": entry["created_at"] if entry else None,
+    }
+
+
+@app.get("/api/teams/waitlist")
+async def list_teams_waitlist(user: CurrentUser) -> dict:
+    is_admin = await fetch_admin_status(user["discord_id"])
+    is_crew = await fetch_crew_status(user["discord_id"])
+    if is_admin or is_crew:
+        pass
+    elif is_admin is None or is_crew is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not verify crew/admin status — try again shortly.",
+        )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "not_crew",
+                    "message": "Only crew or admins can see the waitlist."},
+        )
+    entries = await db.get_teams_waitlist(DB_PATH, GUILD_ID)
+    return {
+        "entries": [
+            {
+                "discord_id": e["discord_id"],
+                "display_name": e["display_name"],
+                "golfplus_handle": e["golfplus_handle"],
+                "created_at": e["created_at"],
+            }
+            for e in entries
+        ],
+    }
+
+
+@app.delete("/api/teams/waitlist/me")
+async def leave_teams_waitlist(user: CurrentUser) -> dict:
+    removed = await db.remove_from_teams_waitlist(
+        DB_PATH, GUILD_ID, user["discord_id"])
+    return {"removed": removed}
+
+
+@app.delete("/api/teams/waitlist/{discord_id}")
+async def remove_from_teams_waitlist(discord_id: str,
+                                     user: CurrentUser) -> dict:
+    is_admin = await fetch_admin_status(user["discord_id"])
+    if is_admin is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not verify admin status — try again shortly.",
+        )
+    if not is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "admin_only",
+                    "message": "Only admins can remove waitlist entries."},
+        )
+    removed = await db.remove_from_teams_waitlist(
+        DB_PATH, GUILD_ID, discord_id)
+    return {"removed": removed}
 
 
 # --------------------------------------------------------------------------
@@ -2592,13 +2894,113 @@ async def create_tee_time(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)
         )
-    if not await db.get_round(DB_PATH, t["id"], body.round_number):
+    round_row = await db.get_round(DB_PATH, t["id"], body.round_number)
+    if round_row is None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Round {body.round_number} doesn't exist in this tournament.",
         )
     is_team_format = t.get("format") in TEAM_FORMATS
-    if is_team_format:
+    # GGA Teams (Cayden 2026-12-10): the tee-time rules branch on the
+    # ROUND's format, not the tournament's Mixed format — a scramble
+    # round is a shared team sheet, a strokeplay round is an individual
+    # card. A gga_teams round without an explicit format falls through
+    # to the existing Mixed team flow below.
+    is_gga = t.get("league") == "gga_teams"
+    gga_round_format = round_row.get("format") if is_gga else None
+    gga_scramble = is_gga and gga_round_format == "scramble"
+    gga_singles = is_gga and gga_round_format == "strokeplay"
+    rep_id = user["discord_id"]
+    my_team = None
+    is_admin: bool | None = None
+    admin_known = False
+    if gga_scramble:
+        # Scramble round: team flow, but ANY real member of the team
+        # may put it on a sheet (not just the creator, unlike
+        # alt-shot). An admin who isn't a member books it under the
+        # team's creator.
+        if body.team_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={"code": "team_required",
+                        "message": "Pick which team you're repping on this tee time."},
+            )
+        team = await db.get_team(DB_PATH, body.team_id)
+        if team is None or team["tournament_id"] != t["id"]:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "team_not_found"},
+            )
+        my_team = await db.get_player_team(DB_PATH, t["id"],
+                                           user["discord_id"])
+        if my_team is None or my_team["id"] != body.team_id:
+            is_admin = await fetch_admin_status(user["discord_id"])
+            admin_known = True
+            if is_admin is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Could not verify admin status — try again shortly.",
+                )
+            if is_admin:
+                rep_id = await _resolve_team_rep(team, user, True)
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"code": "not_team_member",
+                            "message": "Only a player on this team can "
+                                       "create its tee time."},
+                )
+        n = await db.count_player_round_tee_times(
+            DB_PATH, t["id"], rep_id, body.round_number)
+        if n >= 3:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "round_cap",
+                        "message": "The team's rep is already repping 3 teams this round — that's the max."},
+            )
+        # One sheet per team per round.
+        other_tt = await db.find_team_round_tee_time(
+            DB_PATH, t["id"], body.team_id, body.round_number)
+        if other_tt is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "team_round_conflict",
+                        "message": (
+                            f"{team['name']} is already on "
+                            f"{other_tt['label']} for Round {body.round_number} — "
+                            "one tee time per team per round."
+                        )},
+            )
+    elif gga_singles:
+        # Strokeplay round: INDIVIDUAL flow — body.team_id is ignored.
+        # The caller must be a real member of some team in this
+        # tournament; the play-in-order gate below checks their team's
+        # previous-round shared card.
+        my_team = await db.get_player_team(DB_PATH, t["id"],
+                                           user["discord_id"])
+        if my_team is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "not_team_member",
+                        "message": "Only a player on a team in this "
+                                   "tournament can create a tee time."},
+            )
+        conflict = await db.tee_time_for_round(
+            DB_PATH, t["id"], body.round_number, user["discord_id"]
+        )
+        if conflict is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "round_conflict",
+                    "message": (
+                        f"You're already in {conflict['label']} for "
+                        f"Round {body.round_number} — leave it first to create "
+                        "a different one."
+                    ),
+                },
+            )
+    elif is_team_format:
         # Alt-shot: one rep per team per sheet, up to 2 teams per tee time,
         # and a player may rep up to 3 different teams in one round.
         if body.team_id is None:
@@ -2667,14 +3069,43 @@ async def create_tee_time(
     # round before creating a later-round tee time. Team formats check the
     # team's shared card. Admins bypass this — they can set up tee times
     # and add players freely.
-    is_admin = await fetch_admin_status(user["discord_id"])
+    if not admin_known:
+        is_admin = await fetch_admin_status(user["discord_id"])
     if is_admin is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Could not verify admin status — try again shortly.",
         )
     if not is_admin:
-        if is_team_format:
+        if gga_scramble:
+            if body.round_number > 1 and not await db.has_completed_round_team_card(
+                DB_PATH, t["id"], body.team_id, body.round_number - 1
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": "previous_round_incomplete",
+                        "message": (
+                            f"Your team hasn't submitted Round {body.round_number - 1} yet — "
+                            "tournament rounds are played in order."
+                        ),
+                    },
+                )
+        elif gga_singles:
+            if body.round_number > 1 and not await db.has_completed_round_team_card(
+                DB_PATH, t["id"], my_team["id"], body.round_number - 1
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": "previous_round_incomplete",
+                        "message": (
+                            f"Your team hasn't submitted Round {body.round_number - 1} yet — "
+                            "tournament rounds are played in order."
+                        ),
+                    },
+                )
+        elif is_team_format:
             if body.round_number > 1 and not await db.has_completed_round_team_card(
                 DB_PATH, t["id"], body.team_id, body.round_number - 1
             ):
@@ -2691,12 +3122,15 @@ async def create_tee_time(
         else:
             await _require_previous_round_played(
                 t["id"], user["discord_id"], body.round_number)
+    # GGA singles rounds are individual cards (no team join); every
+    # other team flow joins the rep onto the sheet for the team.
+    team_join = is_team_format and not gga_singles
     tt_id = await db.create_tee_time(
         DB_PATH,
         t["id"],
         body.label,
         starts.isoformat(),
-        2 if is_team_format else body.max_players,
+        2 if team_join else body.max_players,
         user["discord_id"],
         None,  # channel_id: bot-only field
         round_number=body.round_number,
@@ -2704,7 +3138,7 @@ async def create_tee_time(
     # The tee time's creator auto-joins their own tee time, like the bot.
     # Team formats: the team's rep (its creator) takes the sheet slot —
     # when an admin set the tee time up, that's not the admin.
-    if is_team_format:
+    if team_join:
         join_result = await db.join_tee_time_as_team(
             DB_PATH, tt_id, rep_id, body.team_id)
         if join_result != "ok":  # pragma: no cover - pre-checked above
@@ -2734,6 +3168,25 @@ class TeeTimeJoin(BaseModel):
 async def join_tee_time(tee_time_id: int, user: CurrentUser,
                         body: TeeTimeJoin | None = None) -> dict:
     tt, t = await _tee_time_or_404(tee_time_id)
+    # GGA Teams singles (strokeplay) rounds are individual cards: no
+    # one else may join them. The creator auto-joined at creation, so
+    # a re-join by someone already on the sheet still falls through
+    # to the normal 'already' result below.
+    if t.get("league") == "gga_teams":
+        round_row = await db.get_round(
+            DB_PATH, t["id"], tt.get("round_number") or 1)
+        if round_row is not None and round_row.get("format") == "strokeplay":
+            players = await db.get_tee_time_players(DB_PATH, tt["id"])
+            if not any(p["discord_id"] == user["discord_id"]
+                       for p in players):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": "singles_tee_time",
+                        "message": "This is an individual tee time — "
+                                   "no one else can join it.",
+                    },
+                )
     team_id = body.team_id if body else None
     is_team_format = t.get("format") in TEAM_FORMATS
     if is_team_format:
@@ -6660,6 +7113,13 @@ async def update_me(body: PlayerUpdate, user: CurrentUser) -> dict:
         handle = body.golfplus_handle.strip()
         # Empty string -> NULL (unlink), like the bot's /unlink_golfplus.
         await db.set_golfplus_handle(DB_PATH, pid, handle or None)
+        if handle:
+            # A new handle may claim a GGA Teams placeholder held under
+            # that name — a claim failure never fails the profile update.
+            try:
+                await db.claim_placeholders(DB_PATH, pid, handle)
+            except Exception as e:
+                print(f"placeholder claim failed for {pid}: {e}")
     if body.stats_private is not None:
         await db.set_stats_private(DB_PATH, pid, body.stats_private)
     return _profile_json(await db.get_player(DB_PATH, pid))
@@ -6991,6 +7451,12 @@ async def mint_my_card_by_username(user: CurrentUser,
     await db.upsert_player(DB_PATH, pid,
                            user.get("display_name") or username)
     await db.set_golfplus_handle(DB_PATH, pid, golf_user["username"])
+    # A verified handle may claim a GGA Teams placeholder held under
+    # that name — a claim failure never fails the verification.
+    try:
+        await db.claim_placeholders(DB_PATH, pid, golf_user["username"])
+    except Exception as e:
+        print(f"placeholder claim failed for {pid}: {e}")
     await db.save_gate_profile(
         DB_PATH, GUILD_ID, pid, golf_user["username"], golf_user_id,
         handicap, _tours_for_handicap(handicap))

@@ -9,6 +9,7 @@ import '../services/auth.dart';
 import '../widgets/common.dart';
 import 'archive_screen.dart';
 import 'crew_management_screen.dart';
+import 'teams_waitlist_screen.dart';
 
 /// Settings: admin-only connection config (API base URL, Discord OAuth),
 /// notification prefs, privacy/support links, logout.
@@ -282,6 +283,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute(
                   builder: (_) => CrewManagementScreen(
+                    auth: widget.auth,
+                    settings: widget.settings,
+                  ),
+                ),
+              ),
+            ),
+          if (_isAdmin)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.group_add),
+              title: const Text('Teams waitlist'),
+              subtitle: const Text('Players waiting to join a GGA team'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => TeamsWaitlistScreen(
                     auth: widget.auth,
                     settings: widget.settings,
                   ),

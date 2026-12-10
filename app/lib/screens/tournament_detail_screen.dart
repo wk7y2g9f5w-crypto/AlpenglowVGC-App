@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'dart:async';
 
+import '../models/gga_teams.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
@@ -63,6 +64,8 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
         id: _tournament.id,
         name: _tournament.name,
         format: _tournament.format,
+        league: _tournament.league,
+        teamScoring: _tournament.teamScoring,
         holes: _tournament.holes,
         course: _tournament.course,
         status: _tournament.status,
@@ -76,6 +79,8 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
         pars: _tournament.pars,
         numRounds: _tournament.numRounds,
         rounds: _tournament.rounds,
+        myCompletedRounds: _tournament.myCompletedRounds,
+        seasons: _tournament.seasons,
       );
 
   Future<void> _register() async {
@@ -127,8 +132,11 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
   @override
   Widget build(BuildContext context) {
     final t = _tournament;
+    // GGA Teams tournaments are 'mixed' (per-round formats), so the
+    // Teams tab keys off the league as well as the team formats.
     final isTeamFormat = const {'best_ball', 'alt_shot', 'scramble'}
-        .contains(t.format);
+            .contains(t.format) ||
+        t.league == 'gga_teams';
     final tabs = <Widget>[
       const Tab(text: 'Tee Times'),
       const Tab(text: 'Leaderboard'),
@@ -777,6 +785,8 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
         id: _tournament.id,
         name: _tournament.name,
         format: _tournament.format,
+        league: _tournament.league,
+        teamScoring: _tournament.teamScoring,
         holes: _tournament.holes,
         course: _tournament.course,
         status: status,
@@ -790,6 +800,8 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
         pars: _tournament.pars,
         numRounds: _tournament.numRounds,
         rounds: _tournament.rounds,
+        myCompletedRounds: _tournament.myCompletedRounds,
+        seasons: _tournament.seasons,
       );
 
   Future<void> _confirmDelete() async {
@@ -946,10 +958,19 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                   )),
             ],
             const SizedBox(height: 12),
-            SizedBox(
-              width: double.infinity,
-              child: t.registered
-                  ? OutlinedButton(
+            // GGA Teams events are admin-managed: no self-registration
+            // (the API refuses it with teams_admin_only). Players join
+            // the waitlist from the Teams tab instead.
+            if (t.league == 'gga_teams')
+              const Text(
+                'Admin-managed — teams are set by an admin.',
+                style: TextStyle(color: Colors.white, fontSize: 14),
+              )
+            else
+              SizedBox(
+                width: double.infinity,
+                child: t.registered
+                    ? OutlinedButton(
                       style: OutlinedButton.styleFrom(
                         foregroundColor: Colors.white,
                         side: const BorderSide(color: Colors.white70),
@@ -1001,6 +1022,11 @@ class _TeeTimesTabState extends State<_TeeTimesTab> {
   late Future<_TeeTimesData> _future;
   _TeeTimesData? _lastData;
 
+  /// GGA Teams creation gate: false once the teams check shows the
+  /// caller is not a real member of any team (admins exempt). True
+  /// until the check lands, so the button doesn't flicker on load.
+  bool _canCreateTeeTime = true;
+
   ApiClient get _api => ApiClient(
       baseUrl: widget.settings.baseUrl, token: widget.auth.token ?? '');
 
@@ -1013,8 +1039,23 @@ class _TeeTimesTabState extends State<_TeeTimesTab> {
   Future<_TeeTimesData> _load() async {
     final me = await _api.getMe();
     final times = await _api.getTeeTimes(widget.tournament.id);
-    final data = _TeeTimesData(me: me, teeTimes: times);
+    // Tournament teams (for GGA Teams gating + the team picker).
+    // Best-effort: a teams failure must not hide the tee times.
+    List<GgaTeam> teams = const [];
+    try {
+      final raw = await _api.getTeams(widget.tournament.id);
+      teams = raw.map(GgaTeam.fromJson).toList();
+    } catch (_) {
+      teams = const [];
+    }
+    final data = _TeeTimesData(me: me, teeTimes: times, teams: teams);
     _lastData = data;
+    // GGA Teams: only real team members (or admins) may create tee
+    // times — everyone else gets the note instead of the button.
+    final canCreate = widget.tournament.league != 'gga_teams' ||
+        me.isAdmin ||
+        teams.any((t) => t.hasRealMember(me.discordId));
+    if (mounted) setState(() => _canCreateTeeTime = canCreate);
     return data;
   }
 
@@ -1041,8 +1082,27 @@ class _TeeTimesTabState extends State<_TeeTimesTab> {
             .toList();
     int roundNumber =
         bookableRounds.isNotEmpty ? bookableRounds.first.roundNumber : 1;
+    final isGgaTeams = widget.tournament.league == 'gga_teams';
     final isTeamFormat = const {'best_ball', 'alt_shot', 'scramble'}
         .contains(widget.tournament.format);
+    // GGA Teams: a scramble round needs a team; a strokeplay (singles)
+    // round is an individual tee time. Legacy team formats always need
+    // one. The round's effective format comes from the round itself
+    // (Mixed) or falls back to the tournament's.
+    bool needsTeam(int n) =>
+        isTeamFormat ||
+        (isGgaTeams && widget.tournament.roundFormat(n) == 'scramble');
+    // Which teams the caller may book: GGA Teams — only teams they are
+    // a REAL member of (admins may book any team); legacy formats —
+    // only teams they created (admins any team).
+    List<GgaTeam> pickableTeams() {
+      if (data.me.isAdmin) return data.teams;
+      if (isGgaTeams) return data.myRealTeams();
+      return data.teams
+          .where((t) => t.createdBy == data.me.discordId)
+          .toList();
+    }
+
     int? pickedTeamId;
 
     final created = await showDialog<bool>(
@@ -1086,34 +1146,23 @@ class _TeeTimesTabState extends State<_TeeTimesTab> {
                     },
                   ),
                 if (rounds.length > 1) const SizedBox(height: 12),
-                if (isTeamFormat)
-                  FutureBuilder<List<Map<String, dynamic>>>(
-                    future:
-                        _api.getTeams(widget.tournament.id),
-                    builder: (ctx2, snap) {
-                      if (snap.connectionState ==
-                          ConnectionState.waiting) {
-                        return const Center(
-                            child: CircularProgressIndicator());
-                      }
-                      // Only a team's creator reps it (Cayden 2026-10-12):
-                      // non-admins book teams they created; admins may
-                      // book any team (its creator reps it on the sheet).
-                      final all = snap.data ?? [];
-                      final pickable = data.me.isAdmin
-                          ? all
-                          : all
-                              .where((tm) =>
-                                  tm['created_by']?.toString() ==
-                                  data.me.discordId)
-                              .toList();
+                if (needsTeam(roundNumber)) ...[
+                  Builder(
+                    builder: (ctx2) {
+                      final pickable = pickableTeams();
                       if (pickable.isEmpty) {
                         return Text(
-                          data.me.isAdmin
-                              ? 'No teams yet — form one in the Teams tab.'
-                              : 'Form a team first (Teams tab) — then book a '
-                                  'tee time for it. Only the team\'s creator '
-                                  'can book it.',
+                          isGgaTeams
+                              ? (data.me.isAdmin
+                                  ? 'No teams yet — form one in the Teams tab.'
+                                  : 'Only players on a team can book this '
+                                      'round — join the waitlist from the '
+                                      'Teams tab.')
+                              : (data.me.isAdmin
+                                  ? 'No teams yet — form one in the Teams tab.'
+                                  : 'Form a team first (Teams tab) — then book a '
+                                      'tee time for it. Only the team\'s creator '
+                                      'can book it.'),
                           style: const TextStyle(color: Colors.grey),
                         );
                       }
@@ -1127,11 +1176,9 @@ class _TeeTimesTabState extends State<_TeeTimesTab> {
                         ),
                         items: pickable
                             .map((tm) => DropdownMenuItem<int>(
-                                  value: (tm['id'] as num).toInt(),
-                                  child: Text(
-                                      tm['name']?.toString() ?? 'Team',
-                                      overflow:
-                                          TextOverflow.ellipsis),
+                                  value: tm.id,
+                                  child: Text(tm.name,
+                                      overflow: TextOverflow.ellipsis),
                                 ))
                             .toList(),
                         onChanged: (v) =>
@@ -1139,7 +1186,8 @@ class _TeeTimesTabState extends State<_TeeTimesTab> {
                       );
                     },
                   ),
-                if (isTeamFormat) const SizedBox(height: 12),
+                  const SizedBox(height: 12),
+                ],
                 Row(
                   children: [
                     Expanded(
@@ -1175,7 +1223,7 @@ class _TeeTimesTabState extends State<_TeeTimesTab> {
                   ],
                 ),
                 const SizedBox(height: 12),
-                if (!isTeamFormat)
+                if (!needsTeam(roundNumber))
                   Row(
                     mainAxisAlignment:
                         MainAxisAlignment.spaceBetween,
@@ -1202,7 +1250,7 @@ class _TeeTimesTabState extends State<_TeeTimesTab> {
                       ),
                     ],
                   ),
-                if (isTeamFormat)
+                if (needsTeam(roundNumber))
                   const Text(
                     'One rep per team · up to 2 teams per tee time.',
                     style: TextStyle(
@@ -1219,7 +1267,7 @@ class _TeeTimesTabState extends State<_TeeTimesTab> {
               onPressed: bookableRounds.isEmpty
                   ? null
                   : () async {
-                if (isTeamFormat && pickedTeamId == null) {
+                if (needsTeam(roundNumber) && pickedTeamId == null) {
                   showSnack(ctx, 'Pick which team you\'re repping.',
                       error: true);
                   return;
@@ -1238,7 +1286,8 @@ class _TeeTimesTabState extends State<_TeeTimesTab> {
                     time: timeStr,
                     maxPlayers: maxPlayers,
                     roundNumber: roundNumber,
-                    teamId: pickedTeamId,
+                    teamId:
+                        needsTeam(roundNumber) ? pickedTeamId : null,
                   );
                   if (ctx.mounted) Navigator.of(ctx).pop(true);
                 } on ApiException catch (e) {
@@ -1267,20 +1316,27 @@ class _TeeTimesTabState extends State<_TeeTimesTab> {
         future: _future,
         onRefresh: _refresh,
         builder: (context, data) {
+          // GGA Teams: non-members get the note, not the create button.
+          final showNote = widget.tournament.league == 'gga_teams' &&
+              !data.me.isAdmin &&
+              data.myRealTeams().isEmpty;
           if (data.teeTimes.isEmpty) {
             return ListView(
               physics: const AlwaysScrollableScrollPhysics(),
-              children: const [
-                SizedBox(height: 120),
-                Center(child: Text('No tee times yet. Create one below.')),
+              children: [
+                if (showNote) _notMemberNote(),
+                const SizedBox(height: 120),
+                const Center(
+                    child: Text('No tee times yet. Create one below.')),
               ],
             );
           }
           return ListView.builder(
             physics: const AlwaysScrollableScrollPhysics(),
-            itemCount: data.teeTimes.length,
+            itemCount: data.teeTimes.length + (showNote ? 1 : 0),
             itemBuilder: (context, i) {
-              final tt = data.teeTimes[i];
+              if (showNote && i == 0) return _notMemberNote();
+              final tt = data.teeTimes[showNote ? i - 1 : i];
               final inIt =
                   tt.players.any((p) => p.discordId == data.me.discordId);
               final isCreator = tt.createdBy == data.me.discordId;
@@ -1313,22 +1369,44 @@ class _TeeTimesTabState extends State<_TeeTimesTab> {
           );
         },
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () {
-          final d = _lastData;
-          if (d != null) _showCreateForm(d);
-        },
-        icon: const Icon(Icons.add),
-        label: const Text('New tee time'),
-      ),
+      floatingActionButton: _canCreateTeeTime
+          ? FloatingActionButton.extended(
+              onPressed: () {
+                final d = _lastData;
+                if (d != null) _showCreateForm(d);
+              },
+              icon: const Icon(Icons.add),
+              label: const Text('New tee time'),
+            )
+          : null,
     );
   }
+
+  /// GGA Teams note for players who aren't on a team in this event.
+  Widget _notMemberNote() => const Card(
+        margin: EdgeInsets.fromLTRB(12, 12, 12, 4),
+        child: ListTile(
+          leading: Icon(Icons.info_outline, color: Colors.green),
+          title: Text(
+            'Only players on a team can create tee times for this '
+            'event — join the waitlist from the Teams tab.',
+            style: TextStyle(fontSize: 14),
+          ),
+        ),
+      );
 }
 
 class _TeeTimesData {
   final PlayerMe me;
   final List<TeeTime> teeTimes;
-  _TeeTimesData({required this.me, required this.teeTimes});
+  final List<GgaTeam> teams;
+
+  _TeeTimesData({required this.me, required this.teeTimes, this.teams = const []});
+
+  /// Teams the signed-in player is a REAL member of (placeholders
+  /// never count — they carry a null discord_id).
+  List<GgaTeam> myRealTeams() =>
+      teams.where((t) => t.hasRealMember(me.discordId)).toList();
 }
 
 /// Leaderboard tab: ranked entries rendered generically.
@@ -1822,12 +1900,6 @@ class _TeamsTabState extends State<_TeamsTab> {
     await f;
   }
 
-  String _memberLabel(Map<String, dynamic> m) {
-    final handle = (m['golfplus_handle']?.toString() ?? '').trim();
-    if (handle.isNotEmpty) return handle;
-    return (m['display_name']?.toString() ?? '?').trim();
-  }
-
   Future<void> _formTeam() async {
     final result = await showDialog<_TeamPartner>(
       context: context,
@@ -1882,6 +1954,86 @@ class _TeamsTabState extends State<_TeamsTab> {
     }
   }
 
+  /// Admin: add an invited placeholder name to a team (GGA Teams).
+  Future<void> _addPlaceholder(GgaTeam team, String name) async {
+    try {
+      await _api.addTeamPlaceholder(
+          widget.tournament.id, team.id, name);
+      if (!mounted) return;
+      showSnack(context, 'Invited "$name" to ${team.name}.');
+      await _refresh();
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
+    }
+  }
+
+  /// Admin: remove an invited placeholder from a team.
+  Future<void> _removePlaceholder(
+      GgaTeam team, GgaTeamMember member) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Remove invited player?'),
+        content: Text(
+            'Remove "${member.displayName}" from ${team.name}?'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            style: FilledButton.styleFrom(
+                backgroundColor: Colors.red.shade700),
+            child: const Text('Remove'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await _api.removeTeamPlaceholder(
+          widget.tournament.id, team.id, member.displayName);
+      if (!mounted) return;
+      showSnack(context, 'Invited player removed.');
+      await _refresh();
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
+    }
+  }
+
+  /// Team creator or admin: remove a real member from a team.
+  Future<void> _removeMember(GgaTeam team, GgaTeamMember member) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Remove teammate?'),
+        content: Text(
+            'Remove ${member.label} from ${team.name}?'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel')),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            style: FilledButton.styleFrom(
+                backgroundColor: Colors.red.shade700),
+            child: const Text('Remove'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await _api.removeTeamMember(
+          widget.tournament.id, team.id, member.discordId!);
+      if (!mounted) return;
+      showSnack(context, 'Teammate removed.');
+      await _refresh();
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
+    }
+  }
+
   Future<void> _deleteTeam(Map<String, dynamic> team) async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -1917,12 +2069,17 @@ class _TeamsTabState extends State<_TeamsTab> {
 
   @override
   Widget build(BuildContext context) {
+    // GGA Teams squads are admin-managed: only admins form teams
+    // (for other players); everyone else joins the waitlist.
+    final canFormTeam = widget.tournament.league != 'gga_teams' || _isAdmin;
     return Scaffold(
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _formTeam,
-        icon: const Icon(Icons.group_add),
-        label: const Text('Form a team'),
-      ),
+      floatingActionButton: canFormTeam
+          ? FloatingActionButton.extended(
+              onPressed: _formTeam,
+              icon: const Icon(Icons.group_add),
+              label: const Text('Form a team'),
+            )
+          : null,
       body: FutureBuilder<List<Map<String, dynamic>>>(
         future: _future,
         builder: (context, snap) {
@@ -1944,13 +2101,16 @@ class _TeamsTabState extends State<_TeamsTab> {
           }
           final teams = snap.data ?? [];
           if (teams.isEmpty) {
-            return const Center(
+            return Center(
               child: Padding(
-                padding: EdgeInsets.all(32),
+                padding: const EdgeInsets.all(32),
                 child: Text(
-                  'No teams yet. Tap "Form a team" and pick your partner.',
+                  widget.tournament.league == 'gga_teams' && !_isAdmin
+                      ? 'No teams yet. Join the waitlist from the Teams '
+                          'tab on Home and an admin will place you on a team.'
+                      : 'No teams yet. Tap "Form a team" and pick your partner.',
                   textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.grey),
+                  style: const TextStyle(color: Colors.grey),
                 ),
               ),
             );
@@ -1961,16 +2121,10 @@ class _TeamsTabState extends State<_TeamsTab> {
               padding: const EdgeInsets.fromLTRB(12, 12, 12, 80),
               itemCount: teams.length,
               itemBuilder: (context, i) {
-                final team = teams[i];
-                final members =
-                    (team['members'] as List?)?.whereType<Map<String, dynamic>>().toList() ??
-                        [];
-                final partnerName =
-                    (team['partner_name']?.toString() ?? '').trim();
-                final labels = members.map(_memberLabel).toList();
-                if (partnerName.isNotEmpty) labels.add(partnerName);
+                final raw = teams[i];
+                final team = GgaTeam.fromJson(raw);
                 final canDelete = _isAdmin ||
-                    team['created_by']?.toString() == _myDiscordId;
+                    team.createdBy == _myDiscordId;
                 // GGA Teams squads are exactly 3 (alt-shot pairs 2,
                 // other team formats 4) — the creator/admin can add
                 // teammates until the team is full.
@@ -1979,43 +2133,179 @@ class _TeamsTabState extends State<_TeamsTab> {
                     : widget.tournament.format == 'alt_shot'
                         ? 2
                         : 4;
-                final canAdd = canDelete && members.length < cap;
+                final canAdd = canDelete && team.members.length < cap;
                 return Card(
                   margin: const EdgeInsets.symmetric(vertical: 6),
-                  child: ListTile(
-                    leading: const Icon(Icons.groups,
-                        color: Colors.green),
-                    title: Text(team['name']?.toString() ?? 'Team',
-                        style: const TextStyle(
-                            fontWeight: FontWeight.bold)),
-                    subtitle: Text(labels.join('  &  ')),
-                    trailing: (canDelete || canAdd)
-                        ? Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (canAdd)
-                                IconButton(
-                                  tooltip: 'Add a teammate',
-                                  icon: const Icon(Icons.person_add,
-                                      color: Colors.green),
-                                  onPressed: () => _addMember(team),
-                                ),
-                              if (canDelete)
-                                IconButton(
-                                  tooltip: 'Disband team',
-                                  icon: const Icon(Icons.delete_outline,
-                                      color: Colors.red),
-                                  onPressed: () => _deleteTeam(team),
-                                ),
-                            ],
-                          )
-                        : null,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            const Icon(Icons.groups, color: Colors.green),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(team.name,
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 16)),
+                            ),
+                            if (canAdd)
+                              IconButton(
+                                tooltip: 'Add a teammate',
+                                icon: const Icon(Icons.person_add,
+                                    color: Colors.green),
+                                onPressed: () => _addMember(raw),
+                              ),
+                            if (canDelete)
+                              IconButton(
+                                tooltip: 'Disband team',
+                                icon: const Icon(Icons.delete_outline,
+                                    color: Colors.red),
+                                onPressed: () => _deleteTeam(raw),
+                              ),
+                          ],
+                        ),
+                        ...team.members
+                            .map((m) => _memberRow(team, m, canDelete)),
+                        // Legacy typed partner name (pre-placeholder
+                        // flow): a typed name, not a real player — same
+                        // Invited label, no profile behind it.
+                        if (team.partnerName != null)
+                          _nameLine(team.partnerName!, invited: true),
+                        if (_isAdmin &&
+                            widget.tournament.league == 'gga_teams')
+                          _AddPlaceholderRow(
+                            onAdd: (name) =>
+                                _addPlaceholder(team, name),
+                          ),
+                      ],
+                    ),
                   ),
                 );
               },
             ),
           );
         },
+      ),
+    );
+  }
+
+  /// One member row. Placeholders render distinctly — name + a small
+  /// "Invited" chip, never as a real player (no profile link). Real
+  /// members get a remove button for the creator/admin; placeholders
+  /// get one for admins only.
+  Widget _memberRow(GgaTeam team, GgaTeamMember m, bool canManage) {
+    final canRemove = m.isPlaceholder ? _isAdmin : canManage;
+    return _nameLine(
+      m.label,
+      invited: m.isPlaceholder,
+      onRemove: canRemove
+          ? () => m.isPlaceholder
+              ? _removePlaceholder(team, m)
+              : _removeMember(team, m)
+          : null,
+      removeTooltip:
+          m.isPlaceholder ? 'Remove invited player' : 'Remove teammate',
+    );
+  }
+
+  /// A name line, optionally with the "Invited" chip and a remove
+  /// button.
+  Widget _nameLine(String label,
+      {bool invited = false,
+      VoidCallback? onRemove,
+      String? removeTooltip}) {
+    return Padding(
+      padding: const EdgeInsets.only(left: 32, top: 2, bottom: 2),
+      child: Row(
+        children: [
+          Expanded(
+            child: Row(
+              children: [
+                Flexible(
+                  child: Text(label, overflow: TextOverflow.ellipsis),
+                ),
+                if (invited) ...[
+                  const SizedBox(width: 6),
+                  const Chip(
+                    label: Text('Invited',
+                        style: TextStyle(fontSize: 11)),
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                  ),
+                ],
+              ],
+            ),
+          ),
+          if (onRemove != null)
+            IconButton(
+              tooltip: removeTooltip ?? 'Remove',
+              icon: const Icon(Icons.remove_circle_outline,
+                  color: Colors.red, size: 20),
+              visualDensity: VisualDensity.compact,
+              onPressed: onRemove,
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Admin row on a team card: type an invited name and add it as a
+/// placeholder member (GGA Teams, admin only).
+class _AddPlaceholderRow extends StatefulWidget {
+  final ValueChanged<String> onAdd;
+
+  const _AddPlaceholderRow({required this.onAdd});
+
+  @override
+  State<_AddPlaceholderRow> createState() => _AddPlaceholderRowState();
+}
+
+class _AddPlaceholderRowState extends State<_AddPlaceholderRow> {
+  final _ctrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final name = _ctrl.text.trim();
+    if (name.isEmpty) return;
+    _ctrl.clear();
+    widget.onAdd(name);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(left: 32, top: 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: TextField(
+              controller: _ctrl,
+              textCapitalization: TextCapitalization.words,
+              decoration: const InputDecoration(
+                labelText: 'Invite a player by name',
+                hintText: 'e.g. Alex',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+              onSubmitted: (_) => _submit(),
+            ),
+          ),
+          const SizedBox(width: 8),
+          IconButton(
+            tooltip: 'Add placeholder',
+            icon: const Icon(Icons.person_add, color: Colors.green),
+            onPressed: _submit,
+          ),
+        ],
       ),
     );
   }

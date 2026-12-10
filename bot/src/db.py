@@ -196,6 +196,27 @@ CREATE TABLE IF NOT EXISTS team_members(
   player_discord_id TEXT NOT NULL,
   UNIQUE(team_id, player_discord_id)
 );
+-- GGA Teams roster placeholders (Cayden 2026-12-10): a roster slot held
+-- by a Squabbit/Golf+ USERNAME for a player not yet in the app. When
+-- that player sets their Golf+ handle, claim_placeholders promotes the
+-- placeholder into a real team member + tournament registration.
+CREATE TABLE IF NOT EXISTS team_placeholders(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  placeholder_name TEXT NOT NULL COLLATE NOCASE,
+  created_at TEXT NOT NULL,
+  UNIQUE(team_id, placeholder_name)
+);
+-- GGA Teams waitlist: players who want a team but aren't on one yet.
+-- One row per Discord account per guild.
+CREATE TABLE IF NOT EXISTS teams_waitlist(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  guild_id TEXT NOT NULL,
+  discord_id TEXT NOT NULL,
+  golfplus_handle TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE(guild_id, discord_id)
+);
 CREATE TABLE IF NOT EXISTS tee_times(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
@@ -3974,6 +3995,196 @@ async def has_completed_round_team_card(db_path, tournament_id, team_id,
         "SELECT 1 FROM scorecards WHERE tournament_id = ? AND team_id = ?"
         " AND round_number = ? AND status IN ('pending','verified') LIMIT 1",
         (tournament_id, team_id, round_number),
+    )
+    return row is not None
+
+
+# ------------------------------------------------- team placeholders (GGA)
+async def add_team_placeholder(db_path, team_id, placeholder_name) -> bool:
+    """Hold a roster slot by name. True when inserted, False when the
+    name (case-insensitive) is already a placeholder on the team."""
+    _, rowcount = await _execute(
+        db_path,
+        "INSERT OR IGNORE INTO team_placeholders"
+        " (team_id, placeholder_name, created_at) VALUES (?,?,?)",
+        (team_id, placeholder_name, utcnow_iso()),
+    )
+    return rowcount == 1
+
+
+async def remove_team_placeholder(db_path, team_id,
+                                  placeholder_name) -> bool:
+    """Delete a placeholder by name (case-insensitive). True when a row
+    was deleted."""
+    _, rowcount = await _execute(
+        db_path,
+        "DELETE FROM team_placeholders WHERE team_id = ?"
+        " AND placeholder_name = ? COLLATE NOCASE",
+        (team_id, placeholder_name),
+    )
+    return rowcount > 0
+
+
+async def get_team_placeholders(db_path, team_id) -> list[dict]:
+    return await _fetchall(
+        db_path,
+        "SELECT team_id, placeholder_name FROM team_placeholders"
+        " WHERE team_id = ? ORDER BY placeholder_name COLLATE NOCASE ASC",
+        (team_id,),
+    )
+
+
+async def team_slot_count(db_path, team_id) -> int:
+    """Real members + placeholders: the roster size the per-format cap
+    applies to."""
+    row = await _fetchone(
+        db_path,
+        "SELECT (SELECT COUNT(*) FROM team_members WHERE team_id = ?)"
+        " + (SELECT COUNT(*) FROM team_placeholders WHERE team_id = ?)"
+        " AS c",
+        (team_id, team_id),
+    )
+    return int(row["c"]) if row else 0
+
+
+async def claim_placeholders(db_path, discord_id,
+                             golfplus_handle) -> list[dict]:
+    """Promote matching placeholders into real team memberships.
+
+    Finds placeholder rows on gga_teams tournaments only whose name
+    matches the player's Golf+ handle (case-insensitive) and claims
+    every one on the SAME team name — a team lives per tournament, so
+    one player holds the same team slot in each tournament of the
+    season (e.g. Alumec on Raiders in all 14 GGA Teams events), and
+    joining must place them on that team everywhere at once. Each
+    claimed row is deleted, the player joins the team, and is
+    registered for the tournament so they can play. Returns the list
+    of claimed {team_id, tournament_id, placeholder_name} dicts.
+
+    Idempotent: a second claim is a no-op (the placeholders are gone),
+    and a player already a real member of a matching team is not
+    re-claimed there. An empty handle claims nothing. A placeholder
+    on a DIFFERENTLY-named team is left alone (a player is on one
+    team); only the first team name's matches are claimed.
+    """
+    if not (golfplus_handle or "").strip():
+        return []
+    rows = await _fetchall(
+        db_path,
+        "SELECT tp.id, tp.team_id, tp.placeholder_name,"
+        " t.tournament_id, t.name AS team_name FROM team_placeholders tp"
+        " JOIN teams t ON t.id = tp.team_id"
+        " JOIN tournaments tour ON tour.id = t.tournament_id"
+        " WHERE tour.league = 'gga_teams'"
+        " AND tp.placeholder_name = ? COLLATE NOCASE"
+        " ORDER BY tp.team_id ASC, tp.id ASC",
+        (golfplus_handle.strip(),),
+    )
+    if not rows:
+        return []
+    team_name = (rows[0]["team_name"] or "").strip().lower()
+    claimed = []
+    for row in rows:
+        if (row["team_name"] or "").strip().lower() != team_name:
+            continue
+        members = await get_team_members(db_path, row["team_id"])
+        if any(m["discord_id"] == discord_id for m in members):
+            continue
+        await _execute(
+            db_path,
+            "DELETE FROM team_placeholders WHERE id = ?",
+            (row["id"],),
+        )
+        await add_team_member(db_path, row["team_id"], discord_id)
+        await register_player(db_path, row["tournament_id"], discord_id)
+        claimed.append({
+            "team_id": row["team_id"],
+            "tournament_id": row["tournament_id"],
+            "placeholder_name": row["placeholder_name"],
+        })
+    return claimed
+
+
+# ---------------------------------------------------- teams waitlist (GGA)
+async def add_to_teams_waitlist(db_path, guild_id, discord_id,
+                                golfplus_handle=None) -> bool:
+    """True when inserted, False when already waitlisted."""
+    _, rowcount = await _execute(
+        db_path,
+        "INSERT OR IGNORE INTO teams_waitlist"
+        " (guild_id, discord_id, golfplus_handle, created_at)"
+        " VALUES (?,?,?,?)",
+        (guild_id, discord_id, golfplus_handle, utcnow_iso()),
+    )
+    return rowcount == 1
+
+
+async def remove_from_teams_waitlist(db_path, guild_id, discord_id) -> bool:
+    _, rowcount = await _execute(
+        db_path,
+        "DELETE FROM teams_waitlist WHERE guild_id = ? AND discord_id = ?",
+        (guild_id, discord_id),
+    )
+    return rowcount > 0
+
+
+async def get_teams_waitlist(db_path, guild_id) -> list[dict]:
+    """Waitlist entries oldest first, joined with players for the
+    current display name / Golf+ handle (falling back to the snapshot
+    stored at join time)."""
+    return await _fetchall(
+        db_path,
+        "SELECT w.discord_id,"
+        " COALESCE(p.display_name, w.discord_id) AS display_name,"
+        " COALESCE(p.golfplus_handle, w.golfplus_handle) AS golfplus_handle,"
+        " w.created_at FROM teams_waitlist w"
+        " LEFT JOIN players p ON p.discord_id = w.discord_id"
+        " WHERE w.guild_id = ? ORDER BY w.created_at ASC",
+        (guild_id,),
+    )
+
+
+async def is_on_teams_waitlist(db_path, guild_id, discord_id) -> bool:
+    row = await _fetchone(
+        db_path,
+        "SELECT 1 FROM teams_waitlist WHERE guild_id = ? AND discord_id = ?",
+        (guild_id, discord_id),
+    )
+    return row is not None
+
+
+async def is_real_team_member(db_path, tournament_id, discord_id) -> bool:
+    """True when a real member of ANY team in the tournament."""
+    row = await _fetchone(
+        db_path,
+        "SELECT 1 FROM team_members tm JOIN teams t ON t.id = tm.team_id"
+        " WHERE t.tournament_id = ? AND tm.player_discord_id = ? LIMIT 1",
+        (tournament_id, discord_id),
+    )
+    return row is not None
+
+
+async def get_player_team(db_path, tournament_id,
+                          discord_id) -> dict | None:
+    """The team row the player is a real member of in the tournament,
+    else None."""
+    return await _fetchone(
+        db_path,
+        "SELECT t.* FROM teams t JOIN team_members tm ON tm.team_id = t.id"
+        " WHERE t.tournament_id = ? AND tm.player_discord_id = ?",
+        (tournament_id, discord_id),
+    )
+
+
+async def is_on_any_gga_team(db_path, discord_id) -> bool:
+    """True when a real member of any team in any gga_teams tournament."""
+    row = await _fetchone(
+        db_path,
+        "SELECT 1 FROM team_members tm JOIN teams t ON t.id = tm.team_id"
+        " JOIN tournaments tour ON tour.id = t.tournament_id"
+        " WHERE tour.league = 'gga_teams' AND tm.player_discord_id = ?"
+        " LIMIT 1",
+        (discord_id,),
     )
     return row is not None
 

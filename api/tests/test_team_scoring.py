@@ -71,11 +71,16 @@ class TeamScoringApiTestCase(ApiTestCase):
             r = self._create_mixed()
             self.assertEqual(r.status_code, 201, r.text)
             self.tid = r.json()["id"]
+            # GGA Teams rosters are admin-managed: self-register is
+            # refused (403 teams_admin_only), so the admin endpoint
+            # registers the squad members instead.
+            self._admin(True)
             for uid in ["1", "2", "3", "4", "5", "6"]:
                 rr = self.client.post(
-                    f"/api/tournaments/{self.tid}/register",
-                    headers=self.h(uid))
+                    f"/api/tournaments/{self.tid}/register/{uid}",
+                    headers=self.h("123"))
                 self.assertEqual(rr.status_code, 200, rr.text)
+            self._admin(False)
         return self.tid
 
     def _mk_team(self, uid, partner_uid):
