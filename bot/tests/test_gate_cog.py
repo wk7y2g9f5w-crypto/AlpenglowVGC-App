@@ -408,35 +408,38 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(photo["photo"], b"uploaded-bytes")
 
     async def test_gate_skips_avatar_for_placed_player(self):
-        # Alumec's portrait is placed (Josh): no likeness is ever
-        # stored for him at verification.
-        ix = self._interaction()
+        # A placed portrait (patched-in test id; AVATAR_PORTRAITS
+        # is empty since Josh was un-placed, 2026-12-10): no
+        # likeness is ever stored for them at verification.
+        with patch.object(cards, "AVATAR_PORTRAITS",
+                          frozenset({"777"})):
+            ix = self._interaction(member=FakeMember("777"))
 
-        async def _verify(session, name):
-            return ok_verification()
+            async def _verify(session, name):
+                return ok_verification()
 
-        async def _stats(session, user_id):
-            return None
+            async def _stats(session, user_id):
+                return None
 
-        async def _url(session, name):
-            return "https://example.invalid/avatar.png"
+            async def _url(session, name):
+                return "https://example.invalid/avatar.png"
 
-        async def _dl(session, url):
-            return (b"avatar-bytes", "image/png")
+            async def _dl(session, url):
+                return (b"avatar-bytes", "image/png")
 
-        with patch.object(golfplus, "verify_username",
-                          side_effect=_verify), \
-                patch.object(golfplus, "fetch_pro_stats",
-                             side_effect=_stats), \
-                patch.object(golfplus, "fetch_profile_image_url",
-                             side_effect=_url), \
-                patch.object(golfplus, "download_profile_image",
-                             side_effect=_dl):
-            await gate.handle_verification(
-                ix, "Alumec", "A friend", "34", "America/Denver", "")
+            with patch.object(golfplus, "verify_username",
+                              side_effect=_verify), \
+                    patch.object(golfplus, "fetch_pro_stats",
+                                 side_effect=_stats), \
+                    patch.object(golfplus, "fetch_profile_image_url",
+                                 side_effect=_url), \
+                    patch.object(golfplus, "download_profile_image",
+                                 side_effect=_dl):
+                await gate.handle_verification(
+                    ix, "Placed", "A friend", "34", "America/Denver", "")
         self.assertIsNone(await db.get_card_photo(
             self.db_path, gc.ALPENGLOW_GUILD_ID,
-            "636300639814549513"))
+            "777"))
 
     async def test_gate_verification_succeeds_when_golfplus_avatar_unreachable(
             self):

@@ -1858,7 +1858,7 @@ class TradingCard {
   final String? avatarSource;
 
   /// Bundled generated portrait asset (e.g.
-  /// `assets/avatars/636300639814549513.webp`), or null when the
+  /// `assets/avatars/777.webp`), or null when the
   /// player has no portrait yet — then the card shows the
   /// trait-drawn placeholder instead. Set by the API
   /// (`avatar_asset` on the card JSON, see bot/src/cards.py).
@@ -1873,7 +1873,7 @@ class TradingCard {
   final String? avatarUrl;
 
   /// True when the card's portrait is a placed bundled asset
-  /// (Cayden, 2026-12-09 -- Alumec's Josh): it is never
+  /// (Cayden, 2026-12-09): it is never
   /// regenerated, and a saved likeness never generates for this
   /// player. The Profile photo section shows the placed note
   /// when this is true and a photo is on file.
@@ -1906,6 +1906,13 @@ class TradingCard {
   /// 'needs_new_photo' | 'golfplus_blocked' | 'placed_portrait' |
   /// null when a generation is allowed now.
   final String? portraitLockReason;
+
+  /// Cost of a Cayden-only full card regeneration, in Wallet
+  /// credits, from the card JSON (`regen_cost_credits`, Cayden
+  /// 2026-12-10 12:07 MST): 0 for now — free — server-driven so
+  /// raising it later is one constant on the server. Shown in the
+  /// regen confirmation dialog; defaults to 0 on older responses.
+  final int regenCostCredits;
 
   /// Hide-my-stats (Cayden, 2026-12-09): true when the owner hid
   /// the BACK of their card from other players. The front — avatar,
@@ -1942,6 +1949,7 @@ class TradingCard {
     this.avatarFeatures,
     this.hasCardPhoto = false,
     this.avatarSource,
+    this.regenCostCredits = 0,
     this.hideStats = false,
     this.statsHidden = false,
   });
@@ -2000,6 +2008,7 @@ class TradingCard {
           (j['avatar_source'] as String?)?.trim().isNotEmpty == true
               ? (j['avatar_source'] as String).trim()
               : null,
+      regenCostCredits: (j['regen_cost_credits'] as num?)?.toInt() ?? 0,
       hideStats: j['hide_stats'] == true,
       statsHidden: j['stats_hidden'] == true,
     );

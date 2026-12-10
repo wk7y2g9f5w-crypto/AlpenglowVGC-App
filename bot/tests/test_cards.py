@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -59,11 +60,12 @@ class TestCardsPure(unittest.TestCase):
             self.assertIn(key, first)
 
     def test_avatar_asset_path(self):
-        # Alumec's portrait is Josh (Cayden, 2026-12-09); everyone
-        # else has no portrait yet and gets the placeholder.
-        self.assertEqual(
-            cards.avatar_asset_path("636300639814549513"),
-            "assets/avatars/636300639814549513.webp")
+        # Josh un-placed (Cayden, 2026-12-10): Alumec has no placed
+        # portrait any more — his card is free to regenerate its
+        # image, and everyone else has no portrait yet and gets the
+        # placeholder (or a stash claim at mint).
+        self.assertIsNone(
+            cards.avatar_asset_path("636300639814549513"))
         self.assertIsNone(cards.avatar_asset_path("123"))
         self.assertIsNone(cards.avatar_asset_path(None))
         self.assertIsNone(cards.avatar_asset_path(""))
@@ -277,23 +279,30 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await db.count_player_cards(self.db_path), 2)
 
     async def test_mint_carries_avatar_asset(self):
+        # A placed portrait (patched-in test id; AVATAR_PORTRAITS is
+        # empty since Josh was un-placed, 2026-12-10) rides on the
+        # card; a plain player gets the next stash avatar.
+        patcher = mock.patch.object(
+            cards, "AVATAR_PORTRAITS", frozenset({"777"}))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         card, _ = await db.mint_player_card(
-            self.db_path, GUILD, "636300639814549513", "Alumec")
+            self.db_path, GUILD, "777", "Placed")
         self.assertEqual(
             card["avatar_asset"],
-            "assets/avatars/636300639814549513.webp")
+            "assets/avatars/777.webp")
         plain, _ = await db.mint_player_card(
             self.db_path, GUILD, "111", "Alice")
         # No placed portrait -> the next stash avatar (stash-01:
-        # Alumec's mint took no claim).
+        # the placed mint took no claim).
         self.assertEqual(
             plain["avatar_asset"],
             "assets/avatars/stash/stash-01.webp")
         fetched = await db.get_player_card(
-            self.db_path, GUILD, "636300639814549513")
+            self.db_path, GUILD, "777")
         self.assertEqual(
             fetched["avatar_asset"],
-            "assets/avatars/636300639814549513.webp")
+            "assets/avatars/777.webp")
 
     async def test_mint_claims_stash_avatar_in_order(self):
         # Stash auto-assign (Cayden, 2026-12-09): everyone gets a
@@ -318,13 +327,21 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
                          "assets/avatars/stash/stash-01.webp")
 
     async def test_placed_portrait_never_gets_stash_claim(self):
+        # The placed-portrait mechanism (AVATAR_PORTRAITS is empty
+        # since Josh was un-placed, 2026-12-10) still holds: a
+        # placed player mints with the bundled asset and never
+        # claims a stash avatar. Patch in a test-only placed id.
+        patcher = mock.patch.object(
+            cards, "AVATAR_PORTRAITS", frozenset({"777"}))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         card, _ = await db.mint_player_card(
-            self.db_path, GUILD, "636300639814549513", "Alumec")
+            self.db_path, GUILD, "777", "Placed")
         self.assertEqual(
             card["avatar_asset"],
-            "assets/avatars/636300639814549513.webp")
+            "assets/avatars/777.webp")
         self.assertIsNone(await db.get_stash_claim(
-            self.db_path, GUILD, "636300639814549513"))
+            self.db_path, GUILD, "777"))
 
     async def test_empty_stash_mint_still_succeeds(self):
         # Claim all 45, then mint one more: placeholder, no failure.

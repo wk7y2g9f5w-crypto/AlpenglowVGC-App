@@ -107,16 +107,19 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(r2.json()["card"]["serial"], "GGA-S1-0001")
         self.assertEqual(r2.json()["card"]["id"], card["id"])
 
-    def test_mint_alumec_card_carries_josh_portrait(self):
-        # Alumec's avatar is Josh specifically (Cayden, 2026-12-09):
-        # his minted card advertises the bundled portrait asset.
+    def test_mint_alumec_card_no_longer_carries_josh_portrait(self):
+        # Josh un-placed (Cayden, 2026-12-10): Alumec's minted card
+        # no longer advertises the bundled Josh portrait — he gets
+        # a stash avatar like everyone else, and his card is free to
+        # regenerate its image.
         self._seed_profile("636300639814549513", "Alumec")
         self._fake_stats(RANKS_PAYLOAD)
         r = self._mint("636300639814549513")
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(
             r.json()["card"]["avatar_asset"],
-            "assets/avatars/636300639814549513.webp")
+            "assets/avatars/stash/stash-01.webp")
+        self.assertFalse(r.json()["card"]["placed"])
 
     # -- card photo (opt-in likeness reference, never shown) --------
     # 1x1 PNG bytes.
@@ -697,6 +700,14 @@ class CardsApiTestCase(ApiTestCase):
             f"/api/players/{uid}/card/regenerate",
             headers=self.h(caller))
 
+    def _patch_regen_cost(self, cost):
+        # Cost is server-driven (cards.CARD_REGEN_COST_CREDITS);
+        # patch the one constant, restore after the test.
+        orig = main.cards.CARD_REGEN_COST_CREDITS
+        main.cards.CARD_REGEN_COST_CREDITS = cost
+        self.addCleanup(setattr, main.cards, "CARD_REGEN_COST_CREDITS",
+                        orig)
+
     def test_owner_regen_rewrites_stats_and_rarity_same_serial(self):
         self._seed_profile()
         self._fake_stats(RANKS_PAYLOAD)
@@ -820,6 +831,97 @@ class CardsApiTestCase(ApiTestCase):
         versions = run(db.list_card_versions(self.db_path, GUILD,
                                              "123"))
         self.assertEqual(len(versions), 1)
+
+    def test_regen_cost_zero_records_zero_ledger_row(self):
+        # Cayden, 2026-12-10 12:07 MST: the regen costs 0 credits
+        # for now — free — but the charge is still recorded in the
+        # Wallet ledger so the cost is visible in history, and the
+        # card JSON carries the server-driven cost for the app.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        card = self._mint("123").json()["card"]
+        self.assertEqual(card["regen_cost_credits"], 0)
+        r = self._regen("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["card"]["regen_cost_credits"], 0)
+        entries = run(db.get_wallet_entries(self.db_path, self.CAYDEN))
+        charges = [e for e in entries if e["type"] == "card_regen"]
+        self.assertEqual(len(charges), 1)
+        self.assertEqual(charges[0]["amount"], 0)
+        self.assertIn("GGA-S1-0001", charges[0]["description"])
+
+    def test_regen_insufficient_balance_402_and_consumes_nothing(self):
+        # Once the cost is raised, a caller who cannot afford it
+        # gets 402 — and nothing is consumed: no regen used, no
+        # ledger row, the card untouched.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        # Auth upserts the caller (as a login would), so Cayden
+        # holds the 1,000-credit starting balance — price the regen
+        # above it to prove the 402.
+        self._patch_regen_cost(1500)
+        r = self._regen("123")
+        self.assertEqual(r.status_code, 402, r.text)
+        self.assertEqual(r.json()["code"], "insufficient_credits")
+        self.assertEqual(r.json()["cost"], 1500)
+        self.assertEqual(r.json()["balance"], 1000)
+        self.assertFalse(run(db.has_regenerated_card_this_season(
+            self.db_path, GUILD, "123")))
+        entries = run(db.get_wallet_entries(self.db_path, self.CAYDEN))
+        self.assertEqual(
+            [e for e in entries if e["type"] == "card_regen"], [])
+        card = run(db.get_player_card(self.db_path, GUILD, "123"))
+        self.assertEqual(card["rarity"], "common")
+        self.assertEqual(card["stats"]["strokes_gained"], 8.26)
+        # And the season's regen is still available once he can pay:
+        # lower the price below his 1,000-credit balance and it goes
+        # through, charging 500.
+        self._patch_regen_cost(500)
+        r = self._regen("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            run(db.get_wallet_balance(self.db_path, self.CAYDEN)),
+            500)
+
+    def test_regen_nonzero_cost_charges_caller_wallet(self):
+        # The charge path with a real price: Cayden's Wallet pays,
+        # the ledger records the negative amount, the balance drops.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        run(db.ensure_starting_balance(self.db_path, self.CAYDEN))
+        self.assertEqual(
+            run(db.get_wallet_balance(self.db_path, self.CAYDEN)),
+            1000)
+        self._patch_regen_cost(250)
+        r = self._regen("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["card"]["regen_cost_credits"], 250)
+        entries = run(db.get_wallet_entries(self.db_path, self.CAYDEN))
+        charges = [e for e in entries if e["type"] == "card_regen"]
+        self.assertEqual(len(charges), 1)
+        self.assertEqual(charges[0]["amount"], -250)
+        self.assertEqual(
+            run(db.get_wallet_balance(self.db_path, self.CAYDEN)),
+            750)
+
+    def test_regen_503_charges_nothing(self):
+        # The Golf+ 503 path charges nothing and consumes no
+        # regeneration — same as today, now with the ledger proving
+        # it.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._fake_stats(None)  # Golf+ unreachable at regen time.
+        r = self._regen("123")
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json()["code"], "golfplus_unavailable")
+        entries = run(db.get_wallet_entries(self.db_path, self.CAYDEN))
+        self.assertEqual(
+            [e for e in entries if e["type"] == "card_regen"], [])
+        self.assertFalse(run(db.has_regenerated_card_this_season(
+            self.db_path, GUILD, "123")))
 
     def test_regen_golfplus_unreachable_503_and_not_consumed(self):
         self._seed_profile()

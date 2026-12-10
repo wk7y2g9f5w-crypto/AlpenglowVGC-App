@@ -100,6 +100,56 @@ class WalletApiTestCase(ApiTestCase):
         self.assertEqual(r.status_code, 401, r.text)
 
     # -- purse payout ------------------------------------------------------
+    def test_old_schema_migrates_wallet_type_check(self):
+        # Cayden, 2026-12-10 12:07 MST: the wallet_ledger type CHECK
+        # gains 'card_regen' (Cayden-only card regeneration charge).
+        # A live DB predates the type — init_db must rebuild the
+        # table (SQLite can't ALTER a CHECK), preserving every row.
+        import os
+        import tempfile
+
+        import aiosqlite
+
+        async def build_legacy():
+            fd, legacy = tempfile.mkstemp(suffix=".db")
+            os.close(fd)
+            async with aiosqlite.connect(legacy) as con:
+                await con.execute(
+                    """CREATE TABLE wallet_ledger(
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      player_discord_id TEXT NOT NULL,
+                      amount INTEGER NOT NULL,
+                      type TEXT NOT NULL CHECK(type IN
+                        ('starting_balance','purse_earning',
+                         'bet_stake','bet_payout','adjustment')),
+                      tournament_id INTEGER,
+                      round_id INTEGER,
+                      description TEXT,
+                      created_at TEXT NOT NULL
+                    )"""
+                )
+                await con.execute(
+                    "INSERT INTO wallet_ledger (player_discord_id,"
+                    " amount, type, description, created_at)"
+                    " VALUES ('123', 1000, 'starting_balance',"
+                    " 'Welcome bonus', '2026-12-01')"
+                )
+                await con.commit()
+            return legacy
+
+        legacy = run(build_legacy())
+        self.addCleanup(os.remove, legacy)
+        run(db.init_db(legacy))  # must migrate, not lose the row
+        self.assertEqual(run(db.get_wallet_balance(legacy, "123")),
+                         1000)
+        # The widened check now accepts card_regen.
+        run(db.add_wallet_entry(legacy, "123", 0, "card_regen",
+                                description="Card regeneration — X"))
+        entries = run(db.get_wallet_entries(legacy, "123"))
+        charges = [e for e in entries if e["type"] == "card_regen"]
+        self.assertEqual(len(charges), 1)
+        self.assertEqual(charges[0]["amount"], 0)
+
     def test_purse_payout_on_complete(self):
         tid = self._mk_tournament(purse=10000)
         # 123 wins (72), 456 second (76). PGA: 18.0 / 10.9 normalized

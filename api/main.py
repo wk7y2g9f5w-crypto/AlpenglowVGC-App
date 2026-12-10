@@ -7122,7 +7122,14 @@ async def regenerate_player_card(discord_id: str,
     change. 404 when the player has no gate profile or no card;
     429 when a regeneration was already used this season; 503 when
     Golf+ is unreachable (stats cannot be re-pulled, so nothing is
-    rewritten and the season's regeneration is not consumed)."""
+    rewritten and the season's regeneration is not consumed).
+    Cost (Cayden, 2026-12-10 12:07 MST): cards.CARD_REGEN_COST_CREDITS
+    Wallet credits (0 for now — free), charged from the CALLER's
+    Wallet balance only on a successful regeneration and recorded in
+    wallet_ledger (type 'card_regen'; a 0-credit row is still
+    recorded). Insufficient balance returns 402
+    insufficient_credits and consumes nothing; the 503 path charges
+    nothing."""
     if user["discord_id"] != cards.CARD_REGEN_OWNER_ID:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -7153,6 +7160,24 @@ async def regenerate_player_card(discord_id: str,
                     "message": "This card was already regenerated once "
                                f"in season {cards.CARD_SEASON}."},
         )
+    # Cost check first (Cayden, 2026-12-10 12:07 MST): the charge
+    # lands only on success, but an unaffordable regen is refused
+    # before any work happens — nothing is rewritten and the
+    # season's regeneration is not consumed. Skipped while the
+    # cost is 0 (free), so no wallet read on the free path.
+    cost = cards.CARD_REGEN_COST_CREDITS
+    if cost > 0:
+        balance = await db.get_wallet_balance(DB_PATH,
+                                              user["discord_id"])
+        if balance < cost:
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail={"code": "insufficient_credits",
+                        "cost": cost, "balance": balance,
+                        "message": "Not enough Wallet credits to "
+                                   f"regenerate this card ({cost} "
+                                   f"credits, balance {balance})."},
+            )
     payload = await fetch_golfplus_pro_stats(profile["golf_user_id"])
     stats = (cards.parse_pro_stats(payload)
              if payload is not None else None)
@@ -7183,6 +7208,14 @@ async def regenerate_player_card(discord_id: str,
                     "message": "This card was already regenerated once "
                                f"in season {cards.CARD_SEASON}."},
         )
+    # Charge only on success: the 503 path above raises before any
+    # rewrite, and the 429 race above raises before any charge, so
+    # a failed regen never costs credits or consumes the season's
+    # regen. A 0-credit row is still recorded — the cost stays
+    # visible in Wallet history and the path stays testable.
+    await db.add_wallet_entry(
+        DB_PATH, user["discord_id"], -cost, "card_regen",
+        description=f"Card regeneration — {card['serial']}")
     return {"card": card, "created": False}
 
 
@@ -7642,8 +7675,10 @@ async def remove_my_golfplus_avatar(user: CurrentUser) -> dict:
 # card flips to the generated portrait (avatar_url) once it is ready.
 # Precedence: placed portrait (cards.AVATAR_PORTRAITS) > generated
 # portrait > stash avatar > trait-drawn placeholder. Generation is
-# skipped entirely for placed-portrait players (Alumec, HASKE23) —
-# their portraits are never regenerated or replaced.
+# skipped entirely for placed-portrait players — their portraits are
+# never regenerated or replaced. (No placed players right now:
+# HASKE23's placed portrait was retired 2026-12-09, Alumec's Josh
+# was un-placed 2026-12-10.)
 #
 # OpenAI call (verified against the OpenAI API docs, 2026-12-09):
 # POST https://api.openai.com/v1/images/edits, multipart/form-data,

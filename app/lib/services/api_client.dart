@@ -71,6 +71,10 @@ String friendlyApiMessage(ApiException e) {
       // The server composes the dated lock message;
       // surface it as-is.
       return e.message;
+    case 'insufficient_credits':
+      // The server composes the cost/balance message;
+      // surface it as-is.
+      return e.message;
     case 'golfplus_username_taken':
       return 'That Golf+ username is already linked to another Discord account.';
     case 'guild_check_unavailable':

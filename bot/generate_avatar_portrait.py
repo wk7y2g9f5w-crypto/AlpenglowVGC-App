@@ -39,9 +39,12 @@ Step 1 — print the exact prompt for a player:
     <discord_id>-golfplus-avatar.<ext>. The prompt to use is printed
     in full, with the two reference images to attach:
       * ~/workspace/goals/gga-team-league-format/files/avatar-head-josh-v2.png
-        (the Josh head reference — the head is ALWAYS this)
-      * ~/workspace/golf-companion-app/app/assets/avatars/636300639814549513.webp
-        (Alumec's v2 portrait — the style/quality anchor)
+        (the Josh head reference — cartoon style anchor; the head
+        shape follows the likeness photo's head shape relatively
+        closely, see portrait_prompt in src/cards.py)
+      * ~/workspace/goals/alpenglow-vgc-mobile-companion-app/files/
+        fantasy-players/josh.webp
+        (Josh — the GGA mascot portrait, saved for fantasy players)
     With no card in the DB (player not minted yet), it rolls a fresh
     random feature set and prints it — that set must then be stored
     on the card at mint time; do NOT use a fresh roll for a player
@@ -126,8 +129,9 @@ JOSH_HEAD_REFERENCE = (
     "~/workspace/goals/gga-team-league-format/files/"
     "avatar-head-josh-v2.png")
 STYLE_ANCHOR = (
-    "app/assets/avatars/636300639814549513.webp"
-    " (Alumec's v2 portrait — Josh, no jersey number)")
+    "~/workspace/goals/alpenglow-vgc-mobile-companion-app/files/"
+    "fantasy-players/josh.webp"
+    " (Josh — the GGA mascot portrait, saved for fantasy players)")
 
 MAX_BYTES = 2 * 1024 * 1024
 PHOTO_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}

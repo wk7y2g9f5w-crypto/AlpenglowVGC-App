@@ -50,7 +50,7 @@ void main() {
   testWidgets('placed note shows when placed with a photo on file',
       (tester) async {
     await _pumpNotes(tester, _card({
-      'avatar_asset': 'assets/avatars/636300639814549513.webp',
+      'avatar_asset': 'assets/avatars/777.webp',
       'placed': true,
       'has_card_photo': true,
     }));
@@ -62,7 +62,7 @@ void main() {
 
   testWidgets('placed note hides without a photo on file', (tester) async {
     await _pumpNotes(tester, _card({
-      'avatar_asset': 'assets/avatars/636300639814549513.webp',
+      'avatar_asset': 'assets/avatars/777.webp',
       'placed': true,
       'has_card_photo': false,
     }));

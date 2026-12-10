@@ -94,7 +94,7 @@ TEAM_SCORINGS = ("cumulative",)
 # _migrate. Never granted twice to the same player.
 WALLET_STARTING_BALANCE = 1000
 WALLET_ENTRY_TYPES = ("starting_balance", "purse_earning", "bet_stake",
-                      "bet_payout", "adjustment")
+                      "bet_payout", "adjustment", "card_regen")
 TEAM_SCORING_LABELS = {
     "cumulative": "Cumulative",
 }
@@ -355,13 +355,14 @@ CREATE TABLE IF NOT EXISTS tournament_leaders(
 -- credit, < 0 a debit. type is one of 'starting_balance' (the one-time
 -- 1,000-credit welcome grant), 'purse_earning' (tournament purse payout),
 -- 'bet_stake' / 'bet_payout' (reserved for betting — not built yet),
--- 'adjustment' (crew correction). Balance is SUM(amount) per player.
+-- 'adjustment' (crew correction), 'card_regen' (Cayden-only card
+-- regeneration charge, Cayden 2026-12-10). Balance is SUM(amount) per player.
 CREATE TABLE IF NOT EXISTS wallet_ledger(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   player_discord_id TEXT NOT NULL,
   amount INTEGER NOT NULL,
   type TEXT NOT NULL CHECK(type IN ('starting_balance','purse_earning',
-    'bet_stake','bet_payout','adjustment')),
+    'bet_stake','bet_payout','adjustment','card_regen')),
   tournament_id INTEGER REFERENCES tournaments(id) ON DELETE SET NULL,
   round_id INTEGER,
   description TEXT,
@@ -916,6 +917,10 @@ async def _migrate(db_path: str) -> None:
     - Rebuilds the scorecards table when casual_tee_time_id is missing:
       tournament_id becomes nullable and exactly one of tournament_id /
       casual_tee_time_id must be set (CHECK).
+    - Rebuilds the wallet_ledger table when its type CHECK predates
+      'card_regen' (Cayden-only card regeneration charge, Cayden
+      2026-12-10): SQLite can't ALTER a CHECK constraint, so the table
+      is copied into the new shape — all rows are preserved.
     - Adds casual_tee_times.format / matchplay_tee_time_id /
       altshot_tee_time_id when missing (casual formats).
     - Adds matchplay_tee_times.casual_tee_time_id and
@@ -1471,6 +1476,51 @@ async def _migrate(db_path: str) -> None:
             "CREATE INDEX IF NOT EXISTS idx_scorecards_casual"
             " ON scorecards(casual_tee_time_id)")
         await con.commit()
+
+        # wallet_ledger.type gains 'card_regen' (Cayden-only card
+        # regeneration charge, Cayden 2026-12-10). Rebuild with the new
+        # CHECK, preserving every row — the live DB predates the type,
+        # and SQLite can't ALTER a CHECK constraint.
+        cur = await con.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table'"
+            " AND name = 'wallet_ledger'"
+        )
+        row = await cur.fetchone()
+        wallet_sql = row[0] if row else ""
+        if "'card_regen'" not in wallet_sql:
+            await con.execute(
+                """CREATE TABLE wallet_ledger_new(
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  player_discord_id TEXT NOT NULL,
+                  amount INTEGER NOT NULL,
+                  type TEXT NOT NULL CHECK(type IN ('starting_balance',
+                    'purse_earning', 'bet_stake', 'bet_payout',
+                    'adjustment', 'card_regen')),
+                  tournament_id INTEGER REFERENCES tournaments(id)
+                    ON DELETE SET NULL,
+                  round_id INTEGER,
+                  description TEXT,
+                  created_at TEXT NOT NULL
+                )"""
+            )
+            await con.execute(
+                """INSERT INTO wallet_ledger_new
+                  (id, player_discord_id, amount, type, tournament_id,
+                   round_id, description, created_at)
+                SELECT id, player_discord_id, amount, type, tournament_id,
+                   round_id, description, created_at
+                FROM wallet_ledger"""
+            )
+            await con.execute("DROP TABLE wallet_ledger")
+            await con.execute(
+                "ALTER TABLE wallet_ledger_new RENAME TO wallet_ledger")
+            await con.execute(
+                "CREATE INDEX IF NOT EXISTS idx_wallet_player"
+                " ON wallet_ledger(player_discord_id)")
+            await con.execute(
+                "CREATE INDEX IF NOT EXISTS idx_wallet_tournament"
+                " ON wallet_ledger(tournament_id)")
+            await con.commit()
 
         # Casual formats on casual_tee_times: format + links to the existing
         # match-play / alt-shot engines.
@@ -2120,13 +2170,13 @@ def card_to_json(row: dict | None) -> dict | None:
     row["hide_stats"] = bool(row.get("hide_stats"))
     # Bundled generated portrait, when one exists for this player
     # (cards.AVATAR_PORTRAITS). None -> the app shows the trait-drawn
-    # placeholder. Alumec's portrait is Josh (see cards.py).
+    # placeholder.
     row["avatar_asset"] = cards.avatar_asset_path(row.get("discord_id"))
-    # Placed portrait (Cayden, 2026-12-09 -- Alumec's Josh): the
-    # card's portrait is a bundled asset that is never regenerated.
-    # The app shows the "placed" note in the photo section when
-    # this is true and a likeness is on file -- a saved photo never
-    # generates for these players.
+    # Placed portrait (Cayden, 2026-12-09): the card's portrait is a
+    # bundled asset that is never regenerated. The app shows the
+    # "placed" note in the photo section when this is true and a
+    # likeness is on file -- a saved photo never generates for these
+    # players.
     row["placed"] = row["avatar_asset"] is not None
     # Server-generated portrait (2026-12-09): defaults for card
     # dicts built without a DB lookup (e.g. the mint conflict path);
@@ -2140,6 +2190,12 @@ def card_to_json(row: dict | None) -> dict | None:
     # defaults cover card dicts built without a DB lookup.
     row.setdefault("next_portrait_eligible_at", None)
     row.setdefault("portrait_lock_reason", None)
+    # Cost of a Cayden-only full card regeneration, in Wallet
+    # credits (Cayden, 2026-12-10 12:07 MST): server-driven from
+    # cards.CARD_REGEN_COST_CREDITS (0 for now — free, updatable
+    # later by changing that one constant), so the app shows it in
+    # the regen confirmation dialog without hard-coding it.
+    row["regen_cost_credits"] = cards.CARD_REGEN_COST_CREDITS
     return row
 
 

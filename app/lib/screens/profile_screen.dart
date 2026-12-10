@@ -263,15 +263,16 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// stats and recomputes rarity, same serial. The portrait is
   /// untouched. Confirmation first: this rewrites the card.
   Future<void> _regenerateCard(String discordId) async {
+    final cost = _card?.regenCostCredits ?? 0;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Regenerate your card?'),
-        content: const Text(
+        content: Text(
             'This re-pulls your Golf+ stats and recomputes rarity, '
             'replacing what the card shows now. A card can only be '
             'regenerated once per season, and the portrait is not '
-            'touched.'),
+            'touched.\n\nCost: ${cost == 0 ? '0 credits — free for now' : '$cost credits'}.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),

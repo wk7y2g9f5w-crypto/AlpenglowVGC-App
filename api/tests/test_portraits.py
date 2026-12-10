@@ -18,6 +18,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 TESTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS_DIR))
@@ -286,6 +287,16 @@ class PortraitsApiTestCase(ApiTestCase):
     def _run_worker(self, uid="123", force=False):
         return run(main._generate_portrait_for_player(
             GUILD, uid, force=force))
+
+    def _place(self, uid="777"):
+        # Patch a test-only placed portrait id into
+        # cards.AVATAR_PORTRAITS (empty since Josh was un-placed,
+        # 2026-12-10) so the placed-portrait mechanism can still be
+        # tested without a real placed player.
+        patcher = mock.patch.object(
+            cards, "AVATAR_PORTRAITS", frozenset({uid}))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _queue(self):
         r = self.client.get("/api/cards/portrait-queue",
@@ -633,11 +644,12 @@ class PortraitsApiTestCase(ApiTestCase):
 
     # -- placed portraits always win, never generate -----------------
     def test_placed_portrait_wins_no_generation(self):
-        # Alumec's avatar is Josh (placed portrait, 2026-12-09).
-        # He is never regenerated (HASKE23 was un-placed in this
-        # build and regenerates from his stored features instead).
-        uid = "636300639814549513"
-        self._seed_profile(uid, "Alumec")
+        # A placed portrait (patched-in test id; AVATAR_PORTRAITS
+        # is empty since Josh was un-placed, 2026-12-10) is never
+        # regenerated.
+        uid = "777"
+        self._place(uid)
+        self._seed_profile(uid, "Placed")
         self._fake_stats(RANKS_PAYLOAD)
         self.assertEqual(self._mint(uid).status_code, 200)
         self.assertEqual(self._photo(uid).status_code, 200)
@@ -689,12 +701,12 @@ class PortraitsApiTestCase(ApiTestCase):
         self.assertEqual([q["discord_id"] for q in r.json()["queue"]],
                          ["456"])
         # A placed-portrait player with a likeness never queues.
-        self._seed_profile("636300639814549513", "Alumec")
-        self.assertEqual(
-            self._photo("636300639814549513").status_code, 200)
+        self._place("777")
+        self._seed_profile("777", "Placed")
+        self.assertEqual(self._photo("777").status_code, 200)
         r = self.client.get("/api/cards/portrait-queue",
                             headers=self.h("456"))
-        self.assertNotIn("636300639814549513",
+        self.assertNotIn("777",
                          [q["discord_id"] for q in r.json()["queue"]])
 
     # -- regenerate endpoint -----------------------------------------
@@ -729,18 +741,38 @@ class PortraitsApiTestCase(ApiTestCase):
         self.assertEqual(self._run_worker("123", force=True), "ready")
 
     def test_regenerate_409_for_placed_portrait(self):
-        self._seed_profile("636300639814549513", "Alumec")
+        self._place("777")
+        self._seed_profile("777", "Placed")
         self._fake_stats(RANKS_PAYLOAD)
-        self.assertEqual(self._mint("636300639814549513").status_code,
-                         200)
-        self.assertEqual(
-            self._photo("636300639814549513").status_code, 200)
+        self.assertEqual(self._mint("777").status_code, 200)
+        self.assertEqual(self._photo("777").status_code, 200)
         self._crew(True)
         r = self.client.post(
-            "/api/players/636300639814549513/card/portrait/regenerate",
+            "/api/players/777/card/portrait/regenerate",
             headers=self.h("456"))
         self.assertEqual(r.status_code, 409, r.text)
         self.assertEqual(r.json()["code"], "placed_portrait_exists")
+
+    def test_alumec_unplaced_can_regenerate(self):
+        # Josh un-placed (Cayden, 2026-12-10): Alumec's card is free
+        # to regenerate its image — no placed portrait, no 409.
+        uid = "636300639814549513"
+        self._seed_profile(uid, "Alumec")
+        self._fake_stats(RANKS_PAYLOAD)
+        self.assertEqual(self._mint(uid).status_code, 200)
+        r = self._photo(uid)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse(r.json()["placed"])
+        self.assertEqual(r.json()["portrait_status"], "pending")
+        card = self._card(uid)
+        self.assertFalse(card["placed"])
+        self.assertTrue(
+            card["avatar_asset"].startswith("assets/avatars/stash/"))
+        self._crew(True)
+        r = self._regenerate(uid)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["scheduled"])
+        self.assertEqual(r.json()["portrait_status"], "pending")
 
     # -- batch endpoint: process the whole queue at once ------------
     def test_process_queue_403_for_non_crew(self):
@@ -797,13 +829,13 @@ class PortraitsApiTestCase(ApiTestCase):
         self.assertEqual(self._queue(), [])
 
     def test_process_queue_skips_placed_and_ready(self):
-        # Placed portrait (Alumec) with a likeness: never in the queue.
-        self._seed_profile("636300639814549513", "Alumec")
+        # Placed portrait (patched-in test id) with a likeness:
+        # never in the queue.
+        self._place("777")
+        self._seed_profile("777", "Placed")
         self._fake_stats(RANKS_PAYLOAD)
-        self.assertEqual(self._mint("636300639814549513").status_code,
-                         200)
-        self.assertEqual(
-            self._photo("636300639814549513").status_code, 200)
+        self.assertEqual(self._mint("777").status_code, 200)
+        self.assertEqual(self._photo("777").status_code, 200)
         # 123 gets a ready portrait; 456 is still waiting.
         self._minted("123")
         self.assertEqual(self._photo("123").status_code, 200)
@@ -827,8 +859,7 @@ class PortraitsApiTestCase(ApiTestCase):
         # Driving the batch runner directly over a ready player or a
         # placed player generates nothing (already_ready /
         # skipped_placed, via the worker's own checks).
-        run(main._run_portrait_batch(
-            ["123", "636300639814549513"]))
+        run(main._run_portrait_batch(["123", "777"]))
         self.assertEqual(len(self.generate_calls), calls_before + 1)
         self.assertEqual(self._portrait_status("123"), "ready")
         self.assertFalse(main._portrait_batch_running)
@@ -940,6 +971,25 @@ class PortraitsApiTestCase(ApiTestCase):
                       "features say so", prompt)
         self.assertIn("DIMPLED GOLF-BALL HEAD", prompt)
         self.assertIn("NO number", prompt)
+        # Head-shape ruling (Cayden, 2026-12-10 12:05 MST —
+        # correction of the 12:00 "slim" ruling): the head is a
+        # dimpled golf-ball head in its natural ball style — not too
+        # slim, not the chunky round Josh-style ball — and its shape
+        # follows the likeness photo's head shape relatively closely.
+        self.assertIn("THE HEAD IS ALWAYS A DIMPLED GOLF-BALL HEAD",
+                      prompt)
+        self.assertIn("in its natural ball style", prompt)
+        self.assertIn("not too slim", prompt)
+        self.assertIn("NOT the chunky round Josh-style ball", prompt)
+        self.assertNotIn("SLIM DIMPLED", prompt)
+        self.assertNotIn("slimmer, oval", prompt)
+        self.assertNotIn("slim dimpled ball", prompt)
+        self.assertNotIn("chunky, dimpled white golf-ball head",
+                         prompt)
+        # The head/face SHAPE follows the photo's head shape
+        # relatively closely (face shape, proportions, jawline).
+        self.assertIn("head/face SHAPE follows the photo's head "
+                      "shape relatively closely", prompt)
         # No-skin ruling (Cayden, 2026-12-09 -- Baron + Goodknight):
         # the whole head, face included, is golf-ball surface.
         self.assertIn("no skin", prompt.lower())
@@ -976,6 +1026,19 @@ class PortraitsApiTestCase(ApiTestCase):
                                         likeness_kind="golfplus")
         self.assertIn("attached Golf+ avatar image", prompt2)
         self.assertIn("Morph the head into a golf ball", prompt2)
+        # Head-shape ruling, photo side: the head/face SHAPE follows
+        # the likeness's head shape relatively closely (face shape,
+        # proportions, jawline), rendered as the dimpled ball.
+        self.assertIn("head/face SHAPE follows the avatar's head "
+                      "shape", prompt2)
+        self.assertIn("rendered as that dimpled ball", prompt2)
+        self.assertNotIn("SLIM DIMPLED", prompt2)
+        self.assertNotIn("slim dimpled ball", prompt2)
+        prompt3 = cards.portrait_prompt(features, True)
+        self.assertIn("head/face SHAPE follows the photo's head "
+                      "shape relatively closely", prompt3)
+        self.assertNotIn("SLIM DIMPLED", prompt3)
+        self.assertNotIn("slim dimpled ball", prompt3)
 
     # -- OpenAI call shape (stubbed httpx, no network) --------------
     def test_generate_portrait_image_openai_call_shape(self):
@@ -1246,11 +1309,11 @@ class PortraitsApiTestCase(ApiTestCase):
         self.assertEqual(self._run_worker("123", force=True), "ready")
         self.assertEqual(len(self._generations("123")), 1)
         # Placed portraits cannot be voided (nothing generated).
-        self._seed_profile("636300639814549513", "Alumec")
+        self._place("777")
+        self._seed_profile("777", "Placed")
         self._fake_stats(RANKS_PAYLOAD)
-        self.assertEqual(
-            self._mint("636300639814549513").status_code, 200)
-        r = self._void("636300639814549513")
+        self.assertEqual(self._mint("777").status_code, 200)
+        r = self._void("777")
         self.assertEqual(r.status_code, 409, r.text)
         self.assertEqual(r.json()["code"], "placed_portrait_exists")
         # A non-ready portrait has nothing to void.
@@ -1408,8 +1471,9 @@ class PortraitsApiTestCase(ApiTestCase):
 
     # -- placed players get the `placed` flag, never a generation --
     def test_placed_upload_returns_placed_flag(self):
-        uid = "636300639814549513"
-        self._seed_profile(uid, "Alumec")
+        uid = "777"
+        self._place(uid)
+        self._seed_profile(uid, "Placed")
         self._fake_stats(RANKS_PAYLOAD)
         self.assertEqual(self._mint(uid).status_code, 200)
         r = self._photo(uid)

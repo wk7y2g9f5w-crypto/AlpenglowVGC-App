@@ -27,7 +27,7 @@ bool _hasImageOf<T extends ImageProvider>(WidgetTester tester) =>
 Map<String, dynamic> _alumecCardJson() => {
       'id': 1,
       'guild_id': '1552784688576466994',
-      'discord_id': '636300639814549513',
+      'discord_id': '777',
       'golfplus_username': 'Alumec',
       'card_season': 'S1',
       'serial': 'GGA-S1-0001',
@@ -232,15 +232,20 @@ void main() {
 
   testWidgets('portrait shown when the card carries an avatar asset',
       (WidgetTester tester) async {
+    // A real bundled asset: the test-only placed id 777 has no file
+    // (no placed portraits exist since Alumec's Josh was un-placed
+    // 2026-12-10), and Image.asset for a missing file falls back to
+    // the placeholder initials — so the render half of this test
+    // uses a stash asset, which the widget renders identically.
     final json = _alumecCardJson()
-      ..['avatar_asset'] = 'assets/avatars/636300639814549513.webp';
+      ..['avatar_asset'] = 'assets/avatars/stash/stash-07.webp';
     final card = TradingCard.fromJson(json);
     expect(card.avatarAsset,
-        'assets/avatars/636300639814549513.webp');
+        'assets/avatars/stash/stash-07.webp');
     await _pumpCard(tester, card);
     await _tick(tester, 5);
 
-    // The generated Josh portrait is an Image; the placeholder's
+    // The avatar asset is an Image; the placeholder's
     // initials are not drawn on top of it.
     expect(find.byType(Image), findsOneWidget);
     expect(find.text('AL'), findsNothing);
@@ -328,7 +333,7 @@ void main() {
     // Golf+ avatar reference (Cayden, 2026-12-09).
     final golfplus = TradingCard.fromJson({
       'golfplus_username': 'Alumec',
-      'discord_id': '636300639814549513',
+      'discord_id': '777',
       'card_season': 'S1',
       'serial': 'GGA-S1-0001',
       'rarity': 'common',
@@ -493,7 +498,7 @@ void main() {
   testWidgets('generated portrait shown when avatar_url + ready',
       (WidgetTester tester) async {
     final json = _alumecCardJson()
-      ..['avatar_url'] = '/api/players/636300639814549513/card/portrait'
+      ..['avatar_url'] = '/api/players/777/card/portrait'
       ..['portrait_status'] = 'ready';
     final card = TradingCard.fromJson(json);
     expect(card.portraitReady, isTrue);
@@ -510,8 +515,8 @@ void main() {
   testWidgets('placed portrait still wins over avatar_url',
       (WidgetTester tester) async {
     final json = _alumecCardJson()
-      ..['avatar_asset'] = 'assets/avatars/636300639814549513.webp'
-      ..['avatar_url'] = '/api/players/636300639814549513/card/portrait'
+      ..['avatar_asset'] = 'assets/avatars/777.webp'
+      ..['avatar_url'] = '/api/players/777/card/portrait'
       ..['portrait_status'] = 'ready';
     final card = TradingCard.fromJson(json);
     var calls = 0;
@@ -532,7 +537,7 @@ void main() {
   testWidgets('pending portrait falls back to placeholder, no fetch',
       (WidgetTester tester) async {
     final json = _alumecCardJson()
-      ..['avatar_url'] = '/api/players/636300639814549513/card/portrait'
+      ..['avatar_url'] = '/api/players/777/card/portrait'
       ..['portrait_status'] = 'pending';
     final card = TradingCard.fromJson(json);
     var calls = 0;
@@ -553,7 +558,7 @@ void main() {
   testWidgets('failed portrait falls back silently, no note',
       (WidgetTester tester) async {
     final json = _alumecCardJson()
-      ..['avatar_url'] = '/api/players/636300639814549513/card/portrait'
+      ..['avatar_url'] = '/api/players/777/card/portrait'
       ..['portrait_status'] = 'failed';
     final card = TradingCard.fromJson(json);
     var calls = 0;
@@ -573,7 +578,7 @@ void main() {
   testWidgets('portrait fetch error or 404 falls back to placeholder',
       (WidgetTester tester) async {
     final json = _alumecCardJson()
-      ..['avatar_url'] = '/api/players/636300639814549513/card/portrait'
+      ..['avatar_url'] = '/api/players/777/card/portrait'
       ..['portrait_status'] = 'ready';
     final card = TradingCard.fromJson(json);
 
@@ -605,7 +610,7 @@ void main() {
     }
 
     final json = _alumecCardJson()
-      ..['avatar_url'] = '/api/players/636300639814549513/card/portrait'
+      ..['avatar_url'] = '/api/players/777/card/portrait'
       ..['portrait_status'] = 'ready';
     final card = TradingCard.fromJson(json);
     await _pumpCard(tester, card, portraitFetcher: countingFetch);
@@ -646,7 +651,7 @@ void main() {
     // portrait and the trait-drawn placeholder flashed. The
     // in-memory cache serves a remount synchronously instead.
     final json = _alumecCardJson()
-      ..['avatar_url'] = '/api/players/636300639814549513/card/portrait'
+      ..['avatar_url'] = '/api/players/777/card/portrait'
       ..['portrait_status'] = 'ready';
     final card = TradingCard.fromJson(json);
     var calls = 0;
@@ -679,7 +684,7 @@ void main() {
     // A regenerated portrait (void/regenerate) must still appear:
     // a new version/status refetches once, even with the cache.
     final json = _alumecCardJson()
-      ..['avatar_url'] = '/api/players/636300639814549513/card/portrait'
+      ..['avatar_url'] = '/api/players/777/card/portrait'
       ..['portrait_status'] = 'ready';
     final card = TradingCard.fromJson(json);
     var calls = 0;
@@ -730,11 +735,11 @@ void main() {
 
     final placed = TradingCard.fromJson({
       'golfplus_username': 'Alumec',
-      'discord_id': '636300639814549513',
+      'discord_id': '777',
       'card_season': 'S1',
       'serial': 'GGA-S1-0001',
       'rarity': 'common',
-      'avatar_asset': 'assets/avatars/636300639814549513.webp',
+      'avatar_asset': 'assets/avatars/777.webp',
       'placed': true,
       'has_card_photo': true,
     });
