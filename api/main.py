@@ -8486,7 +8486,10 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
     prompt = cards.portrait_prompt(
         features, photo is not None,
         likeness_kind=(photo.get("source") or "upload")
-        if photo is not None else "photo")
+        if photo is not None else "photo",
+        # Tier 2+ is full art: the prompt asks for a full-body
+        # image on a course scene (Cayden, 2026-12-10 14:41 MST).
+        foil_tier=card.get("foil_tier") or 0)
     await db.mark_portrait_pending(DB_PATH, guild_id, did)
     api_key = os.environ.get("OPENAI_API_KEY") or ""
     if not api_key:

@@ -1040,6 +1040,49 @@ class PortraitsApiTestCase(ApiTestCase):
         self.assertNotIn("SLIM DIMPLED", prompt3)
         self.assertNotIn("slim dimpled ball", prompt3)
 
+    def test_prompt_full_art_for_tier_2_plus(self):
+        # Full art (Cayden, 2026-12-10 14:41 MST): Tier 2+ is a
+        # full-body image on a course scene (one of mountain
+        # ranges / forest trees / flat horizons, picked at random
+        # per generation); Tier 4 adds full textures throughout.
+        # Tier 0/1 stay the head-and-shoulders shot.
+        features = {
+            "hair": "curly", "hair_colour": "ginger",
+            "eyes": "wide", "eye_colour": "green",
+            "eyebrows": "bushy", "ears": "sticking out",
+            "nose": "round", "cap_colour": "red",
+            "cap_style": "forwards", "jersey_colour": "teal",
+            "facial_hair": "clean shaven", "expression": "focused",
+            "background": "golf course", "pose": "arms crossed"}
+        headshot = cards.portrait_prompt(features, False)
+        self.assertIn("head-and-shoulders shot", headshot)
+        self.assertNotIn("FULL-BODY", headshot)
+        self.assertNotIn("Course scene", headshot)
+        tier1 = cards.portrait_prompt(features, False, foil_tier=1)
+        self.assertIn("head-and-shoulders shot", tier1)
+        self.assertNotIn("FULL-BODY", tier1)
+        for tier in (2, 3):
+            prompt = cards.portrait_prompt(features, False,
+                                           foil_tier=tier)
+            self.assertIn("FULL-BODY shot", prompt)
+            self.assertIn("full body visible head to toe", prompt)
+            self.assertIn("Course scene:", prompt)
+            self.assertTrue(any(
+                scene in prompt
+                for scene in cards.FULL_ART_SCENES))
+            self.assertNotIn("head-and-shoulders", prompt)
+            self.assertNotIn("Background: golf course", prompt)
+            self.assertNotIn("FULL TEXTURES", prompt)
+        tier4 = cards.portrait_prompt(features, False, foil_tier=4)
+        self.assertIn("FULL-BODY shot", tier4)
+        self.assertIn("Course scene:", tier4)
+        self.assertIn("FULL TEXTURES throughout", tier4)
+        # The no-skin / coloured-hair rules still hold on the
+        # full-art prompt.
+        self.assertIn("DIMPLED GOLF-BALL HEAD", tier4)
+        self.assertIn("bold cartoon hair in their feature colour",
+                      tier4)
+
     # -- OpenAI call shape (stubbed httpx, no network) --------------
     def test_generate_portrait_image_openai_call_shape(self):
         import base64

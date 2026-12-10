@@ -120,6 +120,17 @@ Future<void> _tick(WidgetTester tester, [int ticks = 1]) async {
   }
 }
 
+/// Gradient colours of the [Container] with the given key — for
+/// telling the foil tiers apart (border and nameplate gradients
+/// differ per tier).
+List<Color> _gradientColors(WidgetTester tester, String key) {
+  final container =
+      tester.widget<Container>(find.byKey(Key(key)));
+  final decoration = container.decoration as BoxDecoration;
+  final gradient = decoration.gradient as LinearGradient;
+  return gradient.colors;
+}
+
 void main() {
   // The generated-portrait cache is static: reset it per test so
   // one test's fetch never satisfies the next test's.
@@ -757,5 +768,125 @@ void main() {
     expect(plain.placed, isFalse);
     expect(plain.nextPortraitEligibleAt, isNull);
     expect(plain.portraitLockReason, isNull);
+  });
+
+  test('foil tier parses, defaults to 0', () {
+    // Foil tiers (Cayden, 2026-12-10 14:41 MST): the card JSON
+    // carries `foil_tier` (0-4); older responses without it read
+    // as no foil.
+    final tier3 = TradingCard.fromJson(
+        _alumecCardJson()..['foil_tier'] = 3);
+    expect(tier3.foilTier, 3);
+    final plain = TradingCard.fromJson(_alumecCardJson());
+    expect(plain.foilTier, 0);
+    final explicit = TradingCard.fromJson(
+        _alumecCardJson()..['foil_tier'] = 0);
+    expect(explicit.foilTier, 0);
+  });
+
+  testWidgets('tier 1 card shows the basic holo treatment',
+      (WidgetTester tester) async {
+    // Tier 1 (Cayden, 2026-12-10 14:41 MST): the holo gradient
+    // border, a shimmer layer over the face, and a foil nameplate
+    // — headshot layout, no full art.
+    final card = TradingCard.fromJson(
+        _alumecCardJson()..['foil_tier'] = 1);
+    await _pumpCard(tester, card);
+
+    expect(find.byKey(const Key('foil-border')), findsOneWidget);
+    expect(find.byKey(const Key('foil-shimmer')), findsOneWidget);
+    expect(find.byKey(const Key('foil-nameplate')), findsOneWidget);
+    expect(find.byKey(const Key('foil-full-art')), findsNothing);
+    expect(find.byKey(const Key('foil-dimples')), findsNothing);
+    // The border is the basic holo rainbow (red first) and the
+    // nameplate the pastel rainbow.
+    expect(_gradientColors(tester, 'foil-border').first,
+        const Color(0xFFEF4444));
+    expect(_gradientColors(tester, 'foil-nameplate').first,
+        const Color(0xFFFFD6E8));
+    expect(find.text('GGA-S1-0001'), findsOneWidget);
+
+    // Flip to the back: the foil border rides along — the card
+    // is foil on both faces.
+    await tester.tap(find.byType(TradingCardWidget));
+    await _tick(tester, 40);
+    expect(find.text('PERSONAL BESTS'), findsOneWidget);
+    expect(find.byKey(const Key('foil-border')), findsOneWidget);
+    expect(find.byKey(const Key('foil-shimmer')), findsOneWidget);
+    expect(find.byKey(const Key('foil-nameplate')), findsOneWidget);
+  });
+
+  testWidgets('tier 2 card is full art with the holo treatment',
+      (WidgetTester tester) async {
+    // Tier 2 "Full art holo": the portrait fills the whole front
+    // face, with the same basic holo border/shimmer/nameplate.
+    final card = TradingCard.fromJson(
+        _alumecCardJson()..['foil_tier'] = 2);
+    await _pumpCard(tester, card);
+
+    expect(find.byKey(const Key('foil-full-art')), findsOneWidget);
+    expect(find.byKey(const Key('foil-border')), findsOneWidget);
+    expect(find.byKey(const Key('foil-shimmer')), findsOneWidget);
+    expect(find.byKey(const Key('foil-nameplate')), findsOneWidget);
+    expect(find.byKey(const Key('foil-dimples')), findsNothing);
+    expect(_gradientColors(tester, 'foil-border').first,
+        const Color(0xFFEF4444));
+    expect(_gradientColors(tester, 'foil-nameplate').first,
+        const Color(0xFFFFD6E8));
+    expect(find.text('GGA-S1-0001'), findsOneWidget);
+  });
+
+  testWidgets('tier 3 card is full art with rainbow foil',
+      (WidgetTester tester) async {
+    // Tier 3: same full art as Tier 2, but the border is the
+    // vivid rainbow and the nameplate the vivid pastel rainbow.
+    final card = TradingCard.fromJson(
+        _alumecCardJson()..['foil_tier'] = 3);
+    await _pumpCard(tester, card);
+
+    expect(find.byKey(const Key('foil-full-art')), findsOneWidget);
+    expect(find.byKey(const Key('foil-border')), findsOneWidget);
+    expect(find.byKey(const Key('foil-shimmer')), findsOneWidget);
+    expect(find.byKey(const Key('foil-nameplate')), findsOneWidget);
+    expect(find.byKey(const Key('foil-dimples')), findsNothing);
+    expect(_gradientColors(tester, 'foil-border').first,
+        const Color(0xFFDC2626));
+    expect(_gradientColors(tester, 'foil-nameplate').first,
+        const Color(0xFFFFB3D9));
+    expect(find.text('GGA-S1-0001'), findsOneWidget);
+  });
+
+  testWidgets('tier 4 card is full art with gold dimpled border',
+      (WidgetTester tester) async {
+    // Tier 4: full art, a gold border textured with dimples like
+    // a golf ball, and a silver-hue foil (nameplate + shimmer).
+    final card = TradingCard.fromJson(
+        _alumecCardJson()..['foil_tier'] = 4);
+    await _pumpCard(tester, card);
+
+    expect(find.byKey(const Key('foil-full-art')), findsOneWidget);
+    expect(find.byKey(const Key('foil-border')), findsOneWidget);
+    expect(find.byKey(const Key('foil-dimples')), findsOneWidget);
+    expect(find.byKey(const Key('foil-shimmer')), findsOneWidget);
+    expect(find.byKey(const Key('foil-nameplate')), findsOneWidget);
+    // Gold border, silver nameplate.
+    expect(_gradientColors(tester, 'foil-border').first,
+        const Color(0xFFB8860B));
+    expect(_gradientColors(tester, 'foil-nameplate').first,
+        const Color(0xFFE5E7EB));
+    expect(find.text('GGA-S1-0001'), findsOneWidget);
+  });
+
+  testWidgets('non-foil card shows no foil treatment',
+      (WidgetTester tester) async {
+    final card = TradingCard.fromJson(_alumecCardJson());
+    await _pumpCard(tester, card);
+
+    expect(find.byKey(const Key('foil-border')), findsNothing);
+    expect(find.byKey(const Key('foil-shimmer')), findsNothing);
+    expect(find.byKey(const Key('foil-nameplate')), findsNothing);
+    expect(find.byKey(const Key('foil-full-art')), findsNothing);
+    expect(find.byKey(const Key('foil-dimples')), findsNothing);
+    expect(find.text('GGA-S1-0001'), findsOneWidget);
   });
 }

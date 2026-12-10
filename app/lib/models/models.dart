@@ -1915,6 +1915,16 @@ class TradingCard {
   /// regen confirmation dialog; defaults to 0 on older responses.
   final int regenCostCredits;
 
+  /// Foil tier (Cayden, 2026-12-10 14:41 MST): 0 = no foil,
+  /// 1 = basic holo, 2 = Full art holo (full-body portrait on a
+  /// course scene), 3 = Tier 2 with rainbow foil, 4 = full art
+  /// with full textures, a gold dimpled border and silver-hue foil.
+  /// Uncommon cards never foil. Purely visual: the widget adds a
+  /// shimmer, a foil border and a foil nameplate (and the full-art
+  /// layout at Tier 2+); it never changes stats or serial.
+  /// Defaults to 0 on older responses.
+  final int foilTier;
+
   /// Hide-my-stats (Cayden, 2026-12-09): true when the owner hid
   /// the BACK of their card from other players. The front — avatar,
   /// wins, handicap, rarity, the card itself — is always visible.
@@ -1951,6 +1961,7 @@ class TradingCard {
     this.hasCardPhoto = false,
     this.avatarSource,
     this.regenCostCredits = 0,
+    this.foilTier = 0,
     this.hideStats = false,
     this.statsHidden = false,
   });
@@ -2010,6 +2021,7 @@ class TradingCard {
               ? (j['avatar_source'] as String).trim()
               : null,
       regenCostCredits: (j['regen_cost_credits'] as num?)?.toInt() ?? 0,
+      foilTier: (j['foil_tier'] as num?)?.toInt() ?? 0,
       hideStats: j['hide_stats'] == true,
       statsHidden: j['stats_hidden'] == true,
     );

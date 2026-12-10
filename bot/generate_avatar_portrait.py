@@ -183,9 +183,11 @@ async def _card_source(db_path, discord_id):
     """Stored random features + likeness-reference presence for one
     player.
 
-    Returns (features, has_photo, photo_path_or_None, fresh, source).
-    ``source`` is 'upload' (a card photo the player took),
-    'golfplus' (their Golf+ avatar photo), or None. A missing or
+    Returns (features, has_photo, photo_path_or_None, fresh,
+    source, foil_tier). ``source`` is 'upload' (a card photo the
+    player took), 'golfplus' (their Golf+ avatar photo), or None.
+    ``foil_tier`` is the card's foil tier (0 when unminted) — Tier
+    2+ generations use the full-art prompt. A missing or
     empty stored set rolls a FRESH random set — callers must not use
     that fresh roll for a player who already has a card (their stored
     set is the truth); it is only for pre-mint players.
@@ -210,6 +212,7 @@ async def _card_source(db_path, discord_id):
             card = None
             photo = None
     features = (card or {}).get("avatar_features") or {}
+    foil_tier = int((card or {}).get("foil_tier") or 0)
     fresh = False
     if not features:
         features = cards.random_avatar_features()
@@ -231,7 +234,7 @@ async def _card_source(db_path, discord_id):
             os.getcwd(), f"{discord_id}-{stem}.{ext}")
         with open(photo_path, "wb") as f:
             f.write(photo["photo"])
-    return features, photo is not None, photo_path, fresh, source
+    return features, photo is not None, photo_path, fresh, source, foil_tier
 
 
 def _load_stash_registry(stash_dir):
@@ -489,11 +492,14 @@ def main():
         return _assign_stash(did, args)
 
     if not args.place:
-        features, has_photo, photo_path, fresh, source = asyncio.run(
+        features, has_photo, photo_path, fresh, source, foil_tier = asyncio.run(
             _card_source(args.db, did))
         if has_photo:
             print(f"Likeness reference on file: "
                   f"{'Golf+ avatar' if source == 'golfplus' else 'card photo'}")
+        if foil_tier >= 2:
+            print(f"Foil tier {foil_tier}: full-art prompt — "
+                  f"full-body portrait on a course scene")
         else:
             print("Likeness reference on file: no")
         if photo_path:
@@ -514,7 +520,8 @@ def main():
         print("Prompt (attach the Josh head reference + style anchor"
               + ref_note + "):")
         print(portrait_prompt(features, has_photo,
-                              likeness_kind=source or "photo"))
+                              likeness_kind=source or "photo",
+                              foil_tier=foil_tier))
         print()
         print("Step 2, once the portrait is generated:")
         print(f"  python3 generate_avatar_portrait.py {did} "

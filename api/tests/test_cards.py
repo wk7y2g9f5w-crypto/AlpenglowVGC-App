@@ -7,6 +7,7 @@
 """
 import sys
 from pathlib import Path
+from unittest import mock
 
 TESTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS_DIR))
@@ -106,6 +107,26 @@ class CardsApiTestCase(ApiTestCase):
         self.assertFalse(r2.json()["created"])
         self.assertEqual(r2.json()["card"]["serial"], "GGA-S1-0001")
         self.assertEqual(r2.json()["card"]["id"], card["id"])
+
+    def test_mint_rolls_foil_tier(self):
+        # Foil tier (Cayden, 2026-12-10 14:41 MST): the mint roll
+        # lands on the card JSON as an int tier 0-4. Forced here,
+        # never statistics.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        with mock.patch.object(db.cards, "roll_foil_tier",
+                               return_value=3):
+            r = self._mint("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["card"]["foil_tier"], 3)
+        # A second player rolls a miss.
+        self._seed_profile(uid="456", username="Plain",
+                           golf_user_id=999998)
+        with mock.patch.object(db.cards, "roll_foil_tier",
+                               return_value=0):
+            r = self._mint("456")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["card"]["foil_tier"], 0)
 
     def test_mint_alumec_card_no_longer_carries_josh_portrait(self):
         # Josh un-placed (Cayden, 2026-12-10): Alumec's minted card
@@ -849,6 +870,37 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(versions[1]["stats"]["strokes_gained"], 5.5)
         self.assertEqual(versions[1]["rarity"], "rare")
 
+    def test_regen_redetermines_foil_tier(self):
+        # Regen re-determines the foil tier with the new rarity
+        # (Cayden, 2026-12-10 14:41 MST): a Common card that
+        # becomes Epic on regen is guaranteed at least Tier 1, and
+        # the snapshot keeps the old tier. The real roll is used
+        # (no mock): Epic's T1 chance is 1/1.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        with mock.patch.object(db.cards, "roll_foil_tier",
+                               return_value=0):
+            card = self._mint("123").json()["card"]
+        self.assertEqual(card["rarity"], "common")
+        self.assertEqual(card["foil_tier"], 0)
+        sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
+                                   "123"))
+        run(db.record_season_points(self.db_path, sid, self.t_open,
+                                    [("123", 1, 20)]))
+        run(db.record_season_points(self.db_path, sid, self.t_inprog,
+                                    [("123", 1, 20)]))
+        r = self._regen("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        live = r.json()["card"]
+        self.assertEqual(live["rarity"], "epic")
+        self.assertGreaterEqual(live["foil_tier"], 1)
+        versions = run(db.list_card_versions(self.db_path, GUILD,
+                                             "123"))
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(versions[0]["reason"], "card_regen")
+        self.assertEqual(versions[0]["rarity"], "common")
+        self.assertEqual(versions[0]["foil_tier"], 0)
+
     def test_regen_cost_zero_records_zero_ledger_row(self):
         # Cayden, 2026-12-10 12:07 MST: the regen costs 0 credits
         # for now — free — but the charge is still recorded in the
@@ -1058,6 +1110,95 @@ class CardsApiTestCase(ApiTestCase):
             legacy, GUILD, "123", cost_charged=250)))
         self.assertEqual(run(db.count_card_regenerations_this_season(
             legacy, GUILD, "123")), 2)
+
+    def test_old_schema_migrates_foil_tier_columns(self):
+        # Foil tiers (Cayden, 2026-12-10 14:41 MST):
+        # player_cards.foil_tier and player_card_versions.
+        # foil_tier are added by _migrate — a live DB predates
+        # them. Existing cards/versions default to tier 0 (NO
+        # retroactive roll); rows are preserved, and a new mint on
+        # the migrated DB works.
+        import os
+        import tempfile
+
+        import aiosqlite
+
+        async def build_legacy():
+            fd, legacy = tempfile.mkstemp(suffix=".db")
+            os.close(fd)
+            async with aiosqlite.connect(legacy) as con:
+                await con.execute(
+                    """CREATE TABLE player_cards(
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      guild_id TEXT NOT NULL,
+                      discord_id TEXT NOT NULL,
+                      golfplus_username TEXT NOT NULL,
+                      card_season TEXT NOT NULL DEFAULT 'S1',
+                      serial TEXT NOT NULL UNIQUE,
+                      rarity TEXT NOT NULL DEFAULT 'common',
+                      edition TEXT NOT NULL DEFAULT '1/1',
+                      minted_at TEXT NOT NULL,
+                      stats_json TEXT,
+                      featured_json TEXT,
+                      avatar_traits_json TEXT NOT NULL DEFAULT '{}',
+                      avatar_features_json TEXT NOT NULL DEFAULT '{}',
+                      hide_stats INTEGER NOT NULL DEFAULT 0,
+                      updated_at TEXT NOT NULL,
+                      UNIQUE(guild_id, discord_id, card_season)
+                    )"""
+                )
+                await con.execute(
+                    "INSERT INTO player_cards (guild_id, discord_id,"
+                    " golfplus_username, card_season, serial, rarity,"
+                    " edition, minted_at, updated_at)"
+                    " VALUES ('test-guild-999', '123', 'Alumec', 'S1',"
+                    " 'GGA-S1-0001', 'common', '1/1',"
+                    " '2026-12-09T08:20:00', '2026-12-09T08:20:00')"
+                )
+                await con.execute(
+                    """CREATE TABLE player_card_versions(
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      guild_id TEXT NOT NULL,
+                      discord_id TEXT NOT NULL,
+                      card_season TEXT NOT NULL,
+                      serial TEXT NOT NULL,
+                      stats_json TEXT,
+                      rarity TEXT NOT NULL,
+                      featured_json TEXT,
+                      portrait_version TEXT,
+                      avatar_asset TEXT,
+                      reason TEXT NOT NULL,
+                      saved_at TEXT NOT NULL
+                    )"""
+                )
+                await con.execute(
+                    "INSERT INTO player_card_versions (guild_id,"
+                    " discord_id, card_season, serial, rarity, reason,"
+                    " saved_at) VALUES ('test-guild-999', '123', 'S1',"
+                    " 'GGA-S1-0001', 'common', 'card_regen',"
+                    " '2026-12-10T10:00:00')"
+                )
+                await con.commit()
+            return legacy
+
+        legacy = run(build_legacy())
+        self.addCleanup(os.remove, legacy)
+        run(db.init_db(legacy))  # must migrate, not lose the rows
+        card = run(db.get_player_card(legacy, GUILD, "123"))
+        self.assertIsNotNone(card)
+        self.assertEqual(card["serial"], "GGA-S1-0001")
+        self.assertEqual(card["foil_tier"], 0)
+        versions = run(db.list_card_versions(legacy, GUILD, "123"))
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(versions[0]["foil_tier"], 0)
+        # And a new mint on the migrated DB rolls a tier normally.
+        with mock.patch.object(db.cards, "roll_foil_tier",
+                               return_value=2):
+            minted, created = run(db.mint_player_card(
+                legacy, GUILD, "456", "Plain"))
+        self.assertTrue(created)
+        self.assertEqual(minted["serial"], "GGA-S1-0002")
+        self.assertEqual(minted["foil_tier"], 2)
 
     # -- featured round --------------------------------------------------
     def test_featured_set_clear_crew_only(self):

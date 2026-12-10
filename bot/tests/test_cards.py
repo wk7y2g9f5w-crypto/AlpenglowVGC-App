@@ -136,6 +136,67 @@ class TestCardsPure(unittest.TestCase):
         self.assertEqual(f(1, [2], False, [5]), "epic")
         self.assertEqual(f(3, [], True), "legendary")
 
+    def test_roll_foil_tier(self):
+        # Foil tiers (Cayden, 2026-12-10 14:41 MST): each tier is
+        # rolled independently from highest (T4) to lowest (T1);
+        # the card gets the highest tier it hits, or 0 for no
+        # foil. Epic is guaranteed at least T1, Legendary at least
+        # T2, Uncommon never foils. The roll is forced with a fake
+        # RNG, never statistics.
+        class FixedRoll:
+            def __init__(self, values):
+                self.values = list(values)
+                self.calls = []
+
+            def randrange(self, n):
+                self.calls.append(n)
+                return self.values.pop(0)
+
+        # Epic with T4/T3/T2 missing still lands T1 (its T1
+        # chance is 1/1 — randrange(1) is always 0).
+        epic = FixedRoll([1, 1, 1, 0])
+        self.assertEqual(cards.roll_foil_tier("epic", epic), 1)
+        self.assertEqual(epic.calls, [75, 25, 5, 1])
+        # Legendary with T4/T3 missing lands T2 (its T2 chance is
+        # 1/1) — and it has no T1 roll at all.
+        leg = FixedRoll([1, 1, 0])
+        self.assertEqual(cards.roll_foil_tier("legendary", leg), 2)
+        self.assertEqual(leg.calls, [25, 10, 1])
+        # Uncommon never rolls at all (Cayden, 2026-12-10 14:45
+        # MST: no foil for Uncommon).
+        class NeverRolls:
+            def randrange(self, n):
+                raise AssertionError("no roll for Uncommon")
+
+        self.assertEqual(
+            cards.roll_foil_tier("uncommon", NeverRolls()), 0)
+        # Highest tier hit wins: Common, T4 miss, T3 hit -> T3,
+        # and the T2/T1 rolls never happen.
+        hit3 = FixedRoll([1, 0])
+        self.assertEqual(cards.roll_foil_tier("common", hit3), 3)
+        self.assertEqual(hit3.calls, [230, 175])
+        # Common T4 hit -> 4, on the first roll.
+        hit4 = FixedRoll([0])
+        self.assertEqual(cards.roll_foil_tier("common", hit4), 4)
+        self.assertEqual(hit4.calls, [230])
+        # Common, every roll missing -> 0, with all four odds
+        # rolled in highest-first order.
+        miss = FixedRoll([1, 1, 1, 1])
+        self.assertEqual(cards.roll_foil_tier("common", miss), 0)
+        self.assertEqual(miss.calls, [230, 175, 48, 24])
+        # The tables are the ruled odds (Common / Rare / Epic /
+        # Legendary); unknown rarities fall back to Common.
+        self.assertEqual(cards.FOIL_TIER_ODDS["rare"],
+                         {4: 90, 3: 32, 2: 15, 1: 8})
+        self.assertEqual(cards.FOIL_TIER_ODDS["epic"],
+                         {4: 75, 3: 25, 2: 5, 1: 1})
+        self.assertEqual(cards.FOIL_TIER_ODDS["legendary"],
+                         {4: 25, 3: 10, 2: 1})
+        self.assertEqual(cards.roll_foil_tier("bogus", FixedRoll([0])),
+                         4)
+        # The default RNG works (an int tier 0-4).
+        self.assertIn(cards.roll_foil_tier("common"), (0, 1, 2, 3, 4))
+
     def test_parse_pro_stats_matches_stats_page(self):
         stats = cards.parse_pro_stats(RANKS_PAYLOAD)
         self.assertEqual(stats["pro_handicap"], -4.687)
@@ -697,6 +758,121 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(versions7[0]["rarity"], "common")
         self.assertEqual(await db.list_card_versions(self.db_path,
                                                      GUILD, "8"), [])
+
+    async def test_mint_rolls_foil_tier(self):
+        # Foil tier (Cayden, 2026-12-10 14:41 MST): the mint roll
+        # is stored on the card and rides on the card JSON; a
+        # re-mint returns the same card and never re-rolls.
+        with mock.patch.object(cards, "roll_foil_tier",
+                               return_value=3) as roll:
+            card, created = await db.mint_player_card(
+                self.db_path, GUILD, "7", "Seven")
+            self.assertTrue(created)
+            self.assertEqual(card["foil_tier"], 3)
+            roll.assert_called_once_with("common")
+        with mock.patch.object(cards, "roll_foil_tier",
+                               return_value=0):
+            plain, _ = await db.mint_player_card(
+                self.db_path, GUILD, "8", "Eight")
+            self.assertEqual(plain["foil_tier"], 0)
+        with mock.patch.object(cards, "roll_foil_tier",
+                               return_value=3):
+            again, created = await db.mint_player_card(
+                self.db_path, GUILD, "8", "Eight")
+            self.assertFalse(created)
+            self.assertEqual(again["foil_tier"], 0)
+
+    async def test_refresh_rarity_to_epic_sets_foil_tier(self):
+        # Ladder upgrade to Epic guarantees at least Tier 1
+        # (Cayden, 2026-12-10 14:41 MST) — and the snapshot keeps
+        # the OLD foil tier. The real roll is used here (no mock):
+        # Epic's T1 chance is 1/1, so the tier is >= 1 whatever
+        # the RNG does.
+        sid = await self._season_with_points()
+        card, _ = await db.mint_player_card(
+            self.db_path, GUILD, "7", "Seven")
+        self.assertEqual(card["rarity"], "common")
+        minted_tier = card["foil_tier"]
+        # Two wins in the season -> Epic.
+        await db.record_season_points(self.db_path, sid, 1,
+                                      [("7", 1, 20)])
+        await db.record_season_points(self.db_path, sid, 2,
+                                      [("7", 1, 20)])
+        refreshed = await db.refresh_card_rarity(self.db_path, GUILD,
+                                                 "7")
+        self.assertEqual(refreshed["rarity"], "epic")
+        self.assertGreaterEqual(refreshed["foil_tier"], 1)
+        versions = await db.list_card_versions(self.db_path, GUILD,
+                                               "7")
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(versions[0]["reason"], "rarity_upgrade")
+        self.assertEqual(versions[0]["rarity"], "common")
+        self.assertEqual(versions[0]["foil_tier"], minted_tier)
+
+    async def test_refresh_rarity_rerolls_foil_tier_on_change(self):
+        # A non-Epic upgrade re-rolls the tier (Cayden, 2026-12-10
+        # 14:41 MST): a card can gain, lose, or change foil tier
+        # when its rarity moves.
+        sid = await self._season_with_points()
+        with mock.patch.object(cards, "roll_foil_tier",
+                               return_value=3):
+            card, _ = await db.mint_player_card(
+                self.db_path, GUILD, "7", "Seven")
+        self.assertEqual(card["foil_tier"], 3)
+        # One win -> Rare, with the roll forced to 0: the tier is
+        # lost.
+        await db.record_season_points(self.db_path, sid, 1,
+                                      [("7", 1, 20)])
+        with mock.patch.object(cards, "roll_foil_tier",
+                               return_value=0):
+            refreshed = await db.refresh_card_rarity(
+                self.db_path, GUILD, "7")
+        self.assertEqual(refreshed["rarity"], "rare")
+        self.assertEqual(refreshed["foil_tier"], 0)
+        versions = await db.list_card_versions(self.db_path, GUILD,
+                                               "7")
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(versions[0]["foil_tier"], 3)
+        # A refresh with no rarity change re-rolls nothing and
+        # snapshots nothing — the tier stays 0 even with the roll
+        # forced to 4.
+        with mock.patch.object(cards, "roll_foil_tier",
+                               return_value=4):
+            again = await db.refresh_card_rarity(
+                self.db_path, GUILD, "7")
+        self.assertEqual(again["foil_tier"], 0)
+        self.assertEqual(len(await db.list_card_versions(
+            self.db_path, GUILD, "7")), 1)
+
+    async def test_regenerate_redetermines_foil_tier(self):
+        # Regen re-determines the tier with the new rarity
+        # (Cayden, 2026-12-10 14:41 MST): the pre-regen version
+        # keeps the old tier.
+        sid = await self._season_with_points()
+        stats = cards.parse_pro_stats(RANKS_PAYLOAD)
+        with mock.patch.object(cards, "roll_foil_tier",
+                               return_value=0):
+            card, _ = await db.mint_player_card(
+                self.db_path, GUILD, "7", "Seven", stats=stats)
+        self.assertEqual(card["foil_tier"], 0)
+        await db.record_season_points(self.db_path, sid, 1,
+                                      [("7", 1, 20)])
+        await db.record_season_points(self.db_path, sid, 2,
+                                      [("7", 1, 20)])
+        # The endpoint snapshots first; db-level: snapshot, then regen.
+        await db.snapshot_card_version(self.db_path, GUILD, "7",
+                                       "card_regen")
+        regenerated = await db.regenerate_card_stats(
+            self.db_path, GUILD, "7", stats)
+        self.assertEqual(regenerated["rarity"], "epic")
+        # Epic guarantees at least Tier 1 (real roll, no mock).
+        self.assertGreaterEqual(regenerated["foil_tier"], 1)
+        versions = await db.list_card_versions(self.db_path, GUILD,
+                                               "7")
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(versions[0]["reason"], "card_regen")
+        self.assertEqual(versions[0]["rarity"], "common")
+        self.assertEqual(versions[0]["foil_tier"], 0)
 
     async def test_featured_set_and_clear(self):
         await db.mint_player_card(self.db_path, GUILD, "111", "Alumec")

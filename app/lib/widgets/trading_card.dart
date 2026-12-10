@@ -135,6 +135,12 @@ class _TradingCardWidgetState extends State<TradingCardWidget> {
             // 2.5" x 3.5" card ratio is 5:7; the prototypes run a touch
             // taller (2:3) so the back's stat rows fit without shrinking.
             final height = width * 1.5;
+            // Foil shimmer position (Cayden, 2026-12-10): 0..1
+            // across one full spin — the holographic layer's
+            // gradient rotates with it, so the sheen sweeps the
+            // card as it turns.
+            final shimmer =
+                (_angle % (2 * math.pi)) / (2 * math.pi);
             return SizedBox(
               width: width,
               height: height,
@@ -172,6 +178,7 @@ class _TradingCardWidgetState extends State<TradingCardWidget> {
                         front: true,
                         width: width,
                         height: height,
+                        foilShimmer: shimmer,
                         portraitFetcher: widget.portraitFetcher,
                       ),
                     ),
@@ -185,6 +192,7 @@ class _TradingCardWidgetState extends State<TradingCardWidget> {
                         front: false,
                         width: width,
                         height: height,
+                        foilShimmer: shimmer,
                         statsHidden: widget.statsHidden,
                       ),
                     ),
@@ -260,6 +268,142 @@ class _FaceTransform extends StatelessWidget {
       child: child,
     );
   }
+}
+
+/// Foil gradients (Cayden, 2026-12-10 14:41 MST — tiers):
+/// Tier 1/2 use the basic holo rainbow; Tier 3 a vivid rainbow;
+/// Tier 4 a premium gold (with a dimpled overlay, see
+/// [_FoilDimples]) and a silver nameplate/shimmer. Each is a closed
+/// loop, so the border gradient wraps seamlessly.
+const List<Color> _foilRainbow = [
+  Color(0xFFEF4444),
+  Color(0xFFF59E0B),
+  Color(0xFF22C55E),
+  Color(0xFF3B82F6),
+  Color(0xFFA855F7),
+  Color(0xFFEF4444),
+];
+
+const List<Color> _foilRainbowVivid = [
+  Color(0xFFDC2626),
+  Color(0xFFF97316),
+  Color(0xFFEAB308),
+  Color(0xFF16A34A),
+  Color(0xFF2563EB),
+  Color(0xFF9333EA),
+  Color(0xFFDC2626),
+];
+
+const List<Color> _foilGold = [
+  Color(0xFFB8860B),
+  Color(0xFFFFD700),
+  Color(0xFFFFF3A3),
+  Color(0xFFDAA520),
+  Color(0xFFB8860B),
+];
+
+const List<Color> _foilSilver = [
+  Color(0xFFE5E7EB),
+  Color(0xFFFFFFFF),
+  Color(0xFFD1D5DB),
+  Color(0xFFF9FAFB),
+  Color(0xFFE5E7EB),
+];
+
+/// Shimmer bands per tier — the translucent band that sweeps across
+/// the card as it spins. Tier 1/2: pastel holo; Tier 3: vivid
+/// full-spectrum rainbow; Tier 4: silver/white hues.
+const List<Color> _foilShimmerHolo = [
+  Color(0x00FFFFFF),
+  Color(0x40FF6B9D),
+  Color(0x40FDE68A),
+  Color(0x407DD3FC),
+  Color(0x40C084FC),
+  Color(0x00FFFFFF),
+];
+
+const List<Color> _foilShimmerRainbow = [
+  Color(0x00FFFFFF),
+  Color(0x66EF4444),
+  Color(0x66F59E0B),
+  Color(0x6622C55E),
+  Color(0x663B82F6),
+  Color(0x66A855F7),
+  Color(0x00FFFFFF),
+];
+
+const List<Color> _foilShimmerSilver = [
+  Color(0x00FFFFFF),
+  Color(0x59FFFFFF),
+  Color(0x59E5E7EB),
+  Color(0x59F9FAFB),
+  Color(0x59D1D5DB),
+  Color(0x00FFFFFF),
+];
+
+/// Holographic shimmer layer for foil cards (Cayden, 2026-12-10):
+/// a translucent band whose gradient rotates with [position]
+/// (0..1 across one full spin), so the sheen sweeps across the
+/// card as it turns. Purely visual — it sits over the face at low
+/// opacity and never changes stats or serial. [colors] is the
+/// tier's band (see the `_foilShimmer*` lists above).
+class _FoilShimmer extends StatelessWidget {
+  final double position;
+  final List<Color> colors;
+
+  const _FoilShimmer({super.key, required this.position, required this.colors});
+
+  @override
+  Widget build(BuildContext context) {
+    final stops = List<double>.generate(
+        colors.length, (i) => i / (colors.length - 1));
+    return Container(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          colors: colors,
+          stops: stops,
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          transform: GradientRotation(position * 2 * math.pi),
+        ),
+      ),
+    );
+  }
+}
+
+/// Dimple pattern for the Tier 4 gold border (Cayden, 2026-12-10
+/// 14:41 MST): small darker-gold dots in a staggered grid, drawn
+/// over the whole card area — the inner face covers the centre, so
+/// only the border ring shows them, like dimples on a golf ball.
+class _FoilDimples extends StatelessWidget {
+  const _FoilDimples({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return const CustomPaint(painter: _FoilDimplesPainter());
+  }
+}
+
+class _FoilDimplesPainter extends CustomPainter {
+  const _FoilDimplesPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = const Color(0xFF8B6914).withAlpha(110);
+    const spacing = 8.0;
+    const radius = 1.8;
+    var row = 0;
+    for (var y = spacing / 2; y < size.height; y += spacing, row++) {
+      final offsetX = row.isEven ? spacing / 2 : spacing;
+      for (var x = offsetX; x < size.width; x += spacing) {
+        canvas.drawCircle(Offset(x, y), radius, paint);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
 /// Rarity badge colours, one per tier (gold for Rare, as in the mock).
@@ -342,6 +486,12 @@ class _CardFace extends StatelessWidget {
   /// only the front face uses it.
   final PortraitFetcher? portraitFetcher;
 
+  /// Holographic shimmer position, 0..1 across one full spin
+  /// (Cayden, 2026-12-10 — foil): drives the shimmer layer's
+  /// gradient rotation so the sheen moves as the card spins.
+  /// Only used when [TradingCard.foilTier] is 1 or higher.
+  final double foilShimmer;
+
   const _CardFace({
     required this.card,
     required this.front,
@@ -349,6 +499,7 @@ class _CardFace extends StatelessWidget {
     required this.height,
     this.statsHidden = false,
     this.portraitFetcher,
+    this.foilShimmer = 0,
   });
 
   /// Scale factor for every size on the face: 1.0 at the 360px design
@@ -357,30 +508,164 @@ class _CardFace extends StatelessWidget {
 
   double _d(double v) => v * _s;
 
+  /// Foil tier helpers (Cayden, 2026-12-10 14:41 MST): 0 = no
+  /// foil, 1 = basic holo, 2 = Full art holo, 3 = rainbow foil,
+  /// 4 = gold dimpled border + silver-hue foil.
+  bool get _isFoil => card.foilTier >= 1;
+  bool get _isFullArt => card.foilTier >= 2;
+
+  /// Border thickness: Tier 4's gold border is thicker so the
+  /// dimples read; every other foil tier uses the 2px edge.
+  double get _foilBorderWidth => card.foilTier == 4 ? 4 : 2;
+
+  List<Color> get _foilBorderColors {
+    switch (card.foilTier) {
+      case 4:
+        return _foilGold;
+      case 3:
+        return _foilRainbowVivid;
+      default:
+        return _foilRainbow;
+    }
+  }
+
+  List<Color> get _foilShimmerColors {
+    switch (card.foilTier) {
+      case 4:
+        return _foilShimmerSilver;
+      case 3:
+        return _foilShimmerRainbow;
+      default:
+        return _foilShimmerHolo;
+    }
+  }
+
+  /// Nameplate gradient per tier: pastel rainbow (T1/T2), vivid
+  /// pastel rainbow (T3), silver (T4). The black name stays
+  /// readable on all three.
+  List<Color> get _foilNameplateColors {
+    switch (card.foilTier) {
+      case 4:
+        return _foilSilver;
+      case 3:
+        return const [
+          Color(0xFFFFB3D9),
+          Color(0xFFFFE08A),
+          Color(0xFFA8E6A3),
+          Color(0xFFA8C8FF),
+          Color(0xFFD9B3FF),
+        ];
+      default:
+        return const [
+          Color(0xFFFFD6E8),
+          Color(0xFFFFF3C4),
+          Color(0xFFD6F5D6),
+          Color(0xFFD6E9FF),
+          Color(0xFFE9D6FF),
+        ];
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Container(
+    final content = Padding(
+      padding: EdgeInsets.fromLTRB(_d(14), _d(12), _d(14), _d(10)),
+      child: front ? _buildFront() : _buildBackScaled(),
+    );
+    final double innerRadius = _isFoil ? 16 - _foilBorderWidth : 16;
+    final face = Container(
       width: width,
       height: height,
       decoration: BoxDecoration(
         color: const Color(0xFF101114),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white.withAlpha(90), width: 1),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withAlpha(70),
-            blurRadius: 12,
-            offset: const Offset(0, 4),
-          ),
-        ],
+        borderRadius: BorderRadius.circular(innerRadius),
+        border: _isFoil
+            ? null
+            : Border.all(color: Colors.white.withAlpha(90), width: 1),
+        boxShadow: _isFoil
+            ? null
+            : [
+                BoxShadow(
+                  color: Colors.black.withAlpha(70),
+                  blurRadius: 12,
+                  offset: const Offset(0, 4),
+                ),
+              ],
       ),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(16),
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(_d(14), _d(12), _d(14), _d(10)),
-          child: front ? _buildFront() : _buildBackScaled(),
-        ),
+        borderRadius: BorderRadius.circular(innerRadius),
+        child: _isFullArt && front
+            // Full art (Tier 2+, Cayden 2026-12-10 14:41 MST):
+            // the portrait — a full-body image on a course scene
+            // — fills the whole front face, with a readability
+            // scrim and the text overlaid on top.
+            ? Stack(
+                children: [
+                  Positioned.fill(child: _fullArtBackground()),
+                  Positioned.fill(child: _fullArtScrim()),
+                  content,
+                ],
+              )
+            : content,
       ),
+    );
+    if (!_isFoil) return face;
+    // Foil tiers (Cayden, 2026-12-10 14:41 MST): a gradient edge
+    // around the card (holo rainbow / vivid rainbow / gold with
+    // dimples), plus a shimmer layer over the face that moves as
+    // the card spins (see [_FoilShimmer]). Purely visual — it
+    // never changes stats or serial. The inner face drops its own
+    // border/shadow; the gradient edge is the border.
+    return Stack(
+      children: [
+        Container(
+          key: const Key('foil-border'),
+          width: width,
+          height: height,
+          decoration: BoxDecoration(
+            borderRadius:
+                const BorderRadius.all(Radius.circular(16)),
+            gradient: LinearGradient(
+              colors: _foilBorderColors,
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+            ),
+            boxShadow: const [
+              BoxShadow(
+                color: Colors.black87,
+                blurRadius: 12,
+                offset: Offset(0, 4),
+              ),
+            ],
+          ),
+          padding: EdgeInsets.all(_foilBorderWidth),
+          // Tier 4: the dimple pattern sits behind the face, so
+          // only the gold border ring shows it.
+          child: card.foilTier == 4
+              ? Stack(
+                  children: [
+                    const Positioned.fill(
+                      child: _FoilDimples(
+                          key: Key('foil-dimples')),
+                    ),
+                    face,
+                  ],
+                )
+              : face,
+        ),
+        Positioned.fill(
+          child: IgnorePointer(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(16),
+              child: _FoilShimmer(
+                key: const Key('foil-shimmer'),
+                position: foilShimmer,
+                colors: _foilShimmerColors,
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -481,9 +766,20 @@ class _CardFace extends StatelessWidget {
 
   Widget _namePlate() {
     return Container(
+      key: _isFoil ? const Key('foil-nameplate') : null,
       width: double.infinity,
       padding: EdgeInsets.symmetric(vertical: _d(4)),
-      color: const Color(0xFFE8EAED),
+      // Foil tiers (Cayden, 2026-12-10 14:41 MST): the nameplate
+      // is foil too — pastel rainbow (T1/T2), vivid rainbow (T3)
+      // or silver (T4) — so the black name stays readable.
+      // Non-foil cards keep the plain light plate.
+      decoration: _isFoil
+          ? BoxDecoration(
+              gradient: LinearGradient(
+                colors: _foilNameplateColors,
+              ),
+            )
+          : const BoxDecoration(color: Color(0xFFE8EAED)),
       child: Text(
         card.golfplusUsername.toUpperCase(),
         textAlign: TextAlign.center,
@@ -606,6 +902,65 @@ class _CardFace extends StatelessWidget {
     );
   }
 
+  /// The portrait art for the front face: placed portrait, then
+  /// generated portrait, then stash avatar, then the trait-drawn
+  /// placeholder. Shared by the normal front (avatar box) and the
+  /// full-art front (full-bleed background).
+  Widget _avatarArt() {
+    return _AvatarArt(
+      // Placeholder face (only when no portrait exists) draws
+      // from the RANDOM features stored at mint — the seeded
+      // traits are legacy for faces (Cayden, 2026-12-09).
+      traits: card.avatarFeatures ?? card.avatarTraits,
+      initials: _initials(card.golfplusUsername),
+      avatarAsset: card.avatarAsset,
+      // Generated portrait (portrait automation, 2026-12-09):
+      // shown only when the card carries no placed portrait —
+      // placed portraits (incl. stash avatars) always win.
+      avatarUrl: card.avatarUrl,
+      portraitStatus: card.portraitStatus,
+      // The portrait's own version (generated_portraits.
+      // updated_at) — a void/regenerate moves it even though
+      // the card's updated_at does not (Baron, 2026-12-10);
+      // falls back to the card's updated_at when there is no
+      // generated portrait (placed/stash/placeholder).
+      portraitVersion: card.portraitVersion ?? card.updatedAt,
+      portraitFetcher: portraitFetcher,
+    );
+  }
+
+  /// Full-art background (Tier 2+, Cayden 2026-12-10 14:41 MST):
+  /// the portrait — a full-body image on a course scene — fills
+  /// the whole front face, with the text overlaid on top.
+  Widget _fullArtBackground() {
+    return Container(
+      key: const Key('foil-full-art'),
+      color: const Color(0xFF101114),
+      child: _avatarArt(),
+    );
+  }
+
+  /// Readability scrim over the full-art background: dark at the
+  /// top (header) and bottom (nameplate/stats), clear in the
+  /// middle so the artwork shows through.
+  Widget _fullArtScrim() {
+    return Container(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Colors.black.withAlpha(150),
+            Colors.black.withAlpha(0),
+            Colors.black.withAlpha(0),
+            Colors.black.withAlpha(170),
+          ],
+          stops: const [0.0, 0.28, 0.55, 1.0],
+        ),
+      ),
+    );
+  }
+
   Widget _buildFront() {
     final stats = card.stats;
     final featured = card.featured;
@@ -623,6 +978,70 @@ class _CardFace extends StatelessWidget {
       thirdLabel = 'BEST ROUND';
     }
 
+    // Everything below the avatar is identical on the normal and
+    // full-art fronts; only the avatar's placement changes.
+    final tail = <Widget>[
+      _namePlate(),
+      SizedBox(height: _d(6)),
+      Text(
+        'GOLF+ VR • PRO DIFFICULTY',
+        textAlign: TextAlign.center,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          color: Colors.grey,
+          fontSize: _d(12.5),
+          fontWeight: FontWeight.w600,
+          letterSpacing: 1,
+        ),
+      ),
+      SizedBox(height: _d(8)),
+      Row(
+        children: [
+          _statBox(stats?.proHandicapDisplay ?? '—', 'PRO HCP'),
+          SizedBox(width: _d(8)),
+          _statBox(_fmtSigned(stats?.strokesGained), 'STROKES GAINED'),
+          SizedBox(width: _d(8)),
+          _statBox(thirdValue, thirdLabel),
+        ],
+      ),
+      if (featured != null) ...[
+        SizedBox(height: _d(8)),
+        Center(
+          child: Text(
+            '${featured.label.toUpperCase()} — '
+            '${featured.course.toUpperCase()} • '
+            '${featured.scoreLine} • '
+            '${_fmtDate(featured.date).toUpperCase()}',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: const Color(0xFFE8B93C),
+              fontSize: _d(11.5),
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ),
+      ],
+      SizedBox(height: _d(8)),
+      _footerBox(),
+      SizedBox(height: _d(5)),
+      _finePrint(),
+    ];
+
+    // Full art (Tier 2+): the avatar is the background (see
+    // build), so the text hangs from the header with a Spacer
+    // where the avatar box would be.
+    if (_isFullArt) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _header(),
+          const Spacer(),
+          ...tail,
+        ],
+      );
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -632,73 +1051,10 @@ class _CardFace extends StatelessWidget {
         // rows, so the face always fills the card exactly — no
         // height arithmetic to drift out of sync with the text.
         Expanded(
-          child: _AvatarArt(
-            // Placeholder face (only when no portrait exists) draws
-            // from the RANDOM features stored at mint — the seeded
-            // traits are legacy for faces (Cayden, 2026-12-09).
-            traits: card.avatarFeatures ?? card.avatarTraits,
-            initials: _initials(card.golfplusUsername),
-            avatarAsset: card.avatarAsset,
-            // Generated portrait (portrait automation, 2026-12-09):
-            // shown only when the card carries no placed portrait —
-            // placed portraits (incl. stash avatars) always win.
-            avatarUrl: card.avatarUrl,
-            portraitStatus: card.portraitStatus,
-            // The portrait's own version (generated_portraits.
-            // updated_at) — a void/regenerate moves it even though
-            // the card's updated_at does not (Baron, 2026-12-10);
-            // falls back to the card's updated_at when there is no
-            // generated portrait (placed/stash/placeholder).
-            portraitVersion: card.portraitVersion ?? card.updatedAt,
-            portraitFetcher: portraitFetcher,
-          ),
+          child: _avatarArt(),
         ),
         SizedBox(height: _d(10)),
-        _namePlate(),
-        SizedBox(height: _d(6)),
-        Text(
-          'GOLF+ VR • PRO DIFFICULTY',
-          textAlign: TextAlign.center,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            color: Colors.grey,
-            fontSize: _d(12.5),
-            fontWeight: FontWeight.w600,
-            letterSpacing: 1,
-          ),
-        ),
-        SizedBox(height: _d(8)),
-        Row(
-          children: [
-            _statBox(stats?.proHandicapDisplay ?? '—', 'PRO HCP'),
-            SizedBox(width: _d(8)),
-            _statBox(_fmtSigned(stats?.strokesGained), 'STROKES GAINED'),
-            SizedBox(width: _d(8)),
-            _statBox(thirdValue, thirdLabel),
-          ],
-        ),
-        if (featured != null) ...[
-          SizedBox(height: _d(8)),
-          Center(
-            child: Text(
-              '${featured.label.toUpperCase()} — '
-              '${featured.course.toUpperCase()} • '
-              '${featured.scoreLine} • '
-              '${_fmtDate(featured.date).toUpperCase()}',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                color: const Color(0xFFE8B93C),
-                fontSize: _d(11.5),
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-        ],
-        SizedBox(height: _d(8)),
-        _footerBox(),
-        SizedBox(height: _d(5)),
-        _finePrint(),
+        ...tail,
       ],
     );
   }

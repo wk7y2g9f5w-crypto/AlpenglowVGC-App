@@ -662,6 +662,13 @@ CREATE TABLE IF NOT EXISTS player_cards(
   serial TEXT NOT NULL UNIQUE,
   rarity TEXT NOT NULL DEFAULT 'common'
     CHECK(rarity IN ('common','uncommon','rare','epic','legendary')),
+  -- Foil tier (Cayden, 2026-12-10 14:41 MST): 0 = no foil,
+  -- 1 = basic holo, 2 = Full art holo, 3 = rainbow foil, 4 = gold
+  -- dimpled border + silver-hue foil. Rolled per rarity at mint
+  -- (Uncommon never foils). Purely visual — never changes stats
+  -- or serial. Existing cards stay 0 (no retroactive roll); they
+  -- get their foil shot later via the re-pull.
+  foil_tier INTEGER NOT NULL DEFAULT 0,
   edition TEXT NOT NULL DEFAULT '1/1',
   minted_at TEXT NOT NULL,
   stats_json TEXT,
@@ -791,6 +798,9 @@ CREATE TABLE IF NOT EXISTS player_card_versions(
   serial TEXT NOT NULL,
   stats_json TEXT,
   rarity TEXT NOT NULL,
+  -- Foil tier of the saved version (Cayden, 2026-12-10): a saved
+  -- prior version keeps the foil tier it had when it was saved.
+  foil_tier INTEGER NOT NULL DEFAULT 0,
   featured_json TEXT,
   portrait_version TEXT,
   avatar_asset TEXT,
@@ -1111,6 +1121,27 @@ async def _migrate(db_path: str) -> None:
             await con.execute(
                 "ALTER TABLE player_cards ADD COLUMN"
                 " hide_stats INTEGER NOT NULL DEFAULT 0")
+            await con.commit()
+        # Foil tier (Cayden, 2026-12-10 14:41 MST):
+        # player_cards.foil_tier (0 = no foil, 1-4) and the same
+        # column on player_card_versions, so a saved prior version
+        # keeps the foil tier it had. Pre-existing cards/versions
+        # default to 0 — NO retroactive roll; existing players get
+        # their foil shot later via the re-pull.
+        cur = await con.execute("PRAGMA table_info(player_cards)")
+        pc_cols = [r[1] for r in await cur.fetchall()]
+        if "foil_tier" not in pc_cols:
+            await con.execute(
+                "ALTER TABLE player_cards ADD COLUMN"
+                " foil_tier INTEGER NOT NULL DEFAULT 0")
+            await con.commit()
+        cur = await con.execute(
+            "PRAGMA table_info(player_card_versions)")
+        ver_cols = [r[1] for r in await cur.fetchall()]
+        if "foil_tier" not in ver_cols:
+            await con.execute(
+                "ALTER TABLE player_card_versions ADD COLUMN"
+                " foil_tier INTEGER NOT NULL DEFAULT 0")
             await con.commit()
         # Gate-status board (Cayden 2026-12-02): first_verified_at never
         # moves on re-verify, so "new signups" measures from first signup.
@@ -2230,6 +2261,9 @@ def card_to_json(row: dict | None) -> dict | None:
     # from other players; the front is always visible. False when
     # the column is missing (pre-migration rows).
     row["hide_stats"] = bool(row.get("hide_stats"))
+    # Foil tier (Cayden, 2026-12-10 14:41 MST): 0 = no foil, 1-4.
+    # 0 when the column is missing (pre-migration rows).
+    row["foil_tier"] = int(row.get("foil_tier") or 0)
     # Bundled generated portrait, when one exists for this player
     # (cards.AVATAR_PORTRAITS). None -> the app shows the trait-drawn
     # placeholder.
@@ -3309,6 +3343,11 @@ async def mint_player_card(db_path, guild_id, discord_id: str,
     """
     guild_id = str(guild_id)
     rarity = await compute_card_rarity(db_path, guild_id, discord_id)
+    # Foil tier (Cayden, 2026-12-10 14:41 MST): rolled once at
+    # mint from the rarity odds table (Uncommon never foils). The
+    # card never re-rolls its tier except when rarity is
+    # re-determined.
+    foil_tier = cards.roll_foil_tier(rarity)
     if featured is not None:
         featured = cards.validate_featured(featured)
     traits = cards.avatar_traits(discord_id)
@@ -3355,12 +3394,12 @@ async def mint_player_card(db_path, guild_id, discord_id: str,
             await con.execute(
                 "INSERT INTO player_cards"
                 " (guild_id, discord_id, golfplus_username, card_season,"
-                " serial, rarity, edition, minted_at, stats_json,"
+                " serial, rarity, foil_tier, edition, minted_at, stats_json,"
                 " featured_json, avatar_traits_json, avatar_features_json,"
                 " updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (guild_id, discord_id, golfplus_username, card_season,
-                 serial, rarity, "1/1", now,
+                 serial, rarity, foil_tier, "1/1", now,
                  json.dumps(stats) if stats is not None else None,
                  json.dumps(featured) if featured is not None else None,
                  json.dumps(traits), json.dumps(features), now),
@@ -3408,11 +3447,17 @@ async def refresh_card_rarity(db_path, guild_id, discord_id: str,
                                         "rarity_upgrade", card_season)
         except Exception:
             pass
+        # Foil tier is re-determined with the new rarity (Cayden,
+        # 2026-12-10 14:41 MST): a fresh roll from the tier odds
+        # table — a card can gain, lose, or change foil tier when
+        # its rarity moves.
+        foil_tier = cards.roll_foil_tier(rarity)
         await _execute(
             db_path,
-            "UPDATE player_cards SET rarity = ?, updated_at = ?"
+            "UPDATE player_cards SET rarity = ?, foil_tier = ?,"
+            " updated_at = ?"
             " WHERE guild_id = ? AND discord_id = ? AND card_season = ?",
-            (rarity, utcnow_iso(), str(guild_id), discord_id,
+            (rarity, foil_tier, utcnow_iso(), str(guild_id), discord_id,
              card_season),
         )
         card = await get_player_card(db_path, guild_id, discord_id,
@@ -3513,12 +3558,17 @@ async def regenerate_card_stats(db_path, guild_id, discord_id: str,
     if card is None:
         return None
     rarity = await compute_card_rarity(db_path, guild_id, discord_id)
+    # Foil tier is re-determined with the new rarity (Cayden,
+    # 2026-12-10 14:41 MST): a fresh roll from the tier odds
+    # table. The endpoint snapshots the pre-regen version first,
+    # so the old foil tier survives in history.
+    foil_tier = cards.roll_foil_tier(rarity)
     await _execute(
         db_path,
         "UPDATE player_cards SET stats_json = ?, rarity = ?,"
-        " updated_at = ?"
+        " foil_tier = ?, updated_at = ?"
         " WHERE guild_id = ? AND discord_id = ? AND card_season = ?",
-        (json.dumps(stats), rarity, utcnow_iso(), str(guild_id),
+        (json.dumps(stats), rarity, foil_tier, utcnow_iso(), str(guild_id),
          discord_id, card_season),
     )
     return await get_player_card(db_path, guild_id, discord_id,
@@ -3592,13 +3642,13 @@ async def snapshot_card_version(db_path, guild_id, discord_id: str,
         db_path,
         "INSERT INTO player_card_versions"
         " (guild_id, discord_id, card_season, serial, stats_json,"
-        " rarity, featured_json, portrait_version, avatar_asset,"
+        " rarity, foil_tier, featured_json, portrait_version, avatar_asset,"
         " reason, saved_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (str(guild_id), discord_id, card_season, card["serial"],
          json.dumps(card.get("stats"))
          if card.get("stats") is not None else None,
-         card["rarity"],
+         card["rarity"], int(card.get("foil_tier") or 0),
          json.dumps(card.get("featured"))
          if card.get("featured") is not None else None,
          portrait_version, card.get("avatar_asset"), reason,
@@ -3617,7 +3667,7 @@ async def list_card_versions(db_path, guild_id, discord_id: str,
     rows = await _fetchall(
         db_path,
         "SELECT id, guild_id, discord_id, card_season, serial,"
-        " stats_json, rarity, featured_json, portrait_version,"
+        " stats_json, rarity, foil_tier, featured_json, portrait_version,"
         " avatar_asset, reason, saved_at FROM player_card_versions"
         " WHERE guild_id = ? AND discord_id = ? AND card_season = ?"
         " ORDER BY saved_at ASC, id ASC",
@@ -3626,6 +3676,7 @@ async def list_card_versions(db_path, guild_id, discord_id: str,
     out = []
     for row in rows:
         row = dict(row)
+        row["foil_tier"] = int(row.get("foil_tier") or 0)
         try:
             row["stats"] = (json.loads(row.pop("stats_json"))
                             if row.get("stats_json") else None)

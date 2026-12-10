@@ -19,6 +19,15 @@ Cayden's rulings (2026-12-09, see the spec in
 - Stats come from Golf+'s round-stats endpoint and are a frozen snapshot
   at mint time. Rounds played / holes / shots are deliberately NOT on the
   card (Cayden, 2026-12-09).
+- Foil tiers (Cayden, 2026-12-10 14:41 MST — supersedes the
+  single boolean foil): 0 = no foil, 1 = basic holo, 2 = Full art
+  holo (full-body portrait on a course scene), 3 = Tier 2 with
+  rainbow foil, 4 = full art with full textures, a gold dimpled
+  border and silver-hue foil. Each tier is rolled independently
+  from highest to lowest, the card gets the highest tier it hits
+  (Epic is guaranteed at least T1, Legendary at least T2). It
+  never changes stats or serial, and it is re-determined whenever
+  rarity is (ladder upgrade, regen, re-pull).
 - Avatar traits are deterministic data only (no image generation here):
   the same Discord id always yields the same traits.
 
@@ -434,7 +443,8 @@ def generated_portrait_url(discord_id) -> str:
     return f"/api/players/{str(discord_id).strip()}/card/portrait"
 
 
-def portrait_prompt(features, has_photo, likeness_kind="photo"):
+def portrait_prompt(features, has_photo, likeness_kind="photo",
+                    foil_tier=0):
     """Exact image-generation prompt for one player's portrait.
 
     Moved here from bot/generate_avatar_portrait.py (2026-12-09, server
@@ -447,6 +457,14 @@ def portrait_prompt(features, has_photo, likeness_kind="photo"):
     card photo) or 'golfplus' (the player's own Golf+ avatar photo) —
     the prompt names the source so the generator reads the right
     likeness. Defaults to 'photo': existing callers are unchanged.
+
+    ``foil_tier`` is the card's foil tier (0-4, Cayden 2026-12-10
+    14:41 MST). Tier 2+ is FULL ART: the portrait becomes a
+    full-body image of the avatar standing on a course scene (one
+    of mountain ranges / forest trees / flat horizons, picked at
+    random per generation) instead of the head-and-shoulders shot.
+    Tier 4 adds FULL TEXTURES throughout the image. Tier 1 keeps
+    the headshot — only the Flutter frame is foil.
 
     Rules the prompt enforces (do not soften these): the head is
     ALWAYS a dimpled golf-ball head in its natural ball style — never
@@ -545,10 +563,33 @@ def portrait_prompt(features, has_photo, likeness_kind="photo"):
         else f"Cap: {features['cap_colour']} baseball cap, worn "
         f"{features['cap_style']}. "
     )
+    # Full-art tiers (2+) turn the headshot into a full-body image
+    # on a course scene; Tier 4 adds full textures throughout.
+    tier = int(foil_tier or 0)
+    if tier >= 2:
+        scene = random.choice(FULL_ART_SCENES)
+        framing = (
+            "square FULL-BODY shot of a MALE golfer standing on a "
+            "golf course, full body visible head to toe. "
+        )
+        scene_line = (
+            f"Course scene: {scene} in the background — a golf "
+            f"course with {scene}, fairway and green visible. "
+        )
+    else:
+        framing = "square head-and-shoulders shot of a MALE golfer. "
+        scene_line = f"Background: {features['background']}. "
+    textures_line = (
+        "Render with FULL TEXTURES throughout — richly textured "
+        "fabric on the jersey, detailed grass and foliage, finely "
+        "textured surfaces everywhere, a premium highly-detailed "
+        "finish. "
+        if tier >= 4 else ""
+    )
     return (
         "Bold chunky cartoon Josh-style GGA trading-card portrait, "
-        "square head-and-shoulders "
-        "shot of a MALE golfer. THE HEAD IS ALWAYS A DIMPLED GOLF-BALL HEAD "
+        f"{framing}"
+        "THE HEAD IS ALWAYS A DIMPLED GOLF-BALL HEAD "
         "in its natural ball style: a dimpled white golf-ball head — "
         "not too slim, NOT the chunky round Josh-style ball — no neck. "
         "When a likeness photo is attached, the head/face SHAPE "
@@ -579,12 +620,14 @@ def portrait_prompt(features, has_photo, likeness_kind="photo"):
         f"{cap}"
         f"Jersey: plain {features['jersey_colour']} jersey with NO "
         f"number, NO text, NO logo. "
-        f"Background: {features['background']}. "
+        f"{scene_line}"
         f"Pose: {features['pose']}. "
         "Bold chunky 3D cartoon style like the reference mascot — big "
         "expressive cartoon eyes, simplified rounded shapes, clean "
         "bright colours, smooth cartoon shading. NOT a realistic "
-        "render, NOT a marble statue, NOT photorealistic. No text, no "
+        "render, NOT a marble statue, NOT photorealistic. "
+        f"{textures_line}"
+        "No text, no "
         "letters, no numbers, no logos anywhere."
     )
 
@@ -630,6 +673,62 @@ def rarity_for_finishes(best_position, wins_by_season,
     if best_position is not None and best_position <= 10:
         return "uncommon"
     return "common"
+
+
+# Foil tiers (Cayden, 2026-12-10 14:41 MST — supersedes the
+# single boolean foil): 0 = no foil, 1 = basic holo (holo shimmer +
+# foil border/nameplate), 2 = Full art holo (full-body portrait on
+# a course scene), 3 = Tier 2 with rainbow foil, 4 = full art with
+# full textures, a premium gold dimpled border and silver-hue foil.
+# Roll each tier independently from highest (T4) to lowest (T1);
+# the card gets the highest tier it hits; if none hit, no foil.
+# Per-tier roll chances (1 in N) by card rarity:
+#   Common:    T1 1/24, T2 1/48, T3 1/175, T4 1/230
+#   Uncommon:    NO FOIL — Uncommon cards never roll for any tier
+#              (Cayden, 2026-12-10 14:45 MST)
+#   Rare:      T1 1/8,  T2 1/15, T3 1/32,  T4 1/90
+#   Epic:      T1 1/1 (guaranteed at least T1), T2 1/5, T3 1/25,
+#              T4 1/75
+#   Legendary: T2 1/1 (guaranteed at least T2, no T1), T3 1/10,
+#              T4 1/25
+FOIL_TIER_ODDS = {
+    "common": {4: 230, 3: 175, 2: 48, 1: 24},
+    # Uncommon never foils (Cayden, 2026-12-10 14:45 MST): the
+    # empty table means roll_foil_tier returns 0 without rolling.
+    "uncommon": {},
+    "rare": {4: 90, 3: 32, 2: 15, 1: 8},
+    "epic": {4: 75, 3: 25, 2: 5, 1: 1},
+    "legendary": {4: 25, 3: 10, 2: 1},
+}
+
+# Course scenes for Tier 2+ full-art portraits — one is picked at
+# random for each generation (Cayden, 2026-12-10 14:41 MST).
+FULL_ART_SCENES = ("mountain ranges", "forest trees", "flat horizons")
+
+
+def roll_foil_tier(rarity, rng=None) -> int:
+    """Foil-tier roll for a card of this rarity (Cayden, 2026-12-10).
+
+    Rolls each tier independently from highest (T4) to lowest
+    (T1) and returns the highest tier hit, or 0 for no foil.
+    Epic is guaranteed at least T1 (its T1 chance is 1/1) and
+    Legendary at least T2 (its T2 chance is 1/1, and it has no T1
+    roll). Foil is purely visual — it never changes stats or
+    serial — and it is re-determined whenever rarity is (ladder
+    upgrade, regen, re-pull). ``rng`` is injectable (a
+    random.Random, or a fake with randrange) so tests can force
+    the roll without statistics; it defaults to the ``random``
+    module. An unknown rarity falls back to the Common table."""
+    table = FOIL_TIER_ODDS.get((rarity or "").lower(),
+                               FOIL_TIER_ODDS["common"])
+    r = rng if rng is not None else random
+    for tier in (4, 3, 2, 1):
+        odds = table.get(tier)
+        if odds is None:
+            continue
+        if r.randrange(odds) == 0:
+            return tier
+    return 0
 
 
 # Card-back stats (Cayden, 2026-12-09): the fields the card back
