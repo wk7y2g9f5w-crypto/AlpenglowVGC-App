@@ -36,6 +36,10 @@ const _courseArt = {
   'torrey-pines-north-course': 'Torrey Pines North Course',
   'torrey-pines-south-course': 'Torrey Pines South Course',
   'paynes-valley': "Payne's Valley",
+  'cliffhangers': 'Cliffhangers',
+  'ozarks-national': 'Ozarks National',
+  'royal-birkdale': 'Royal Birkdale',
+  'dynasty': 'Dynasty',
 };
 
 /// Asset path for a course's background art, or null when the course has
