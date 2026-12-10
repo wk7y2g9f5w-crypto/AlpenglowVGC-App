@@ -147,6 +147,36 @@ class PortraitsApiTestCase(ApiTestCase):
         return run(main._generate_portrait_for_player(
             GUILD, uid, force=force))
 
+    def _queue(self):
+        r = self.client.get("/api/cards/portrait-queue",
+                            headers=self.h("456"))
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()["queue"]
+
+    def _process(self):
+        return self.client.post("/api/cards/portrait-queue/process",
+                                headers=self.h("456"))
+
+    def _wait_batch_done(self, timeout=10):
+        deadline = time.time() + timeout
+        while main._portrait_batch_running and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(main._portrait_batch_running,
+                         "batch task did not finish")
+
+    def _wait_statuses(self, expected, timeout=10):
+        # expected: {discord_id: status}; polls until all match.
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            got = {uid: self._portrait_status(uid) for uid in expected}
+            if got == expected:
+                return got
+            time.sleep(0.05)
+        self.assertEqual(
+            {uid: self._portrait_status(uid) for uid in expected},
+            expected)
+        return expected
+
     # -- upload triggers background generation, without blocking ----
     def test_upload_schedules_generation_and_reports_pending(self):
         self._minted("123")
@@ -431,6 +461,153 @@ class PortraitsApiTestCase(ApiTestCase):
             headers=self.h("456"))
         self.assertEqual(r.status_code, 409, r.text)
         self.assertEqual(r.json()["code"], "placed_portrait_exists")
+
+    # -- batch endpoint: process the whole queue at once ------------
+    def test_process_queue_403_for_non_crew(self):
+        r = self._process()
+        self.assertEqual(r.status_code, 403, r.text)
+
+    def test_process_queue_empty(self):
+        self._crew(True)
+        r = self._process()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json(), {"scheduled": 0, "players": []})
+        self.assertFalse(main._portrait_batch_running)
+
+    def test_process_queue_schedules_all_in_order_and_runs(self):
+        # Three players, likenesses uploaded in order 123, 456, 789.
+        self._minted("123")
+        self._seed_profile("456", "Bob", golf_user_id=999, handicap=2.0)
+        self._fake_stats(RANKS_PAYLOAD)
+        self.assertEqual(self._mint("456").status_code, 200)
+        self._seed_profile("789", "Carol", golf_user_id=1000,
+                           handicap=0.0)
+        self._fake_stats(RANKS_PAYLOAD)
+        self.assertEqual(self._mint("789").status_code, 200)
+        for uid in ("123", "456", "789"):
+            self.assertEqual(self._photo(uid).status_code, 200)
+        self._crew(True)
+        self._set_fake_key()
+        self._fake_generate()
+        r = self._process()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["scheduled"], 3)
+        self.assertEqual([p["discord_id"] for p in r.json()["players"]],
+                         ["123", "456", "789"])
+        self.assertEqual(r.json()["players"][0]["golfplus_username"],
+                         "Alumec")
+        # Returns immediately; the batch runs in the background.
+        self.assertTrue(main._portrait_batch_running)
+        self._wait_batch_done()
+        self._wait_statuses({"123": "ready", "456": "ready",
+                             "789": "ready"})
+        # Sequential, in queue order — one OpenAI call per player,
+        # in the order they were queued.
+        self.assertEqual(len(self.generate_calls), 3)
+        self.assertEqual(
+            [c["likeness"] for c in self.generate_calls],
+            [self.PHOTO_PNG] * 3)
+        # Every card now has its generated portrait.
+        for uid in ("123", "456", "789"):
+            card = self._card(uid)
+            self.assertEqual(card["portrait_status"], "ready")
+            self.assertEqual(card["avatar_url"],
+                             f"/api/players/{uid}/card/portrait")
+        self.assertEqual(self._queue(), [])
+
+    def test_process_queue_skips_placed_and_ready(self):
+        # Placed portrait (Alumec) with a likeness: never in the queue.
+        self._seed_profile("636300639814549513", "Alumec")
+        self._fake_stats(RANKS_PAYLOAD)
+        self.assertEqual(self._mint("636300639814549513").status_code,
+                         200)
+        self.assertEqual(
+            self._photo("636300639814549513").status_code, 200)
+        # 123 gets a ready portrait; 456 is still waiting.
+        self._minted("123")
+        self.assertEqual(self._photo("123").status_code, 200)
+        self._set_fake_key()
+        self._fake_generate()
+        self.assertEqual(self._run_worker("123"), "ready")
+        self._seed_profile("456", "Bob", golf_user_id=999, handicap=2.0)
+        self._fake_stats(RANKS_PAYLOAD)
+        self.assertEqual(self._mint("456").status_code, 200)
+        self.assertEqual(self._photo("456").status_code, 200)
+        calls_before = len(self.generate_calls)
+        self._crew(True)
+        r = self._process()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["scheduled"], 1)
+        self.assertEqual([p["discord_id"] for p in r.json()["players"]],
+                         ["456"])
+        self._wait_batch_done()
+        self.assertEqual(self._portrait_status("456"), "ready")
+        self.assertEqual(len(self.generate_calls), calls_before + 1)
+        # Driving the batch runner directly over a ready player or a
+        # placed player generates nothing (already_ready /
+        # skipped_placed, via the worker's own checks).
+        run(main._run_portrait_batch(
+            ["123", "636300639814549513"]))
+        self.assertEqual(len(self.generate_calls), calls_before + 1)
+        self.assertEqual(self._portrait_status("123"), "ready")
+        self.assertFalse(main._portrait_batch_running)
+
+    def test_process_queue_one_failure_does_not_stop_rest(self):
+        for uid in ("123", "456", "789"):
+            if uid != "123":
+                self._seed_profile(
+                    uid, "Player" + uid,
+                    golf_user_id=1000 + int(uid), handicap=1.0)
+            else:
+                self._seed_profile(uid, "Alumec")
+            self._fake_stats(RANKS_PAYLOAD)
+            self.assertEqual(self._mint(uid).status_code, 200)
+            self.assertEqual(self._photo(uid).status_code, 200)
+        # First OpenAI call fails (non-transient: no retry); the
+        # rest succeed. The batch must still finish the queue.
+        self._set_fake_key()
+        calls = {"n": 0}
+        orig = main.generate_portrait_image
+
+        async def flaky(likeness, content_type, prompt, *,
+                        api_key: str | None = None,
+                        model: str | None = None):
+            calls["n"] += 1
+            self.generate_calls.append({
+                "likeness": likeness, "content_type": content_type,
+                "prompt": prompt, "api_key": api_key, "model": model})
+            if calls["n"] == 1:
+                raise main.PortraitGenerationError(
+                    "openai_http_400", transient=False)
+            return (self.PHOTO_PNG, "image/png")
+
+        main.generate_portrait_image = flaky
+        self.addCleanup(setattr, main, "generate_portrait_image", orig)
+        self._crew(True)
+        r = self._process()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["scheduled"], 3)
+        self._wait_batch_done()
+        self._wait_statuses({"123": "failed", "456": "ready",
+                             "789": "ready"})
+        self.assertEqual(len(self.generate_calls), 3)
+        self.assertEqual(self._portrait_status("123"), "failed")
+        row = run(db.get_generated_portrait(
+            self.db_path, GUILD, "123"))
+        self.assertEqual(row["failure_reason"], "openai_http_400")
+
+    def test_process_queue_already_running(self):
+        self._minted("123")
+        self.assertEqual(self._photo("123").status_code, 200)
+        self._crew(True)
+        main._portrait_batch_running = True
+        self.addCleanup(setattr, main, "_portrait_batch_running", False)
+        r = self._process()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json(), {"scheduled": 0, "players": [],
+                                    "already_running": True})
+        # Nothing was re-queued while the flag was up.
+        self.assertEqual(self._portrait_status("123"), "pending")
 
     # -- likeness photo is NEVER served -------------------------------
     def test_likeness_photo_never_served_by_any_get(self):

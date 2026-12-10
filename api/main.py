@@ -7083,6 +7083,65 @@ async def list_portrait_queue(user: CrewUser) -> dict:
     return {"queue": queue}
 
 
+# One portrait batch at a time — a second "Generate all" while one
+# is running is a no-op for whoever tapped it.
+_portrait_batch_running = False
+
+
+async def _run_portrait_batch(discord_ids: list[str]) -> None:
+    """Generate each queued portrait in turn, oldest first.
+
+    Sequential on purpose: one deploy must not fire dozens of
+    simultaneous OpenAI calls. One player's failure never stops the
+    batch — the worker records it per player and we move on. A
+    player whose generation started elsewhere since the snapshot is
+    skipped (the in-flight guard), never duplicated.
+    """
+    global _portrait_batch_running
+    try:
+        for did in discord_ids:
+            if did in _portrait_generation_inflight:
+                continue
+            _portrait_generation_inflight.add(did)
+            try:
+                await _generate_portrait_for_player(GUILD_ID, did)
+            except Exception:
+                pass  # worker records failures; never crash the batch
+            finally:
+                _portrait_generation_inflight.discard(did)
+    finally:
+        _portrait_batch_running = False
+
+
+@app.post("/api/cards/portrait-queue/process")
+async def process_portrait_queue(user: CrewUser) -> dict:
+    """Crew: generate every waiting portrait, oldest first, one at a
+    time, in the background — the single action for the whole queue.
+
+    Closes the pre-automation gap (Cayden, 2026-12-09): players who
+    uploaded a photo before the automation deployed never got a
+    generation trigger — viewing a card is a pure read. Returns
+    immediately with the players scheduled; the generations run
+    sequentially in the background task, so the response never waits
+    for OpenAI. A second tap while a batch is running returns
+    already_running with nothing scheduled.
+    """
+    global _portrait_batch_running
+    if _portrait_batch_running:
+        return {"scheduled": 0, "players": [], "already_running": True}
+    queue = await db.list_portrait_queue(DB_PATH, GUILD_ID)
+    players = [q for q in queue
+               if q["discord_id"] not in _portrait_generation_inflight]
+    for p in players:
+        await db.mark_portrait_pending(DB_PATH, GUILD_ID, p["discord_id"])
+    if not players:
+        return {"scheduled": 0, "players": []}
+    _portrait_batch_running = True
+    asyncio.create_task(_run_portrait_batch(
+        [p["discord_id"] for p in players]))
+    return {"scheduled": len(players), "players": players}
+
+
 @app.get("/api/cards/{serial}")
 async def get_card_by_serial_route(serial: str,
                                    user: CurrentUser) -> dict:

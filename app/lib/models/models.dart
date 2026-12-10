@@ -1978,6 +1978,47 @@ class TradingCard {
   bool get portraitPending => portraitStatus == 'pending';
 }
 
+/// One waiting player from GET /api/cards/portrait-queue (crew-only):
+/// a likeness is on file but no generated portrait is ready yet,
+/// oldest likeness first. Placed-portrait players never appear.
+class PortraitQueueEntry {
+  final String discordId;
+  final String? golfplusUsername;
+  final String? source;
+  final String portraitStatus;
+  final String? likenessUploadedAt;
+
+  const PortraitQueueEntry({
+    required this.discordId,
+    this.golfplusUsername,
+    this.source,
+    this.portraitStatus = 'none',
+    this.likenessUploadedAt,
+  });
+
+  factory PortraitQueueEntry.fromJson(Map<String, dynamic> j) =>
+      PortraitQueueEntry(
+        discordId: (j['discord_id'] ?? '').toString(),
+        golfplusUsername: (j['golfplus_username'] as String?)
+            ?.trim()
+            .isNotEmpty == true
+            ? (j['golfplus_username'] as String).trim()
+            : null,
+        source: (j['source'] as String?)?.trim().isNotEmpty == true
+            ? (j['source'] as String).trim()
+            : null,
+        portraitStatus: (j['portrait_status'] as String?)
+                ?.trim()
+                .isNotEmpty == true
+            ? (j['portrait_status'] as String).trim().toLowerCase()
+            : 'none',
+        likenessUploadedAt: j['likeness_uploaded_at']?.toString(),
+      );
+
+  /// Display name in the queue: Golf+ username, else the Discord id.
+  String get displayName => golfplusUsername ?? discordId;
+}
+
 /// Frozen Golf+ stats snapshot on a card. Rounds / holes / shots are
 /// deliberately NOT on the card (Cayden, 2026-12-09).
 class CardStats {

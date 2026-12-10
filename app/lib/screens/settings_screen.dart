@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../widgets/common.dart';
@@ -30,6 +31,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _redirectUri;
   bool _saving = false;
   bool _isAdmin = false;
+  bool _isCrew = false;
 
   ApiClient get _api => ApiClient(
       baseUrl: widget.settings.baseUrl, token: widget.auth.token ?? '');
@@ -40,7 +42,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _baseUrl = TextEditingController(text: widget.settings.baseUrl);
     _clientId = TextEditingController(text: widget.settings.clientId);
     _redirectUri = TextEditingController(text: widget.settings.redirectUri);
-    _loadAdminFlag();
+    _loadMeFlags();
   }
 
   @override
@@ -125,14 +127,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  /// Admin gating: fetches /api/players/me and remembers is_admin, the same
-  /// pattern as tournament_detail_screen.dart. Stays non-admin on failure.
-  Future<void> _loadAdminFlag() async {
+  /// Admin/crew gating: fetches /api/players/me and remembers
+  /// is_admin and is_crew, the same pattern as
+  /// tournament_detail_screen.dart. Stays non-admin/non-crew on
+  /// failure. (Admins are crew too — the server's crew roles include
+  /// Admin — so isCrew alone gates the crew-only rows.)
+  Future<void> _loadMeFlags() async {
     try {
       final me = await _api.getMe();
-      if (mounted) setState(() => _isAdmin = me.isAdmin);
+      if (mounted) {
+        setState(() {
+          _isAdmin = me.isAdmin;
+          _isCrew = me.isCrew;
+        });
+      }
     } catch (_) {
-      // Leave the admin rows hidden.
+      // Leave the admin/crew rows hidden.
     }
   }
 
@@ -239,6 +249,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           const SizedBox(height: 4),
           _CardPrivacyToggle(api: _api),
+          if (_isCrew) ...[
+            const SizedBox(height: 16),
+            PortraitQueueSection(api: _api),
+          ],
           const SizedBox(height: 32),
           const Divider(),
           const SizedBox(height: 8),
@@ -482,6 +496,126 @@ class _CardPrivacyToggleState extends State<_CardPrivacyToggle> {
           'stay visible to everyone.'),
       value: hideStats,
       onChanged: _toggle,
+    );
+  }
+}
+
+/// Crew-only portrait queue (Cayden, 2026-12-09): players with a
+/// likeness on file but no generated portrait yet — mostly players
+/// who uploaded a photo before portrait automation deployed, when
+/// no generation trigger existed for them. "Generate all" processes
+/// the whole queue at once, oldest first, one at a time in the
+/// background; portraits appear on cards as they finish. Public so
+/// widget tests can drive it; the parent gates it on isCrew, so
+/// non-crew never see it.
+class PortraitQueueSection extends StatefulWidget {
+  final ApiClient api;
+
+  const PortraitQueueSection({super.key, required this.api});
+
+  @override
+  State<PortraitQueueSection> createState() => _PortraitQueueSectionState();
+}
+
+class _PortraitQueueSectionState extends State<PortraitQueueSection> {
+  List<PortraitQueueEntry>? _queue;
+  String? _error;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final queue = await widget.api.getPortraitQueue();
+      if (mounted) setState(() => _queue = queue);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error = 'Could not load the portrait queue.');
+      }
+    }
+  }
+
+  Future<void> _run() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final result = await widget.api.processPortraitQueue();
+      if (!mounted) return;
+      if (result['already_running'] == true) {
+        showSnack(context,
+            'A batch is already running — check back in a minute.');
+      } else {
+        final scheduled = (result['scheduled'] as num?)?.toInt() ?? 0;
+        showSnack(
+            context,
+            scheduled == 0
+                ? 'No portraits waiting — everyone has one.'
+                : 'Generating $scheduled portrait'
+                    '${scheduled == 1 ? '' : 's'} — they\u2019ll appear '
+                    'on cards as they\u2019re ready.');
+      }
+      await _load();
+    } catch (e) {
+      if (mounted) {
+        showSnack(
+            context,
+            e is ApiException
+                ? friendlyApiMessage(e)
+                : 'Could not start portrait generation — try again.',
+            error: true);
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_error != null) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Text(_error!, style: const TextStyle(color: Colors.grey)),
+      );
+    }
+    final queue = _queue;
+    if (queue == null) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 12),
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('Portrait queue',
+            style: Theme.of(context).textTheme.titleSmall),
+        const SizedBox(height: 4),
+        if (queue.isEmpty)
+          const Text('No portraits waiting — everyone has one.',
+              style: TextStyle(color: Colors.grey))
+        else ...[
+          Text(
+            '${queue.length} portrait${queue.length == 1 ? '' : 's'} '
+            'waiting: ${queue.map((e) => e.displayName).join(', ')}',
+            style: const TextStyle(color: Colors.grey),
+          ),
+          const SizedBox(height: 8),
+          ElevatedButton.icon(
+            onPressed: _busy ? null : _run,
+            icon: _busy
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.auto_fix_high),
+            label: const Text('Generate all'),
+          ),
+        ],
+      ],
     );
   }
 }

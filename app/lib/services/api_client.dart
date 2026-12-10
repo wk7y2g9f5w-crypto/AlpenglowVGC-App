@@ -864,6 +864,30 @@ class ApiClient {
     return TradingCard.fromJson(card);
   }
 
+  /// The portrait work queue (GET /api/cards/portrait-queue,
+  /// crew-only): players with a likeness on file but no generated
+  /// portrait yet, oldest first. Placed-portrait players never
+  /// appear. Returns an empty list when the queue is empty.
+  Future<List<PortraitQueueEntry>> getPortraitQueue() async {
+    final body = await _get('/api/cards/portrait-queue');
+    final queue = (body as Map<String, dynamic>?)?['queue'];
+    if (queue is! List) return [];
+    return queue
+        .whereType<Map<String, dynamic>>()
+        .map(PortraitQueueEntry.fromJson)
+        .toList(growable: false);
+  }
+
+  /// Generate every waiting portrait (POST
+  /// /api/cards/portrait-queue/process, crew-only). Returns the
+  /// server's {scheduled, players} — generations run sequentially
+  /// in the background, so this returns immediately and the
+  /// portraits appear on cards as they finish.
+  Future<Map<String, dynamic>> processPortraitQueue() async {
+    final body = await _post('/api/cards/portrait-queue/process');
+    return (body as Map<String, dynamic>? ?? {});
+  }
+
   /// Multipart variant of [_send]: same 401-renew-once behaviour,
   /// adapted for [http.MultipartRequest] (which answers with a
   /// StreamedResponse instead of a Response).
