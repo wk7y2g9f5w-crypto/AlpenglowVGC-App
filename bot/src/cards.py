@@ -366,24 +366,31 @@ AVATAR_PORTRAITS = frozenset({
 
 # Cayden-only full card regeneration (Cayden, 2026-12-10): a minted
 # card is LOCKED (stats + rarity frozen), except the portrait (own
-# rules) and the faulty-snapshot heal — so the one deliberate
-# re-roll, a full stats + rarity regeneration once per card season,
-# belongs to Cayden alone. Only Alumec (636300639814549513) may call
+# rules) and the faulty-snapshot heal — so the deliberate re-roll,
+# a full stats + rarity regeneration, belongs to Cayden alone.
+# First regen each card season is free; additional ones cost
+# CARD_REGEN_COST_CREDITS each, no cap (2026-12-10 13:15 MST).
+# Only Alumec (636300639814549513) may call
 # POST /api/players/{discord_id}/card/regenerate; everyone else,
 # crew included, gets 403. No live guild-owner lookup — this is his
 # server and the rule names him.
 CARD_REGEN_OWNER_ID = "636300639814549513"
 
 # Cost of a Cayden-only full card regeneration, in Wallet credits
-# (Cayden, 2026-12-10 12:07 MST): 0 for now — free — updatable later
-# by changing this one constant; the cost is server-driven (the
-# card JSON carries regen_cost_credits, so the app never hard-codes
-# it). Charged from the CALLER's Wallet balance (Cayden's), only on
-# a successful regeneration. A 0-credit charge is still recorded in
-# wallet_ledger (type 'card_regen') so the cost is visible in
-# history and the path is testable. An insufficient balance returns
-# 402 insufficient_credits (only matters once the cost is raised);
-# the Golf+ 503 path charges nothing and consumes no regeneration.
+# (Cayden, 2026-12-10 12:07 MST; free/paid rule 2026-12-10 13:15
+# MST): the FIRST regeneration in a card season is free (included),
+# and each ADDITIONAL regeneration in the same season costs this
+# amount — 0 for now, updatable later by changing this one
+# constant. There is NO cap on how many paid regenerations. The
+# cost is server-driven (the card JSON carries
+# regen_cost_credits, so the app never hard-codes it). Charged from
+# the CALLER's Wallet balance (Cayden's), only on a successful
+# regeneration. A 0-credit charge is still recorded in wallet_ledger
+# (type 'card_regen') so the cost is visible in history and the path
+# is testable. An insufficient balance returns 402
+# insufficient_credits (only matters once the cost is raised, and
+# only on a paid regen — the free one never needs a balance); the
+# Golf+ 503 path charges nothing and consumes no regeneration.
 CARD_REGEN_COST_CREDITS = 0
 
 

@@ -54,8 +54,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
   _CardState _cardState = _CardState.loading;
   bool _cardRefreshing = false;
 
-  /// True while Cayden's once-per-season card regeneration is
-  /// running (Cayden, 2026-12-10).
+  /// True while Cayden's card regeneration is running (Cayden,
+  /// 2026-12-10; first regen each season free, additional ones
+  /// charged, no cap — 2026-12-10 13:15 MST).
   bool _cardRegenerating = false;
 
   /// Poll timer while a portrait is generating: re-fetches the card
@@ -258,10 +259,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
   }
 
-  /// Cayden-only full card regeneration (Cayden, 2026-12-10): the
-  /// one deliberate re-roll per card season — re-pulls the Golf+
-  /// stats and recomputes rarity, same serial. The portrait is
-  /// untouched. Confirmation first: this rewrites the card.
+  /// Cayden-only full card regeneration (Cayden, 2026-12-10): a
+  /// deliberate re-roll — re-pulls the Golf+ stats and recomputes
+  /// rarity, same serial. The first regeneration each season is
+  /// free; additional ones cost the server-driven price, no cap
+  /// (2026-12-10 13:15 MST). The portrait is untouched.
+  /// Confirmation first: this rewrites the card.
   Future<void> _regenerateCard(String discordId) async {
     final cost = _card?.regenCostCredits ?? 0;
     final confirmed = await showDialog<bool>(
@@ -270,9 +273,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
         title: const Text('Regenerate your card?'),
         content: Text(
             'This re-pulls your Golf+ stats and recomputes rarity, '
-            'replacing what the card shows now. A card can only be '
-            'regenerated once per season, and the portrait is not '
-            'touched.\n\nCost: ${cost == 0 ? '0 credits — free for now' : '$cost credits'}.'),
+            'replacing what the card shows now. The first '
+            'regeneration each season is free; additional '
+            'regenerations cost ${cost == 0 ? '0 credits for now' : '$cost credits each'}. '
+            'The portrait is not touched.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
@@ -341,14 +345,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
             const SizedBox(height: 8),
             TradingCardWidget(
                 card: card, portraitFetcher: _api.fetchCardPortrait),
-            // Cayden only (Cayden, 2026-12-10): the once-per-season
-            // full card regeneration — stats + rarity, same serial,
-            // portrait untouched. A minted card is otherwise locked.
+            // Cayden only (Cayden, 2026-12-10): the full card
+            // regeneration — stats + rarity, same serial, portrait
+            // untouched. First regeneration each season is free;
+            // additional ones cost the server-driven price, no cap.
+            // A minted card is otherwise locked.
             if (me.discordId == PlayerMe.caydenDiscordId) ...[
               const SizedBox(height: 12),
               const Text(
-                  'Once per season — rewrites your card\'s stats and '
-                  'rarity from Golf+. The portrait is not touched.',
+                  'First regeneration each season is free — rewrites '
+                  'your card\'s stats and rarity from Golf+. The '
+                  'portrait is not touched.',
                   style: TextStyle(color: Colors.grey)),
               const SizedBox(height: 8),
               Align(

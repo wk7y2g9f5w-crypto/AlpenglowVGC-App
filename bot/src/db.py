@@ -735,17 +735,20 @@ CREATE INDEX IF NOT EXISTS idx_portrait_generations_player
   ON portrait_generations(guild_id, discord_id, generated_at);
 
 -- Full card regenerations (Cayden, 2026-12-10 — card lock): a minted
--- card's stats + rarity are LOCKED, so the one deliberate re-roll
--- belongs to Cayden alone, once per card season. One row per player
--- per guild per card season — the PRIMARY KEY is the enforcement, so
--- a second regeneration in the same season is refused (and a race
--- between two concurrent attempts can only record one).
+-- card's stats + rarity are LOCKED, so the deliberate re-roll
+-- belongs to Cayden alone. One row per regeneration — the first
+-- regen in a card season is free (included), additional regens in
+-- the same season are charged at CARD_REGEN_COST_CREDITS each, with
+-- NO cap on how many paid regens (ruled 2026-12-10 13:15 MST — the
+-- once-per-season limit was removed once credits are charged).
+-- `cost_charged` is 0 for the free one, the price for paid ones.
 CREATE TABLE IF NOT EXISTS card_regenerations(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   guild_id TEXT NOT NULL,
   discord_id TEXT NOT NULL,
   card_season TEXT NOT NULL,
-  regenerated_at TEXT NOT NULL,
-  PRIMARY KEY (guild_id, discord_id, card_season)
+  cost_charged INTEGER NOT NULL DEFAULT 0,
+  regenerated_at TEXT NOT NULL
 );
 
 -- Card history (Cayden, 2026-12-10): every time a card changes, the
@@ -1520,6 +1523,44 @@ async def _migrate(db_path: str) -> None:
             await con.execute(
                 "CREATE INDEX IF NOT EXISTS idx_wallet_tournament"
                 " ON wallet_ledger(tournament_id)")
+            await con.commit()
+
+        # card_regenerations gains an autoincrement id + cost_charged
+        # (Cayden, 2026-12-10 13:15 MST: the once-per-season limit is
+        # gone — first regen free, additional regens charged, no cap,
+        # so one row per regen instead of one row per player+season).
+        # Rebuild with the new shape, preserving every row — the live
+        # DB predates it, and the old rows were all free regens, so
+        # they migrate with cost_charged 0.
+        cur = await con.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table'"
+            " AND name = 'card_regenerations'"
+        )
+        row = await cur.fetchone()
+        regen_sql = row[0] if row else ""
+        if "'cost_charged'" not in regen_sql:
+            await con.execute(
+                """CREATE TABLE card_regenerations_new(
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  guild_id TEXT NOT NULL,
+                  discord_id TEXT NOT NULL,
+                  card_season TEXT NOT NULL,
+                  cost_charged INTEGER NOT NULL DEFAULT 0,
+                  regenerated_at TEXT NOT NULL
+                )"""
+            )
+            await con.execute(
+                """INSERT INTO card_regenerations_new
+                  (guild_id, discord_id, card_season, cost_charged,
+                   regenerated_at)
+                SELECT guild_id, discord_id, card_season, 0,
+                   regenerated_at
+                FROM card_regenerations"""
+            )
+            await con.execute("DROP TABLE card_regenerations")
+            await con.execute(
+                "ALTER TABLE card_regenerations_new"
+                " RENAME TO card_regenerations")
             await con.commit()
 
         # Casual formats on casual_tee_times: format + links to the existing
@@ -3434,16 +3475,17 @@ async def regenerate_card_stats(db_path, guild_id, discord_id: str,
                                 stats: dict,
                                 card_season: str = cards.CARD_SEASON
                                 ) -> dict | None:
-    """Full card regeneration (Cayden-only, once per card season):
-    overwrite the stats snapshot UNCONDITIONALLY and recompute
-    rarity from current season points — same serial, same card.
+    """Full card regeneration (Cayden-only): overwrite the stats
+    snapshot UNCONDITIONALLY and recompute rarity from current
+    season points — same serial, same card.
 
-    Unlike fill_card_stats, a full snapshot IS replaced: this is the
-    one deliberate re-roll per season, and the caller (the regen
-    endpoint) enforces the once-per-season rule via
-    record_card_regeneration. The portrait is never touched here —
-    no reset, no regeneration, no eligibility change — and neither
-    are the stored features, the stash claim, or the featured round.
+    Unlike fill_card_stats, a full snapshot IS replaced: this is a
+    deliberate re-roll, and the caller (the regen endpoint) records
+    it via record_card_regeneration — the first regen in a card
+    season is free, additional ones are charged, no cap (Cayden,
+    2026-12-10 13:15 MST). The portrait is never touched here — no
+    reset, no regeneration, no eligibility change — and neither are
+    the stored features, the stash claim, or the featured round.
     Returns the card, or None when the player has none."""
     card = await get_player_card(db_path, guild_id, discord_id,
                                  card_season)
@@ -3462,38 +3504,40 @@ async def regenerate_card_stats(db_path, guild_id, discord_id: str,
                                  card_season)
 
 
-async def has_regenerated_card_this_season(
+async def count_card_regenerations_this_season(
         db_path, guild_id, discord_id: str,
-        card_season: str = cards.CARD_SEASON) -> bool:
-    """True when Cayden already used this player's one regeneration
-    for this card season."""
+        card_season: str = cards.CARD_SEASON) -> int:
+    """How many full card regenerations Cayden already used for this
+    player in this card season. The first one is free (included);
+    additional ones are charged — there is no cap (Cayden,
+    2026-12-10 13:15 MST)."""
     row = await _fetchone(
         db_path,
-        "SELECT 1 FROM card_regenerations"
+        "SELECT COUNT(*) AS n FROM card_regenerations"
         " WHERE guild_id = ? AND discord_id = ? AND card_season = ?",
         (str(guild_id), discord_id, card_season),
     )
-    return row is not None
+    return int(row["n"]) if row else 0
 
 
 async def record_card_regeneration(db_path, guild_id, discord_id: str,
-                                   card_season: str = cards.CARD_SEASON
-                                   ) -> bool:
-    """Record a full card regeneration. Returns False when one was
-    already recorded for this player + card season — the PRIMARY KEY
-    is the backstop, so a race between two concurrent attempts can
-    only record one (the loser gets False and must report 429)."""
-    try:
-        await _execute(
-            db_path,
-            "INSERT INTO card_regenerations"
-            " (guild_id, discord_id, card_season, regenerated_at)"
-            " VALUES (?,?,?,?)",
-            (str(guild_id), discord_id, card_season, utcnow_iso()),
-        )
-        return True
-    except sqlite3.IntegrityError:
-        return False
+                                   card_season: str = cards.CARD_SEASON,
+                                   cost_charged: int = 0) -> bool:
+    """Record a full card regeneration — one row per regen. The
+    first regen in a card season is free (cost_charged 0); additional
+    ones carry the price that was charged. Always returns True: with
+    no season cap there is nothing to refuse, and the autoincrement
+    id means concurrent attempts simply record two rows."""
+    await _execute(
+        db_path,
+        "INSERT INTO card_regenerations"
+        " (guild_id, discord_id, card_season, cost_charged,"
+        " regenerated_at)"
+        " VALUES (?,?,?,?,?)",
+        (str(guild_id), discord_id, card_season, int(cost_charged),
+         utcnow_iso()),
+    )
+    return True
 
 
 async def snapshot_card_version(db_path, guild_id, discord_id: str,

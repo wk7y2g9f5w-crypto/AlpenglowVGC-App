@@ -1038,8 +1038,9 @@ class SeasonStandings {
 
 class PlayerMe {
   /// Cayden (Alumec) — the only person who may fully regenerate a
-  /// trading card's stats + rarity, once per card season (Cayden,
-  /// 2026-12-10). The card is otherwise locked after mint, so the
+  /// trading card's stats + rarity (Cayden, 2026-12-10; first regen
+  /// each season free, additional ones charged, no cap — 2026-12-10
+  /// 13:15 MST). The card is otherwise locked after mint, so the
   /// "Regenerate card" button is shown only when the viewer is him.
   static const String caydenDiscordId = '636300639814549513';
 

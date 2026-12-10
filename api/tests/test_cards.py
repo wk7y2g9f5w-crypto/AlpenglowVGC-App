@@ -689,10 +689,11 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(r.json()["card"]["serial"], "GGA-S1-0001")
 
     # -- Cayden-only card regeneration ----------------------------------
-    # (Cayden, 2026-12-10: a minted card is LOCKED, so the one
-    # deliberate re-roll — full stats + rarity, same serial — belongs
-    # to Cayden alone, once per card season. The portrait is never
-    # touched.)
+    # (Cayden, 2026-12-10: a minted card is LOCKED, so the deliberate
+    # re-roll — full stats + rarity, same serial — belongs to Cayden
+    # alone. First regen per card season is free; additional ones are
+    # charged at CARD_REGEN_COST_CREDITS each, no cap — 2026-12-10
+    # 13:15 MST. The portrait is never touched.)
     CAYDEN = "636300639814549513"
 
     def _regen(self, uid="123", caller=CAYDEN):
@@ -747,16 +748,29 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(r.status_code, 403, r.text)
         self.assertEqual(r.json()["code"], "not_card_regen_owner")
 
-    def test_regen_second_time_same_season_429(self):
+    def test_regen_second_time_same_season_succeeds_free(self):
+        # Cayden, 2026-12-10 13:15 MST: NO limit on regeneration
+        # when credits are charged — the first regen per season is
+        # free (included), additional ones are charged, no cap. A
+        # second regen in the same season now SUCCEEDS (and, while
+        # the price is 0, charges 0).
         self._seed_profile()
         self._fake_stats(RANKS_PAYLOAD)
         self._mint("123")
         r1 = self._regen("123")
         self.assertEqual(r1.status_code, 200, r1.text)
+        self.assertTrue(r1.json()["free"])
+        self.assertEqual(r1.json()["cost_charged"], 0)
         r2 = self._regen("123")
-        self.assertEqual(r2.status_code, 429, r2.text)
-        self.assertEqual(r2.json()["code"], "card_regeneration_used")
-        self.assertEqual(r2.json()["card_season"], "S1")
+        self.assertEqual(r2.status_code, 200, r2.text)
+        self.assertFalse(r2.json()["free"])
+        self.assertEqual(r2.json()["cost_charged"], 0)
+        self.assertEqual(run(db.count_card_regenerations_this_season(
+            self.db_path, GUILD, "123")), 2)
+        entries = run(db.get_wallet_entries(self.db_path, self.CAYDEN))
+        charges = [e for e in entries if e["type"] == "card_regen"]
+        self.assertEqual(len(charges), 2)
+        self.assertEqual([c["amount"] for c in charges], [0, 0])
 
     def test_regen_404_no_card_or_profile(self):
         r = self._regen("999")
@@ -786,9 +800,9 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(after["image"], before["image"])
         self.assertEqual(after["status"], "ready")
         self.assertEqual(after["updated_at"], before["updated_at"])
-        # The regen itself was recorded (once per season).
-        self.assertTrue(run(db.has_regenerated_card_this_season(
-            self.db_path, GUILD, "123")))
+        # The regen itself was recorded.
+        self.assertEqual(run(db.count_card_regenerations_this_season(
+            self.db_path, GUILD, "123")), 1)
 
     def test_regen_snapshots_pre_regen_version(self):
         # The version BEFORE the change is saved as its own copy
@@ -825,12 +839,15 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(saved["portrait_version"],
                          portrait["updated_at"])
         self.assertIsNotNone(saved["saved_at"])
-        # A refused second regen snapshots nothing more.
+        # A second regen snapshots the first regen's version too —
+        # every change saves the version before it.
         r2 = self._regen("123")
-        self.assertEqual(r2.status_code, 429, r2.text)
+        self.assertEqual(r2.status_code, 200, r2.text)
         versions = run(db.list_card_versions(self.db_path, GUILD,
                                              "123"))
-        self.assertEqual(len(versions), 1)
+        self.assertEqual(len(versions), 2)
+        self.assertEqual(versions[1]["stats"]["strokes_gained"], 5.5)
+        self.assertEqual(versions[1]["rarity"], "rare")
 
     def test_regen_cost_zero_records_zero_ledger_row(self):
         # Cayden, 2026-12-10 12:07 MST: the regen costs 0 credits
@@ -851,42 +868,51 @@ class CardsApiTestCase(ApiTestCase):
         self.assertIn("GGA-S1-0001", charges[0]["description"])
 
     def test_regen_insufficient_balance_402_and_consumes_nothing(self):
-        # Once the cost is raised, a caller who cannot afford it
-        # gets 402 — and nothing is consumed: no regen used, no
-        # ledger row, the card untouched.
+        # Once the cost is raised, a caller who cannot afford a PAID
+        # regen gets 402 — and nothing is consumed: no regen
+        # recorded, no ledger row, the card untouched. The FIRST
+        # regen is always free (Cayden, 2026-12-10 13:15 MST), so
+        # the 402 can only fire on the second regen onward.
         self._seed_profile()
         self._fake_stats(RANKS_PAYLOAD)
         self._mint("123")
         # Auth upserts the caller (as a login would), so Cayden
         # holds the 1,000-credit starting balance — price the regen
-        # above it to prove the 402.
+        # above it to prove the 402 on the paid regen.
         self._patch_regen_cost(1500)
+        r1 = self._regen("123")
+        self.assertEqual(r1.status_code, 200, r1.text)
+        self.assertTrue(r1.json()["free"])
         r = self._regen("123")
         self.assertEqual(r.status_code, 402, r.text)
         self.assertEqual(r.json()["code"], "insufficient_credits")
         self.assertEqual(r.json()["cost"], 1500)
         self.assertEqual(r.json()["balance"], 1000)
-        self.assertFalse(run(db.has_regenerated_card_this_season(
-            self.db_path, GUILD, "123")))
+        self.assertEqual(run(db.count_card_regenerations_this_season(
+            self.db_path, GUILD, "123")), 1)
         entries = run(db.get_wallet_entries(self.db_path, self.CAYDEN))
-        self.assertEqual(
-            [e for e in entries if e["type"] == "card_regen"], [])
+        charges = [e for e in entries if e["type"] == "card_regen"]
+        self.assertEqual(len(charges), 1)  # the free regen's 0 row
+        self.assertEqual(charges[0]["amount"], 0)
         card = run(db.get_player_card(self.db_path, GUILD, "123"))
         self.assertEqual(card["rarity"], "common")
         self.assertEqual(card["stats"]["strokes_gained"], 8.26)
-        # And the season's regen is still available once he can pay:
+        # And the paid regen is still available once he can pay:
         # lower the price below his 1,000-credit balance and it goes
         # through, charging 500.
         self._patch_regen_cost(500)
         r = self._regen("123")
         self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse(r.json()["free"])
+        self.assertEqual(r.json()["cost_charged"], 500)
         self.assertEqual(
             run(db.get_wallet_balance(self.db_path, self.CAYDEN)),
             500)
 
     def test_regen_nonzero_cost_charges_caller_wallet(self):
-        # The charge path with a real price: Cayden's Wallet pays,
-        # the ledger records the negative amount, the balance drops.
+        # The charge path with a real price: the FIRST regen is free
+        # (included), the second charges the caller's Wallet — the
+        # ledger records the negative amount, the balance drops.
         self._seed_profile()
         self._fake_stats(RANKS_PAYLOAD)
         self._mint("123")
@@ -895,16 +921,57 @@ class CardsApiTestCase(ApiTestCase):
             run(db.get_wallet_balance(self.db_path, self.CAYDEN)),
             1000)
         self._patch_regen_cost(250)
+        r1 = self._regen("123")
+        self.assertEqual(r1.status_code, 200, r1.text)
+        self.assertTrue(r1.json()["free"])
+        self.assertEqual(r1.json()["cost_charged"], 0)
+        self.assertEqual(r1.json()["card"]["regen_cost_credits"], 250)
+        self.assertEqual(
+            run(db.get_wallet_balance(self.db_path, self.CAYDEN)),
+            1000)
         r = self._regen("123")
         self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse(r.json()["free"])
+        self.assertEqual(r.json()["cost_charged"], 250)
         self.assertEqual(r.json()["card"]["regen_cost_credits"], 250)
         entries = run(db.get_wallet_entries(self.db_path, self.CAYDEN))
         charges = [e for e in entries if e["type"] == "card_regen"]
-        self.assertEqual(len(charges), 1)
-        self.assertEqual(charges[0]["amount"], -250)
+        self.assertEqual(len(charges), 2)
+        # Ledger entries come back most-recent-first.
+        self.assertEqual(sorted(c["amount"] for c in charges),
+                         [-250, 0])
         self.assertEqual(
             run(db.get_wallet_balance(self.db_path, self.CAYDEN)),
             750)
+
+    def test_regen_paid_regens_have_no_cap(self):
+        # Cayden, 2026-12-10 13:15 MST: no limit on regeneration
+        # when credits are charged — a third, fourth, ... regen in
+        # the same season is allowed, each charged the price.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        run(db.ensure_starting_balance(self.db_path, self.CAYDEN))
+        self._patch_regen_cost(100)
+        r1 = self._regen("123")
+        self.assertEqual(r1.status_code, 200, r1.text)
+        self.assertTrue(r1.json()["free"])
+        r2 = self._regen("123")
+        self.assertEqual(r2.status_code, 200, r2.text)
+        self.assertEqual(r2.json()["cost_charged"], 100)
+        r3 = self._regen("123")
+        self.assertEqual(r3.status_code, 200, r3.text)
+        self.assertEqual(r3.json()["cost_charged"], 100)
+        self.assertEqual(run(db.count_card_regenerations_this_season(
+            self.db_path, GUILD, "123")), 3)
+        entries = run(db.get_wallet_entries(self.db_path, self.CAYDEN))
+        charges = [e for e in entries if e["type"] == "card_regen"]
+        # Ledger entries come back most-recent-first.
+        self.assertEqual(sorted(c["amount"] for c in charges),
+                         [-100, -100, 0])
+        self.assertEqual(
+            run(db.get_wallet_balance(self.db_path, self.CAYDEN)),
+            800)
 
     def test_regen_503_charges_nothing(self):
         # The Golf+ 503 path charges nothing and consumes no
@@ -920,8 +987,8 @@ class CardsApiTestCase(ApiTestCase):
         entries = run(db.get_wallet_entries(self.db_path, self.CAYDEN))
         self.assertEqual(
             [e for e in entries if e["type"] == "card_regen"], [])
-        self.assertFalse(run(db.has_regenerated_card_this_season(
-            self.db_path, GUILD, "123")))
+        self.assertEqual(run(db.count_card_regenerations_this_season(
+            self.db_path, GUILD, "123")), 0)
 
     def test_regen_golfplus_unreachable_503_and_not_consumed(self):
         self._seed_profile()
@@ -932,11 +999,65 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(r.status_code, 503, r.text)
         self.assertEqual(r.json()["code"], "golfplus_unavailable")
         # The failed attempt did not consume the season's regen.
-        self.assertFalse(run(db.has_regenerated_card_this_season(
-            self.db_path, GUILD, "123")))
+        self.assertEqual(run(db.count_card_regenerations_this_season(
+            self.db_path, GUILD, "123")), 0)
         self._fake_stats(RANKS_PAYLOAD)
         r = self._regen("123")
         self.assertEqual(r.status_code, 200, r.text)
+
+    def test_old_schema_migrates_card_regenerations(self):
+        # Cayden, 2026-12-10 13:15 MST: card_regenerations gains an
+        # autoincrement id + cost_charged (one row per regen — the
+        # once-per-season PK is gone). A live DB predates the shape
+        # — init_db must rebuild the table, preserving every row,
+        # with the old (free) regens migrating at cost_charged 0.
+        import os
+        import tempfile
+
+        import aiosqlite
+
+        async def build_legacy():
+            fd, legacy = tempfile.mkstemp(suffix=".db")
+            os.close(fd)
+            async with aiosqlite.connect(legacy) as con:
+                await con.execute(
+                    """CREATE TABLE card_regenerations(
+                      guild_id TEXT NOT NULL,
+                      discord_id TEXT NOT NULL,
+                      card_season TEXT NOT NULL,
+                      regenerated_at TEXT NOT NULL,
+                      PRIMARY KEY (guild_id, discord_id, card_season)
+                    )"""
+                )
+                await con.execute(
+                    "INSERT INTO card_regenerations (guild_id,"
+                    " discord_id, card_season, regenerated_at)"
+                    " VALUES ('test-guild-999', '123', 'S1',"
+                    " '2026-12-10T10:00:00')"
+                )
+                await con.commit()
+            return legacy
+
+        legacy = run(build_legacy())
+        self.addCleanup(os.remove, legacy)
+        run(db.init_db(legacy))  # must migrate, not lose the row
+        self.assertEqual(run(db.count_card_regenerations_this_season(
+            legacy, GUILD, "123")), 1)
+
+        async def legacy_cost():
+            async with aiosqlite.connect(legacy) as con:
+                cur = await con.execute(
+                    "SELECT cost_charged FROM card_regenerations"
+                    " WHERE discord_id = '123'")
+                row = await cur.fetchone()
+                return row[0] if row else None
+
+        self.assertEqual(run(legacy_cost()), 0)
+        # And a new regen records on top of the migrated row.
+        self.assertTrue(run(db.record_card_regeneration(
+            legacy, GUILD, "123", cost_charged=250)))
+        self.assertEqual(run(db.count_card_regenerations_this_season(
+            legacy, GUILD, "123")), 2)
 
     # -- featured round --------------------------------------------------
     def test_featured_set_clear_crew_only(self):

@@ -7115,21 +7115,23 @@ async def regenerate_player_card(discord_id: str,
     (same serial) — re-pull full Golf+ stats and recompute rarity
     from current season points (Cayden, 2026-12-10).
 
-    A minted card is LOCKED, so this is the one deliberate re-roll:
-    once per card season, and only Cayden may use it — everyone
-    else, crew included, gets 403. The portrait is untouched: no
-    reset, no regeneration, no eligibility change, no archive
-    change. 404 when the player has no gate profile or no card;
-    429 when a regeneration was already used this season; 503 when
-    Golf+ is unreachable (stats cannot be re-pulled, so nothing is
-    rewritten and the season's regeneration is not consumed).
-    Cost (Cayden, 2026-12-10 12:07 MST): cards.CARD_REGEN_COST_CREDITS
-    Wallet credits (0 for now — free), charged from the CALLER's
-    Wallet balance only on a successful regeneration and recorded in
-    wallet_ledger (type 'card_regen'; a 0-credit row is still
-    recorded). Insufficient balance returns 402
-    insufficient_credits and consumes nothing; the 503 path charges
-    nothing."""
+    A minted card is LOCKED, so this deliberate re-roll belongs to
+    Cayden alone — everyone else, crew included, gets 403. The
+    portrait is untouched: no reset, no regeneration, no eligibility
+    change, no archive change. 404 when the player has no gate
+    profile or no card; 503 when Golf+ is unreachable (stats cannot
+    be re-pulled, so nothing is rewritten and no regeneration is
+    consumed).
+    Cost (Cayden, 2026-12-10 12:07 MST; free/paid rule 2026-12-10
+    13:15 MST): the FIRST regeneration in a card season is free
+    (included); each ADDITIONAL regeneration in the same season
+    costs cards.CARD_REGEN_COST_CREDITS Wallet credits (0 for now —
+    free, updatable later), with NO cap on how many paid
+    regenerations. The charge lands only on a successful
+    regeneration and is recorded in wallet_ledger (type
+    'card_regen'; a 0-credit row is still recorded). Insufficient
+    balance on a paid regen returns 402 insufficient_credits and
+    consumes nothing; the 503 path charges nothing."""
     if user["discord_id"] != cards.CARD_REGEN_OWNER_ID:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -7151,21 +7153,18 @@ async def regenerate_player_card(discord_id: str,
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "card_not_found"},
         )
-    if await db.has_regenerated_card_this_season(DB_PATH, GUILD_ID,
-                                                 pid):
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={"code": "card_regeneration_used",
-                    "card_season": cards.CARD_SEASON,
-                    "message": "This card was already regenerated once "
-                               f"in season {cards.CARD_SEASON}."},
-        )
-    # Cost check first (Cayden, 2026-12-10 12:07 MST): the charge
-    # lands only on success, but an unaffordable regen is refused
-    # before any work happens — nothing is rewritten and the
-    # season's regeneration is not consumed. Skipped while the
-    # cost is 0 (free), so no wallet read on the free path.
-    cost = cards.CARD_REGEN_COST_CREDITS
+    # Free / paid (Cayden, 2026-12-10 13:15 MST): the first
+    # regeneration in a card season is free (included); additional
+    # ones cost cards.CARD_REGEN_COST_CREDITS each, no cap. The
+    # charge lands only on success, but an unaffordable PAID regen
+    # is refused before any work happens — nothing is rewritten and
+    # no regeneration is recorded. The free regen never needs a
+    # balance check, so the cost check is skipped while this is the
+    # first regen or the price is 0.
+    used = await db.count_card_regenerations_this_season(
+        DB_PATH, GUILD_ID, pid)
+    free = used == 0
+    cost = 0 if free else cards.CARD_REGEN_COST_CREDITS
     if cost > 0:
         balance = await db.get_wallet_balance(DB_PATH,
                                               user["discord_id"])
@@ -7198,25 +7197,20 @@ async def regenerate_player_card(discord_id: str,
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "card_not_found"},
         )
-    if not await db.record_card_regeneration(DB_PATH, GUILD_ID, pid):
-        # Lost a race with a concurrent regeneration — the other one
-        # already used this season's single regeneration.
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={"code": "card_regeneration_used",
-                    "card_season": cards.CARD_SEASON,
-                    "message": "This card was already regenerated once "
-                               f"in season {cards.CARD_SEASON}."},
-        )
+    # Record the regeneration (one row per regen, with what it
+    # cost — 0 for the free one). No season cap any more, so this
+    # cannot fail on a duplicate.
+    await db.record_card_regeneration(DB_PATH, GUILD_ID, pid,
+                                      cost_charged=cost)
     # Charge only on success: the 503 path above raises before any
-    # rewrite, and the 429 race above raises before any charge, so
-    # a failed regen never costs credits or consumes the season's
-    # regen. A 0-credit row is still recorded — the cost stays
+    # rewrite, so a failed regen never costs credits or records a
+    # regeneration. A 0-credit row is still recorded — the cost stays
     # visible in Wallet history and the path stays testable.
     await db.add_wallet_entry(
         DB_PATH, user["discord_id"], -cost, "card_regen",
         description=f"Card regeneration — {card['serial']}")
-    return {"card": card, "created": False}
+    return {"card": card, "created": False, "cost_charged": cost,
+            "free": free}
 
 
 @app.post("/api/players/{discord_id}/card/featured")

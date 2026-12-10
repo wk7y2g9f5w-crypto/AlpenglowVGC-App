@@ -48,8 +48,9 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
       _me!.discordId != widget.discordId;
 
   /// Cayden only (Cayden, 2026-12-10): a minted card is LOCKED, so
-  /// the one full stats + rarity regeneration per card season
-  /// belongs to him alone — crew included, nobody else sees it.
+  /// the full stats + rarity regeneration belongs to him alone —
+  /// crew included, nobody else sees it. First regen each season
+  /// free, additional ones charged, no cap (2026-12-10 13:15 MST).
   bool get _isCayden =>
       _me != null && _me!.discordId == PlayerMe.caydenDiscordId;
 
@@ -173,10 +174,12 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
     }
   }
 
-  /// Cayden-only full card regeneration (Cayden, 2026-12-10): the
-  /// one deliberate re-roll per card season — re-pulls the member's
-  /// Golf+ stats and recomputes rarity, same serial. The portrait
-  /// is untouched. Confirmation first: this rewrites the card.
+  /// Cayden-only full card regeneration (Cayden, 2026-12-10): a
+  /// deliberate re-roll — re-pulls the member's Golf+ stats and
+  /// recomputes rarity, same serial. The first regeneration each
+  /// season is free; additional ones cost the server-driven price,
+  /// no cap (2026-12-10 13:15 MST). The portrait is untouched.
+  /// Confirmation first: this rewrites the card.
   Future<void> _regenerateCard() async {
     final cost = _card?.regenCostCredits ?? 0;
     final confirmed = await showDialog<bool>(
@@ -185,9 +188,10 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
         title: const Text('Regenerate this card?'),
         content: Text(
             'This re-pulls the player\'s Golf+ stats and recomputes '
-            'rarity, replacing what the card shows now. A card can '
-            'only be regenerated once per season, and the portrait '
-            'is not touched.\n\nCost: ${cost == 0 ? '0 credits — free for now' : '$cost credits'}.'),
+            'rarity, replacing what the card shows now. The first '
+            'regeneration each season is free; additional '
+            'regenerations cost ${cost == 0 ? '0 credits for now' : '$cost credits each'}. '
+            'The portrait is not touched.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
@@ -367,9 +371,9 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
                         fontSize: 16, fontWeight: FontWeight.bold)),
                 const SizedBox(height: 8),
                 const Text(
-                    'Once per season — rewrites this card\'s stats '
-                    'and rarity from Golf+. The portrait is not '
-                    'touched.',
+                    'First regeneration each season is free — rewrites '
+                    'this card\'s stats and rarity from Golf+. The '
+                    'portrait is not touched.',
                     style: TextStyle(color: Colors.grey)),
                 const SizedBox(height: 8),
                 Wrap(
