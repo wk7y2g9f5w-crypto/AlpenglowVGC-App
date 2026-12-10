@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -518,7 +520,7 @@ class PortraitQueueSection extends StatefulWidget {
 }
 
 class _PortraitQueueSectionState extends State<PortraitQueueSection> {
-  List<PortraitQueueEntry>? _queue;
+  PortraitQueueData? _data;
   String? _error;
   bool _busy = false;
 
@@ -530,8 +532,8 @@ class _PortraitQueueSectionState extends State<PortraitQueueSection> {
 
   Future<void> _load() async {
     try {
-      final queue = await widget.api.getPortraitQueue();
-      if (mounted) setState(() => _queue = queue);
+      final data = await widget.api.getPortraitQueue();
+      if (mounted) setState(() => _data = data);
     } catch (_) {
       if (mounted) {
         setState(() => _error = 'Could not load the portrait queue.');
@@ -550,13 +552,18 @@ class _PortraitQueueSectionState extends State<PortraitQueueSection> {
             'A batch is already running — check back in a minute.');
       } else {
         final scheduled = (result['scheduled'] as num?)?.toInt() ?? 0;
+        final skipped = (result['skipped'] as List?)?.length ?? 0;
+        final skippedNote = skipped > 0
+            ? ' ($skipped skipped — locked or blocked)'
+            : '';
         showSnack(
             context,
             scheduled == 0
                 ? 'No portraits waiting — everyone has one.'
                 : 'Generating $scheduled portrait'
-                    '${scheduled == 1 ? '' : 's'} — they\u2019ll appear '
-                    'on cards as they\u2019re ready.');
+                    '${scheduled == 1 ? '' : 's'}$skippedNote — '
+                    'they\u2019ll appear on cards as they\u2019re '
+                    'ready.');
       }
       await _load();
     } catch (e) {
@@ -573,6 +580,30 @@ class _PortraitQueueSectionState extends State<PortraitQueueSection> {
     }
   }
 
+  Future<void> _setBlocked(
+      PortraitQueueEntry entry, bool blocked) async {
+    try {
+      await widget.api.setGolfplusPortraitBlocked(entry.discordId, blocked);
+      if (!mounted) return;
+      showSnack(
+          context,
+          blocked
+              ? '${entry.displayName} keeps their stash avatar — '
+                  'their Golf+ avatar won\u2019t generate.'
+              : '${entry.displayName} is back in the portrait queue.');
+      await _load();
+    } catch (e) {
+      if (mounted) {
+        showSnack(
+            context,
+            e is ApiException
+                ? friendlyApiMessage(e)
+                : 'Could not update that player — try again.',
+            error: true);
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_error != null) {
@@ -581,44 +612,178 @@ class _PortraitQueueSectionState extends State<PortraitQueueSection> {
         child: Text(_error!, style: const TextStyle(color: Colors.grey)),
       );
     }
-    final queue = _queue;
-    if (queue == null) {
+    final data = _data;
+    if (data == null) {
       return const Padding(
         padding: EdgeInsets.symmetric(vertical: 12),
         child: Center(child: CircularProgressIndicator()),
       );
     }
+    final queue = data.queue;
+    final blocked = data.blocked;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text('Portrait queue',
             style: Theme.of(context).textTheme.titleSmall),
         const SizedBox(height: 4),
-        if (queue.isEmpty)
+        if (queue.isEmpty && blocked.isEmpty)
           const Text('No portraits waiting — everyone has one.',
               style: TextStyle(color: Colors.grey))
         else ...[
-          Text(
-            '${queue.length} portrait${queue.length == 1 ? '' : 's'} '
-            'waiting: ${queue.map((e) => e.displayName).join(', ')}',
-            style: const TextStyle(color: Colors.grey),
-          ),
-          const SizedBox(height: 8),
-          ElevatedButton.icon(
-            onPressed: _busy ? null : _run,
-            icon: _busy
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2))
-                : const Icon(Icons.auto_fix_high),
-            label: const Text('Generate all'),
-          ),
+          if (queue.isNotEmpty) ...[
+            Text(
+              '${queue.length} portrait${queue.length == 1 ? '' : 's'} '
+              'waiting',
+              style: const TextStyle(color: Colors.grey),
+            ),
+            const SizedBox(height: 4),
+            ...queue.map((entry) => _QueueEntryRow(
+                  entry: entry,
+                  api: widget.api,
+                  // "Keep stash" only makes sense for a Golf+ avatar
+                  // (the block flag covers the Golf+ path); an
+                  // uploaded photo has nothing to block.
+                  onKeepStash: entry.source == 'golfplus'
+                      ? () => _setBlocked(entry, true)
+                      : null,
+                )),
+            const SizedBox(height: 8),
+            ElevatedButton.icon(
+              onPressed: _busy ? null : _run,
+              icon: _busy
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.auto_fix_high),
+              label: const Text('Generate all'),
+            ),
+          ],
+          if (blocked.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            const Text(
+              'Set aside — Golf+ avatar not human-like',
+              style: TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'These players keep their stash avatar. Unblocking '
+              'puts them back in the queue.',
+              style: TextStyle(color: Colors.grey),
+            ),
+            const SizedBox(height: 4),
+            ...blocked.map((entry) => _QueueEntryRow(
+                  entry: entry,
+                  api: widget.api,
+                  onAllow: () => _setBlocked(entry, false),
+                )),
+          ],
         ],
       ],
     );
   }
 }
+
+/// One row of the portrait queue: the player's name, how their
+/// likeness arrived, and — for a Golf+ avatar — the avatar
+/// thumbnail crew judges before it generates. Uploaded photos are
+/// never shown (the server never serves them); those rows show an
+/// icon instead. "Keep stash" sets the Golf+ block flag (the
+/// player keeps their stash avatar); "Allow Golf+ portrait"
+/// clears it (the correction path).
+class _QueueEntryRow extends StatelessWidget {
+  final PortraitQueueEntry entry;
+  final ApiClient api;
+  final VoidCallback? onKeepStash;
+  final VoidCallback? onAllow;
+
+  const _QueueEntryRow({
+    required this.entry,
+    required this.api,
+    this.onKeepStash,
+    this.onAllow,
+  });
+
+  String get _subtitle {
+    final source = entry.source == 'golfplus'
+        ? 'Golf+ avatar'
+        : entry.source == 'upload'
+            ? 'Uploaded photo'
+            : 'Likeness on file';
+    if (entry.needsNewPhoto) return '$source — needs a new photo';
+    return source;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      leading: entry.source == 'golfplus'
+          ? _QueueGolfplusAvatarThumb(
+              api: api, discordId: entry.discordId)
+          : const CircleAvatar(child: Icon(Icons.photo_camera_outlined)),
+      title: Text(entry.displayName),
+      subtitle: Text(_subtitle),
+      trailing: onKeepStash != null
+          ? TextButton(
+              onPressed: onKeepStash,
+              child: const Text('Keep stash'),
+            )
+          : onAllow != null
+              ? TextButton(
+                  onPressed: onAllow,
+                  child: const Text('Allow Golf+ portrait'),
+                )
+              : null,
+    );
+  }
+}
+
+/// The stored Golf+ avatar for one queued player, fetched once so
+/// crew can see what they are judging. Shows a grey avatar icon
+/// while loading or when the image cannot be fetched.
+class _QueueGolfplusAvatarThumb extends StatefulWidget {
+  final ApiClient api;
+  final String discordId;
+
+  const _QueueGolfplusAvatarThumb({
+    required this.api,
+    required this.discordId,
+  });
+
+  @override
+  State<_QueueGolfplusAvatarThumb> createState() =>
+      _QueueGolfplusAvatarThumbState();
+}
+
+class _QueueGolfplusAvatarThumbState
+    extends State<_QueueGolfplusAvatarThumb> {
+  Uint8List? _bytes;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.api
+        .fetchQueueGolfplusAvatar(widget.discordId)
+        .then((bytes) {
+      if (mounted) setState(() => _bytes = bytes);
+    }).catchError((_) {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bytes = _bytes;
+    if (bytes == null) {
+      return const CircleAvatar(child: Icon(Icons.person_outline));
+    }
+    return ClipOval(
+      child: Image.memory(bytes,
+          width: 40, height: 40, fit: BoxFit.cover),
+    );
+  }
+}
+
 
 /// Two-step "Delete account" confirmation: the user must type "delete"
 /// (case-insensitive, trimmed) before the red Delete button enables.

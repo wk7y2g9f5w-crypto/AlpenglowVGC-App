@@ -126,6 +126,58 @@ async def fetch_profile_image_url(session, name: str) -> str | None:
     return url if isinstance(url, str) and url.strip() else None
 
 
+MAX_AVATAR_BYTES = 5 * 1024 * 1024
+
+
+def _sniff_image_kind(data: bytes) -> str | None:
+    """Image kind from the bytes alone (magic-byte sniff), or None.
+
+    The content type comes from what the bytes are, never from a
+    header or a URL — a Golf+ CDN download is sniffed this way
+    (same rule as the API's card-photo sniff).
+    """
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+async def download_profile_image(session, url: str
+                                 ) -> tuple[bytes, str] | None:
+    """Download a Golf+ avatar image: (bytes, content_type), or None.
+
+    Server-side download with a timeout and the same 5 MB cap as an
+    uploaded card photo. The image kind comes from the bytes
+    (magic-byte sniff), never from a header or the URL. None on any
+    transport failure, a non-200 status, an over-cap body, or bytes
+    that are not a JPEG / PNG / WebP image. The caller stores the
+    copy — the signed CDN URL is never hotlinked or kept.
+    """
+    try:
+        async with session.get(
+            url,
+            headers={"User-Agent": USER_AGENT},
+            timeout=aiohttp.ClientTimeout(total=15),
+        ) as resp:
+            if resp.status != 200:
+                return None
+            data = b""
+            async for chunk in resp.content.iter_chunked(65536):
+                data += chunk
+                if len(data) > MAX_AVATAR_BYTES:
+                    return None
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        return None
+    kind = _sniff_image_kind(data)
+    if kind is None:
+        return None
+    return data, kind
+
+
+
 async def fetch_pro_handicap(session, user_id) -> float | None:
     """Pro handicap for a Golf+ userId, or None when the field is absent."""
     data = await _get_json(

@@ -105,6 +105,73 @@ class TestDisplayHandicap(unittest.TestCase):
         self.assertEqual(golfplus.display_handicap(None), "—")
 
 
+class FakeImageContent:
+    def __init__(self, data):
+        self._data = data
+
+    async def iter_chunked(self, n):
+        yield self._data
+
+
+class FakeImageResponse:
+    def __init__(self, data, status=200):
+        self.status = status
+        self.content = FakeImageContent(data)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class FakeImageSession:
+    def __init__(self, response):
+        self._response = response
+
+    def get(self, url, headers=None, timeout=None):
+        return self._response
+
+
+class TestDownloadProfileImage(unittest.IsolatedAsyncioTestCase):
+    # 1x1 PNG bytes.
+    PNG = bytes.fromhex(
+        "89504e470d0a1a0a0000000d494844520000000100000001080200"
+        "0000907753de0000000c4944415478da6360000000020001e221"
+        "bc330000000049454e44ae426082")
+
+    async def test_png_downloaded(self):
+        session = FakeImageSession(FakeImageResponse(self.PNG))
+        result = await golfplus.download_profile_image(
+            session, "https://example.invalid/avatar.png")
+        self.assertEqual(result, (self.PNG, "image/png"))
+
+    async def test_jpeg_sniffed_from_bytes(self):
+        data = b"\xff\xd8\xff\xe0" + b"\x00" * 100
+        session = FakeImageSession(FakeImageResponse(data))
+        result = await golfplus.download_profile_image(
+            session, "https://example.invalid/avatar.jpg")
+        self.assertEqual(result, (data, "image/jpeg"))
+
+    async def test_non_image_is_none(self):
+        session = FakeImageSession(
+            FakeImageResponse(b"this is not an image"))
+        self.assertIsNone(await golfplus.download_profile_image(
+            session, "https://example.invalid/avatar.png"))
+
+    async def test_non_200_is_none(self):
+        session = FakeImageSession(
+            FakeImageResponse(self.PNG, status=404))
+        self.assertIsNone(await golfplus.download_profile_image(
+            session, "https://example.invalid/avatar.png"))
+
+    async def test_over_cap_is_none(self):
+        data = b"\x89PNG\r\n\x1a\n" + b"\x00" * (5 * 1024 * 1024)
+        session = FakeImageSession(FakeImageResponse(data))
+        self.assertIsNone(await golfplus.download_profile_image(
+            session, "https://example.invalid/avatar.png"))
+
+
 class TestVerifyUsername(unittest.IsolatedAsyncioTestCase):
     async def test_happy_path(self):
         session = session_for(SEARCH_ALUM)

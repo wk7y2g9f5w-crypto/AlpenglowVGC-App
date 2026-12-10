@@ -25,10 +25,12 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
 import sys
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -1414,6 +1416,16 @@ async def lifespan(app: FastAPI):
     tables = {r[0] for r in rows}
     if "players" not in tables:
         raise RuntimeError(f"{DB_PATH} is missing the players table")
+
+    # Portrait archive backfill (Cayden, 2026-12-09): ready
+    # portraits generated before the archive shipped (Baron +
+    # Goodknight) get their file on startup. Best effort -- a
+    # failure here never blocks startup.
+    try:
+        await _backfill_portrait_archive()
+    except Exception:
+        logging.getLogger("vgc.portraits").exception(
+            "portrait archive backfill failed")
 
     # Push-notification engine: drain the push outbox and fire
     # tournament/round-start notifications once a minute.
@@ -6879,6 +6891,7 @@ async def mint_my_card(user: CurrentUser) -> dict:
         # Defensive: a likeness uploaded before the card existed
         # (photo upload only needs a gate profile) gets its portrait
         # generated now that the card — and its stored features — exist.
+        await _ensure_golfplus_likeness(pid, profile["golf_username"])
         await _trigger_portrait_generation(pid)
         return {"card": existing, "created": False}
     payload = await fetch_golfplus_pro_stats(profile["golf_user_id"])
@@ -6888,6 +6901,7 @@ async def mint_my_card(user: CurrentUser) -> dict:
         stats = cards.partial_stats(profile.get("pro_handicap"))
     card, created = await db.mint_player_card(
         DB_PATH, GUILD_ID, pid, profile["golf_username"], stats=stats)
+    await _ensure_golfplus_likeness(pid, profile["golf_username"])
     await _trigger_portrait_generation(pid)
     return {"card": card, "created": created}
 
@@ -6977,12 +6991,18 @@ async def mint_my_card_by_username(user: CurrentUser,
         if cards.is_partial(existing.get("stats")) and stats is not None:
             existing, _ = await db.fill_card_stats(
                 DB_PATH, GUILD_ID, pid, stats)
+        await _ensure_golfplus_likeness(
+            pid, golf_user["username"],
+            profile_image_url=golf_user.get("profileImageUrl"))
         await _trigger_portrait_generation(pid)
         return {"card": existing, "created": False}
     if stats is None:
         stats = cards.partial_stats(handicap)
     card, created = await db.mint_player_card(
         DB_PATH, GUILD_ID, pid, golf_user["username"], stats=stats)
+    await _ensure_golfplus_likeness(
+        pid, golf_user["username"],
+        profile_image_url=golf_user.get("profileImageUrl"))
     await _trigger_portrait_generation(pid)
     return {"card": card, "created": created}
 
@@ -7073,14 +7093,40 @@ async def set_card_featured_route(discord_id: str,
 @app.get("/api/cards/portrait-queue")
 async def list_portrait_queue(user: CrewUser) -> dict:
     """Crew: players with a likeness on file but no generated
-    portrait yet, oldest first — the portrait work queue. Placed-
-    portrait players never appear (nothing to generate for them).
+    portrait yet, oldest first -- the portrait work queue -- plus
+    the crew-blocked Golf+ avatars, so crew can review and
+    unblock them. Placed-portrait players never appear (nothing
+    to generate for them).
 
     Defined BEFORE /api/cards/{serial} below: Starlette matches
     routes in registration order, and {serial} would otherwise
-    swallow "portrait-queue" as a serial."""
+    swallow "portrait-queue" as a serial.
+    """
     queue = await db.list_portrait_queue(DB_PATH, GUILD_ID)
-    return {"queue": queue}
+    blocked = await db.list_golfplus_portrait_blocked(DB_PATH, GUILD_ID)
+    return {"queue": queue, "blocked": blocked}
+
+
+@app.get("/api/cards/portrait-queue/{discord_id}/golfplus-avatar")
+async def get_queue_golfplus_avatar(discord_id: str,
+                                    user: CrewUser) -> Response:
+    """Crew: the stored Golf+ avatar image for one queued player,
+    so crew can judge whether it is human-like before it
+    generates (Cayden, 2026-12-09 -- the queue is the review
+    gate). Only a source='golfplus' likeness is ever served: an
+    uploaded photo is NEVER served by any endpoint (404 for any
+    other source)."""
+    photo = await db.get_card_photo(DB_PATH, GUILD_ID, discord_id)
+    if photo is None or (photo.get("source") or "") != "golfplus":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "golfplus_avatar_missing",
+                    "message": "No Golf+ avatar on file for this "
+                               "player."},
+        )
+    return Response(content=photo["photo"],
+                    media_type=photo.get("content_type")
+                    or "image/png")
 
 
 # One portrait batch at a time — a second "Generate all" while one
@@ -7116,30 +7162,94 @@ async def _run_portrait_batch(discord_ids: list[str]) -> None:
 @app.post("/api/cards/portrait-queue/process")
 async def process_portrait_queue(user: CrewUser) -> dict:
     """Crew: generate every waiting portrait, oldest first, one at a
-    time, in the background — the single action for the whole queue.
+    time, in the background -- the single action for the whole queue.
 
     Closes the pre-automation gap (Cayden, 2026-12-09): players who
     uploaded a photo before the automation deployed never got a
-    generation trigger — viewing a card is a pure read. Returns
-    immediately with the players scheduled; the generations run
-    sequentially in the background task, so the response never waits
-    for OpenAI. A second tap while a batch is running returns
-    already_running with nothing scheduled.
+    generation trigger -- viewing a card is a pure read. It also
+    backfills players minted before the Golf+ auto-download shipped:
+    anyone with a Golf+ user id but no likeness on file gets their
+    Golf+ avatar fetched + queued (best effort, 20s budget -- a
+    slow Golf+ API must never stall the batch). Returns immediately
+    with the players scheduled plus the ones skipped by the
+    portrait rules (each with its reason + next-eligible date);
+    the generations run sequentially in the background task, so
+    the response never waits for OpenAI. A second tap while a
+    batch is running returns already_running with nothing scheduled.
     """
     global _portrait_batch_running
     if _portrait_batch_running:
-        return {"scheduled": 0, "players": [], "already_running": True}
+        return {"scheduled": 0, "players": [], "skipped": [],
+                "backfilled": 0, "already_running": True}
+    backfilled = await _backfill_golfplus_likenesses()
     queue = await db.list_portrait_queue(DB_PATH, GUILD_ID)
-    players = [q for q in queue
-               if q["discord_id"] not in _portrait_generation_inflight]
+    players: list[dict] = []
+    skipped: list[dict] = []
+    # Crew-blocked Golf+ avatars never reach the queue query (it
+    # excludes them), but the batch still reports them as skipped:
+    # crew can see WHY a waiting player was not generated.
+    for b in await db.list_golfplus_portrait_blocked(DB_PATH, GUILD_ID):
+        did = b["discord_id"]
+        photo = await db.get_card_photo(DB_PATH, GUILD_ID, did)
+        if photo is None or (photo.get("source") or "") != "golfplus":
+            continue
+        if await db.get_portrait_status(
+                DB_PATH, GUILD_ID, did) == "ready":
+            continue
+        skipped.append({"discord_id": did,
+                        "reason": "golfplus_blocked",
+                        "next_eligible_at": None})
+    for q in queue:
+        did = q["discord_id"]
+        if did in _portrait_generation_inflight:
+            continue
+        elig = await db.portrait_eligibility(DB_PATH, GUILD_ID, did)
+        if not elig["allowed"]:
+            skipped.append({
+                "discord_id": did,
+                "reason": elig["reason"],
+                "next_eligible_at": elig["next_eligible_at"],
+            })
+            continue
+        players.append(q)
     for p in players:
         await db.mark_portrait_pending(DB_PATH, GUILD_ID, p["discord_id"])
     if not players:
-        return {"scheduled": 0, "players": []}
+        return {"scheduled": 0, "players": [], "skipped": skipped,
+                "backfilled": backfilled}
     _portrait_batch_running = True
     asyncio.create_task(_run_portrait_batch(
         [p["discord_id"] for p in players]))
-    return {"scheduled": len(players), "players": players}
+    return {"scheduled": len(players), "players": players,
+            "skipped": skipped, "backfilled": backfilled}
+
+
+async def _backfill_golfplus_likenesses() -> int:
+    """Fetch + store Golf+ avatars for minted players who have a
+    Golf+ user id but no likeness on file (Cayden, 2026-12-09 --
+    the automatic first generation applies to existing members
+    too, not just new mints). Best effort per player; a 20s total
+    budget keeps a slow Golf+ API from stalling the batch. Returns
+    how many likenesses were stored.
+    """
+    import time
+    deadline = time.monotonic() + 20.0
+    stored = 0
+    try:
+        players = await db.list_players_without_likeness(
+            DB_PATH, GUILD_ID)
+    except Exception:
+        return 0
+    for p in players:
+        if time.monotonic() > deadline:
+            break
+        try:
+            if await _ensure_golfplus_likeness(
+                    p["discord_id"], p.get("golfplus_username") or ""):
+                stored += 1
+        except Exception:
+            continue
+    return stored
 
 
 @app.get("/api/cards/{serial}")
@@ -7240,6 +7350,23 @@ async def upload_my_card_photo(user: CurrentUser,
                     "message": "That file is not a valid "
                                f"{CARD_PHOTO_TYPES[content_type]} image."},
         )
+    # Portrait rules (Cayden, 2026-12-09): a new photo is a new
+    # portrait, so a time-locked player cannot upload one — 429 with
+    # the date it unlocks. The needs-new-photo state is the
+    # exception (a new photo IS the remedy), and the first
+    # generation is always free. Placed-portrait players still
+    # store (legacy behaviour — it never generates).
+    elig = await db.portrait_eligibility(DB_PATH, GUILD_ID,
+                                         user["discord_id"])
+    if not elig["can_upload"]:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"code": "portrait_locked",
+                    "reason": elig["reason"],
+                    "next_eligible_at": elig["next_eligible_at"],
+                    "message": _portrait_lock_message(
+                        elig["reason"], elig["next_eligible_at"])},
+        )
     await db.save_card_photo(DB_PATH, GUILD_ID, user["discord_id"],
                              data, content_type)
     # Background portrait generation (2026-12-09): never blocks this
@@ -7256,6 +7383,7 @@ async def upload_my_card_photo(user: CurrentUser,
         _schedule_portrait_generation(user["discord_id"])
     return {"stored": True, "has_card_photo": True,
             "content_type": content_type, "bytes": len(data),
+            "placed": placed,
             "portrait_status": "none" if placed else "pending"}
 
 
@@ -7289,6 +7417,29 @@ async def use_my_golfplus_avatar(user: CurrentUser) -> dict:
                     "message": "Verify your Golf+ account in Discord "
                                "first."},
         )
+    # Portrait rules (Cayden, 2026-12-09): same lock as a photo
+    # upload, plus the crew block — a blocked Golf+ avatar cannot
+    # be (re-)set at all (409). The needs-new-photo state is the
+    # exception: a fresh likeness is the remedy.
+    elig = await db.portrait_eligibility(DB_PATH, GUILD_ID,
+                                         user["discord_id"])
+    if not elig["can_use_golfplus"]:
+        if elig["reason"] == "golfplus_blocked":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "golfplus_blocked",
+                        "reason": "golfplus_blocked",
+                        "message": _portrait_lock_message(
+                            "golfplus_blocked", None)},
+            )
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"code": "portrait_locked",
+                    "reason": elig["reason"],
+                    "next_eligible_at": elig["next_eligible_at"],
+                    "message": _portrait_lock_message(
+                        elig["reason"], elig["next_eligible_at"])},
+        )
     url = await fetch_golfplus_profile_image_url(
         profile["golf_username"])
     if url is None:
@@ -7309,17 +7460,20 @@ async def use_my_golfplus_avatar(user: CurrentUser) -> dict:
     data, content_type = downloaded
     await db.save_card_photo(DB_PATH, GUILD_ID, user["discord_id"],
                              data, content_type, source="golfplus")
-    # Background portrait generation (2026-12-09) — see the photo
-    # upload endpoint: never blocks this response; the row is marked
-    # 'pending' synchronously.
+    # Portrait queue (Cayden, 2026-12-09): a Golf+ likeness is
+    # marked 'pending' synchronously so it shows in the crew queue,
+    # but it is NEVER auto-generated — the queue is the review gate
+    # (crew checks the avatar is human-like, then Generate all /
+    # regenerate makes it).
     placed = cards.avatar_asset_path(user["discord_id"]) is not None
     if not placed:
         await db.mark_portrait_pending(DB_PATH, GUILD_ID,
                                        user["discord_id"])
-        _schedule_portrait_generation(user["discord_id"])
+        # Golf+ likenesses wait in the crew queue (Cayden, 2026-12-09 — the queue is the review gate): marked pending above, never auto-generated.
     return {"stored": True, "has_card_photo": True,
             "avatar_source": "golfplus",
             "content_type": content_type, "bytes": len(data),
+            "placed": placed,
             "portrait_status": "none" if placed else "pending"}
 
 
@@ -7373,7 +7527,12 @@ async def remove_my_golfplus_avatar(user: CurrentUser) -> dict:
 PORTRAIT_IMAGE_MODEL_DEFAULT = "gpt-image-2.6-sunburst"
 PORTRAIT_IMAGE_URL = "https://api.openai.com/v1/images/edits"
 PORTRAIT_GENERATION_TIMEOUT_S = 180.0
-PORTRAIT_MAX_ATTEMPTS = 2  # initial try + one retry on transient failure
+PORTRAIT_MAX_ATTEMPTS = 3  # attempts per generation, consecutive
+# (Cayden, 2026-12-09: retry until it succeeds, up to 3; 3 failures
+# in a row means the player must upload a NEW photo). Retries cover
+# ANY failure now — a 400 from a bad likeness is just as retryable
+# as a 500; the strike counter in db.generated_portraits is the
+# backstop, not the error kind.
 PORTRAIT_MAX_IMAGE_BYTES = 5 * 1024 * 1024
 
 
@@ -7421,16 +7580,16 @@ async def generate_portrait_image(likeness: bytes, content_type: str,
         raise PortraitGenerationError(
             f"openai_request_failed:{type(e).__name__}",
             transient=True) from e
-    if resp.status_code == 429 or resp.status_code >= 500:
-        raise PortraitGenerationError(
-            f"openai_http_{resp.status_code}", transient=True)
-    if resp.status_code >= 400:
-        raise PortraitGenerationError(
-            f"openai_http_{resp.status_code}", transient=False)
-    try:
-        payload = resp.json()
-    except ValueError:
-        raise PortraitGenerationError("openai_bad_response") from None
+    return await _portrait_image_from_response(resp)
+
+
+async def _portrait_image_from_payload(payload) -> tuple[bytes, str]:
+    """(image bytes, mime) from an OpenAI image-response payload.
+
+    Shared by the edits and generations callers: b64_json first
+    (what gpt-image models return), a URL download as fallback.
+    Raises PortraitGenerationError on an empty / bad payload.
+    """
     items = payload.get("data") if isinstance(payload, dict) else None
     if not items:
         raise PortraitGenerationError("openai_empty_response")
@@ -7460,29 +7619,217 @@ async def generate_portrait_image(likeness: bytes, content_type: str,
     return image, kind
 
 
+async def _portrait_image_from_response(resp) -> tuple[bytes, str]:
+    """(image bytes, mime) from one OpenAI image response: the
+    status check (429/5xx transient, other 4xx not) plus the
+    payload handling. Shared by both image callers."""
+    if resp.status_code == 429 or resp.status_code >= 500:
+        raise PortraitGenerationError(
+            f"openai_http_{resp.status_code}", transient=True)
+    if resp.status_code >= 400:
+        raise PortraitGenerationError(
+            f"openai_http_{resp.status_code}", transient=False)
+    try:
+        payload = resp.json()
+    except ValueError:
+        raise PortraitGenerationError("openai_bad_response") from None
+    return await _portrait_image_from_payload(payload)
+
+
+PORTRAIT_IMAGE_GENERATIONS_URL = (
+    "https://api.openai.com/v1/images/generations")
+
+
+async def generate_portrait_image_from_prompt(
+        prompt: str, *, api_key=None,
+        model: str | None = None) -> tuple[bytes, str]:
+    """Call OpenAI's image-generations endpoint with a prompt only
+    (no likeness image). Used for a feature-only (re)generation --
+    HASKE23, 2026-12-09: un-placed, remade from his stored random
+    features with the fixed prompt. Same model / size / quality and
+    response handling as generate_portrait_image. Monkeypatchable
+    in tests (main.generate_portrait_image_from_prompt) so the
+    suite never hits OpenAI.
+    """
+    key = (api_key if api_key is not None
+           else os.environ.get("OPENAI_API_KEY") or "")
+    if not key:
+        raise PortraitGenerationError("openai_api_key_missing")
+    model = model or os.environ.get(
+        "PORTRAIT_IMAGE_MODEL", PORTRAIT_IMAGE_MODEL_DEFAULT)
+    payload = {"model": model, "prompt": prompt, "size": "1024x1024",
+               "quality": "medium", "output_format": "png", "n": "1"}
+    try:
+        async with httpx.AsyncClient(
+                timeout=PORTRAIT_GENERATION_TIMEOUT_S) as client:
+            resp = await client.post(
+                PORTRAIT_IMAGE_GENERATIONS_URL,
+                headers={"Authorization": f"Bearer {key}"},
+                json=payload)
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
+        raise PortraitGenerationError(
+            f"openai_request_failed:{type(e).__name__}",
+            transient=True) from e
+    return await _portrait_image_from_response(resp)
+
+
+PORTRAIT_ARCHIVE_EXTS = {"image/png": "png", "image/jpeg": "jpg",
+                         "image/webp": "webp"}
+
+
+def _portrait_archive_dir() -> str:
+    """Where generated portraits are archived on disk (Cayden,
+    2026-12-09): <dirname(DB_PATH)>/portraits by default -- on
+    Render the DB is /data/tournament_bot.db, so the archive lands
+    on the persistent disk at /data/portraits and survives deploys.
+    Never under the git repo, never a commit per portrait.
+    PORTRAIT_ARCHIVE_DIR overrides it (tests point it at a temp
+    dir). Read per call so the override can change.
+    """
+    override = (os.environ.get("PORTRAIT_ARCHIVE_DIR") or "").strip()
+    if override:
+        return override
+    return os.path.join(
+        os.path.dirname(os.path.abspath(DB_PATH)), "portraits")
+
+
+def _archive_timestamp(generated_at: str | None) -> str:
+    """ISO datetime -> 'YYYYMMDDTHHMMSSZ' for the archive
+    filename; now when unparseable."""
+    try:
+        dt = (datetime.fromisoformat(generated_at)
+              if generated_at else None)
+    except (ValueError, TypeError):
+        dt = None
+    if dt is None:
+        dt = datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _archive_portrait_file(discord_id: str, generation_id: int,
+                           generated_at: str | None,
+                           image: bytes, mime: str) -> str | None:
+    """Write one successful portrait to the on-disk archive:
+    <archive>/<discord_id>/<timestamp>-<generation-id>.<ext>.
+    Every successful generation is kept, never overwritten -- the
+    history is the point (a future-season card may reuse an older
+    portrait as its placeholder). Atomic (temp file + os.replace).
+    Returns the path, or None on any failure (logged, never
+    raised): a failed write must NEVER fail the generation -- the
+    DB blob is the source of truth for serving.
+    """
+    try:
+        ext = PORTRAIT_ARCHIVE_EXTS.get(mime or "", "png")
+        player_dir = os.path.join(_portrait_archive_dir(),
+                                  str(discord_id))
+        os.makedirs(player_dir, exist_ok=True)
+        name = (f"{_archive_timestamp(generated_at)}-"
+                f"{generation_id}.{ext}")
+        final = os.path.join(player_dir, name)
+        if os.path.exists(final):
+            return final
+        fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=player_dir)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(image)
+            os.replace(tmp, final)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return final
+    except Exception:
+        logging.getLogger("vgc.portraits").exception(
+            "portrait archive write failed for %s", discord_id)
+        return None
+
+
+async def _backfill_portrait_archive() -> int:
+    """Archive every ready portrait missing an archive file
+    (Cayden, 2026-12-09): the two live portraits generated before
+    the archive shipped (Baron GGA-S1-0003, Goodknight GGA-S1-0004)
+    exist as DB blobs with no file. Runs at startup; also callable
+    directly (tests). A portrait predating the history table gets
+    a history row first (from its updated_at), so the generation
+    counts and the file has an id to key off. Returns how many
+    files were written. Never raises.
+    """
+    try:
+        rows = await db.list_ready_portraits_for_archive(
+            DB_PATH, GUILD_ID)
+    except Exception:
+        logging.getLogger("vgc.portraits").exception(
+            "portrait archive backfill list failed")
+        return 0
+    stored = 0
+    for row in rows:
+        try:
+            path = row.get("archive_path")
+            if path and os.path.exists(path):
+                continue
+            gen_id = row.get("generation_id")
+            gen_at = row.get("generated_at")
+            if gen_id is None:
+                gen_id = await db.record_portrait_generation(
+                    DB_PATH, GUILD_ID, row["discord_id"],
+                    row.get("likeness_source") or "upload",
+                    generated_at=row.get("updated_at"))
+                gen_at = row.get("updated_at")
+            final = _archive_portrait_file(
+                row["discord_id"], gen_id, gen_at,
+                row["image"], row.get("content_type") or "image/png")
+            if final:
+                await db.set_portrait_generation_archive_path(
+                    DB_PATH, gen_id, final)
+                stored += 1
+        except Exception:
+            logging.getLogger("vgc.portraits").exception(
+                "portrait archive backfill failed for %s",
+                row.get("discord_id"))
+            continue
+    return stored
+
+
 async def _generate_portrait_for_player(guild_id, discord_id: str, *,
                                         force: bool = False) -> str:
-    """Generate one player's portrait from their likeness on file.
+    """Generate one player's portrait from their likeness on file --
+    or, for a crew regenerate (force=True) with no likeness on
+    file, from the card's stored random features (HASKE23,
+    2026-12-09 -- un-placed, remade with the fixed prompt).
 
     Returns a short outcome ('ready' | 'failed' | 'failed_no_key' |
-    'skipped_placed' | 'no_likeness' | 'no_card' | 'already_ready').
-    Never raises for a generation failure — the failure is recorded
-    in generated_portraits (status 'failed' + reason) so the crew
+    'skipped_placed' | 'skipped_locked' | 'no_likeness' | 'no_card' |
+    'already_ready'). Never raises for a generation failure — the
+    failure is recorded in generated_portraits (status 'failed' +
+    reason + a strike toward the 3-in-a-row limit) so the crew
     regenerate endpoint can pick it up. A player with no card yet
     stays pending: the mint path triggers generation once the card
     exists (a portrait's features come from the card's stored
     random set, so generating before mint would use the wrong face).
-    One retry on transient failure, then 'failed'.
+    Up to 3 attempts per generation (any failure is retried); a
+    missing OpenAI key fails at once without counting a strike.
+    The eligibility rules (grace window, 8-month cooldown, block)
+    are checked here too, so a stale scheduled task can never
+    generate a portrait the rules forbid — crew cannot bypass the
+    lock, not even with force=True.
     """
     did = str(discord_id)
     if cards.avatar_asset_path(did) is not None:
         return "skipped_placed"
     photo = await db.get_card_photo(DB_PATH, guild_id, did)
-    if photo is None:
-        return "no_likeness"
     card = await db.get_player_card(DB_PATH, guild_id, did)
     if card is None:
         return "no_card"
+    if photo is None and not force:
+        # Only a crew regenerate (force=True) may generate from
+        # the card's stored features alone (HASKE23, 2026-12-09 --
+        # un-placed, remade with the fixed prompt). Every other
+        # trigger needs a likeness on file.
+        return "no_likeness"
     if not force:
         status = await db.get_portrait_status(DB_PATH, guild_id, did)
         if status == "ready":
@@ -7493,6 +7840,9 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
                     and photo.get("uploaded_at")
                     and portrait["updated_at"] >= photo["uploaded_at"]):
                 return "already_ready"
+    elig = await db.portrait_eligibility(DB_PATH, guild_id, did)
+    if not elig["allowed"]:
+        return "skipped_locked"
     features = card.get("avatar_features") or {}
     if not cards.is_valid_avatar_features(features):
         # Old / partial stored set: keep the keys it already has and
@@ -7500,30 +7850,57 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
         # whole look (same rule as the bot portrait script).
         features = cards.fill_avatar_features(features)
     prompt = cards.portrait_prompt(
-        features, True, likeness_kind=photo.get("source") or "upload")
+        features, photo is not None,
+        likeness_kind=(photo.get("source") or "upload")
+        if photo is not None else "photo")
     await db.mark_portrait_pending(DB_PATH, guild_id, did)
     api_key = os.environ.get("OPENAI_API_KEY") or ""
     if not api_key:
+        # A missing key is a server-side problem, not a bad likeness:
+        # record the failure WITHOUT counting a strike, so the player
+        # is never forced to re-upload because the server had no key.
         await db.mark_portrait_failed(
-            DB_PATH, guild_id, did, "openai_api_key_missing")
+            DB_PATH, guild_id, did, "openai_api_key_missing",
+            count_attempt=False)
         return "failed_no_key"
-    last_error = "unknown"
-    for attempt in range(PORTRAIT_MAX_ATTEMPTS):
+    # Strikes already banked against this likeness (0 on a fresh one)
+    # leave fewer tries in this call: 3 consecutive failures total,
+    # across triggers, is the limit.
+    row = await db.get_generated_portrait(DB_PATH, guild_id, did)
+    banked = int(row.get("attempts") or 0) if row else 0
+    remaining = max(0, PORTRAIT_MAX_ATTEMPTS - banked)
+    for attempt in range(remaining):
         try:
-            image, mime = await generate_portrait_image(
-                photo["photo"], photo.get("content_type") or "image/png",
-                prompt, api_key=api_key)
-            await db.save_generated_portrait(
+            if photo is not None:
+                image, mime = await generate_portrait_image(
+                    photo["photo"],
+                    photo.get("content_type") or "image/png",
+                    prompt, api_key=api_key)
+            else:
+                # Feature-only: no likeness image exists, so the
+                # generations endpoint gets the prompt alone.
+                image, mime = await generate_portrait_image_from_prompt(
+                    prompt, api_key=api_key)
+            gen_id = await db.save_generated_portrait(
                 DB_PATH, guild_id, did, image, mime)
+            # Archive (Cayden, 2026-12-09): every successful
+            # generation is also written to disk (future-season
+            # placeholder material). A failed write never fails
+            # the generation -- the blob is the source of truth.
+            archived = _archive_portrait_file(
+                did, gen_id, datetime.now(timezone.utc).isoformat(),
+                image, mime)
+            if archived:
+                await db.set_portrait_generation_archive_path(
+                    DB_PATH, gen_id, archived)
             return "ready"
         except PortraitGenerationError as e:
-            last_error = str(e)[:200]
-            if not e.transient or attempt == PORTRAIT_MAX_ATTEMPTS - 1:
-                break
+            await db.mark_portrait_failed(
+                DB_PATH, guild_id, did, str(e)[:200])
         except Exception as e:  # never let a worker crash the loop
-            last_error = type(e).__name__
+            await db.mark_portrait_failed(
+                DB_PATH, guild_id, did, type(e).__name__)
             break
-    await db.mark_portrait_failed(DB_PATH, guild_id, did, last_error)
     return "failed"
 
 
@@ -7560,10 +7937,96 @@ def _schedule_portrait_generation(discord_id: str, *,
 async def _trigger_portrait_generation(discord_id: str) -> bool:
     """Schedule generation when the player has a likeness on file
     (defensive trigger for the mint paths — normally a likeness only
-    exists after an upload, which already scheduled one)."""
-    if await db.has_card_photo(DB_PATH, GUILD_ID, discord_id):
-        return _schedule_portrait_generation(discord_id)
-    return False
+    exists after an upload, which already scheduled one). Skips
+    silently when the portrait rules forbid a generation (mint /
+    refresh must never fail because of portrait logic), and never
+    auto-generates a Golf+ likeness: Golf+ avatars wait in the crew
+    queue (Cayden, 2026-12-09 — the queue is the review gate), so
+    they are only marked pending here.
+    """
+    did = str(discord_id)
+    elig = await db.portrait_eligibility(DB_PATH, GUILD_ID, did)
+    if not elig["allowed"]:
+        return False
+    photo = await db.get_card_photo(DB_PATH, GUILD_ID, did)
+    if photo is None:
+        return False
+    if (photo.get("source") or "upload") == "golfplus":
+        await db.mark_portrait_pending(DB_PATH, GUILD_ID, did)
+        return True
+    return _schedule_portrait_generation(did)
+
+
+def _portrait_lock_message(reason: str | None,
+                           next_eligible_at: str | None) -> str:
+    """Human message for a time-locked portrait (429/409 details)."""
+    date = _format_portrait_date(next_eligible_at)
+    if reason == "grace_regens_used":
+        return ("You have used your 3 portrait changes for this "
+                "card's first 3 weeks"
+                + (f" — your next portrait is available {date}."
+                   if date else "."))
+    if reason == "cooldown":
+        return ("Your portrait is set"
+                + (f" until {date}" if date else "")
+                + " — a new portrait is allowed 8 months after the "
+                  "last one.")
+    if reason == "needs_new_photo":
+        return ("The last portrait failed 3 times — upload a new "
+                "photo to try again.")
+    if reason == "golfplus_blocked":
+        return ("Your Golf+ avatar was set aside by crew — upload a "
+                "photo for your portrait instead.")
+    return "A new portrait is not available right now."
+
+
+def _format_portrait_date(next_eligible_at: str | None) -> str | None:
+    """ISO datetime -> 'Aug 10, 2027', or None when unparseable."""
+    if not next_eligible_at:
+        return None
+    try:
+        dt = datetime.fromisoformat(next_eligible_at)
+    except (ValueError, TypeError):
+        return None
+    return dt.strftime("%b %d, %Y")
+
+
+async def _ensure_golfplus_likeness(discord_id: str,
+                                    golf_username: str,
+                                    profile_image_url: str | None = None
+                                    ) -> bool:
+    """Best-effort: download + store the player's Golf+ avatar as
+    their likeness (source 'golfplus') when they have no likeness on
+    file — the automatic first generation (Cayden, 2026-12-09).
+    Never raises, never overwrites an existing likeness, never
+    stores one for a blocked or placed player. Returns True when a
+    likeness was stored. The portrait itself is NOT triggered here
+    — Golf+ likenesses wait in the crew queue; the mint path marks
+    them pending via _trigger_portrait_generation.
+    """
+    did = str(discord_id)
+    try:
+        if await db.has_card_photo(DB_PATH, GUILD_ID, did):
+            return False
+        if cards.avatar_asset_path(did) is not None:
+            return False
+        if await db.is_golfplus_portrait_blocked(DB_PATH, GUILD_ID, did):
+            return False
+        url = profile_image_url
+        if not isinstance(url, str) or not url.strip():
+            url = await fetch_golfplus_profile_image_url(golf_username)
+        if not url:
+            return False
+        downloaded = await download_golfplus_avatar(url)
+        if downloaded is None:
+            return False
+        data, content_type = downloaded
+        await db.save_card_photo(DB_PATH, GUILD_ID, did, data,
+                                 content_type, source="golfplus")
+        await db.mark_portrait_pending(DB_PATH, GUILD_ID, did)
+        return True
+    except Exception:
+        return False
 
 
 @app.get("/api/players/{discord_id}/card/portrait")
@@ -7597,16 +8060,28 @@ async def regenerate_player_card_portrait(discord_id: str,
     """Crew: (re)generate one player's portrait — also the retry for
     a failed generation. 404 when no likeness is on file; 409 when
     the player already has a placed portrait (those are never
-    regenerated). Queues immediately (status reads 'pending') and
-    generates in the background."""
+    regenerated). The portrait rules apply here too: a time-locked
+    portrait is 429 (with the unlock date), a blocked
+    Golf+ avatar or a 3-strike failure is 409. Queues
+    immediately (status reads 'pending') and generates
+    in the background."""
     photo = await db.get_card_photo(DB_PATH, GUILD_ID, discord_id)
     if photo is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "no_likeness_on_file",
-                    "message": "No card photo or Golf+ avatar is on "
-                               "file for this player."},
-        )
+        # Feature-only (HASKE23, 2026-12-09 -- un-placed, remade
+        # from his stored random features): the crew regenerate
+        # may run from the stored set. No likeness AND no stored
+        # features is still a 404 -- there is nothing to generate
+        # from.
+        card = await db.get_player_card(DB_PATH, GUILD_ID, discord_id)
+        features = (card or {}).get("avatar_features") or {}
+        if not features:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "no_likeness_on_file",
+                        "message": "No card photo or Golf+ avatar is "
+                                   "on file for this player, and no "
+                                   "stored features either."},
+            )
     if cards.avatar_asset_path(discord_id) is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -7615,10 +8090,96 @@ async def regenerate_player_card_portrait(discord_id: str,
                                "portrait — generated portraits never "
                                "replace one."},
         )
+    # Portrait rules (Cayden, 2026-12-09): crew cannot bypass
+    # the lock — a time-locked portrait is 429 with the unlock
+    # date, a blocked Golf+ avatar or a 3-strike failure is 409.
+    elig = await db.portrait_eligibility(DB_PATH, GUILD_ID, discord_id)
+    if not elig["allowed"]:
+        reason = elig["reason"]
+        if reason in ("grace_regens_used", "cooldown"):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={"code": "portrait_locked", "reason": reason,
+                        "next_eligible_at": elig["next_eligible_at"],
+                        "message": _portrait_lock_message(
+                            reason, elig["next_eligible_at"])},
+            )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": reason or "portrait_locked",
+                    "reason": reason,
+                    "next_eligible_at": elig["next_eligible_at"],
+                    "message": _portrait_lock_message(
+                        reason, elig["next_eligible_at"])},
+        )
     await db.mark_portrait_pending(DB_PATH, GUILD_ID, discord_id)
     _schedule_portrait_generation(discord_id, force=True)
     return {"scheduled": True, "discord_id": str(discord_id),
             "portrait_status": "pending"}
+
+
+class GolfplusBlockUpdate(BaseModel):
+    blocked: bool
+
+
+@app.post("/api/players/{discord_id}/card/golfplus-block")
+async def set_golfplus_portrait_block(discord_id: str,
+                                      body: GolfplusBlockUpdate,
+                                      user: CrewUser) -> dict:
+    """Crew: block (or unblock) a player's Golf+ avatar as a
+    portrait likeness (Cayden, 2026-12-09 -- portrait rules).
+    Blocked: the avatar is not human-like (logo, animal, text)
+    and never generates -- the player keeps their stash avatar
+    for the Golf+ path (they may still upload a photo). Unblock
+    is the correction path: the likeness stays on file, so the
+    player returns to the queue. 404 when the player has no card.
+    """
+    card = await db.get_player_card(DB_PATH, GUILD_ID, discord_id)
+    if card is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "card_not_found"},
+        )
+    blocked = await db.set_golfplus_portrait_blocked(
+        DB_PATH, GUILD_ID, discord_id, bool(body.blocked),
+        blocked_by=user["discord_id"])
+    return {"discord_id": str(discord_id), "golfplus_blocked": blocked}
+
+
+@app.post("/api/players/{discord_id}/card/portrait/void")
+async def void_player_card_portrait(discord_id: str,
+                                    user: CrewUser) -> dict:
+    """Crew: void a generated portrait that came out wrong
+    (Cayden, 2026-12-09 -- Baron + Goodknight: the model pasted
+    the photo's human face onto the ball). Deletes the portrait
+    blob and VOIDS its generation-history row, so the bad
+    generation never counts toward the window budget or the
+    8-month clock -- a quality failure costs the player nothing.
+    Status becomes 'failed' (reason 'quality_rejected') and the
+    player re-enters the portrait queue; needs-new-photo is NOT
+    set (the likeness is fine, the prompt was the problem), so a
+    normal regenerate / batch run remakes it. 404 when there is
+    no ready portrait to void; 409 for a placed portrait (those
+    are never generated, so there is nothing to void).
+    """
+    if cards.avatar_asset_path(discord_id) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "placed_portrait_exists",
+                    "message": "This player has a placed portrait -- "
+                               "there is no generated portrait to void."},
+        )
+    voided = await db.void_generated_portrait(
+        DB_PATH, GUILD_ID, discord_id)
+    if not voided:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "portrait_not_ready",
+                    "message": "No generated portrait is ready for "
+                               "this player."},
+        )
+    return {"voided": True, "discord_id": str(discord_id),
+            "portrait_status": "failed"}
 
 
 def _pct(num: int, den: int) -> float | None:

@@ -702,8 +702,50 @@ CREATE TABLE IF NOT EXISTS generated_portraits(
   status TEXT NOT NULL DEFAULT 'pending'
     CHECK(status IN ('pending','ready','failed')),
   failure_reason TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  needs_new_photo INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  PRIMARY KEY (guild_id, discord_id)
+);
+-- `attempts` counts CONSECUTIVE failed generation attempts for the
+-- current likeness (Cayden, 2026-12-09: retry up to 3 attempts per
+-- generation; a new likeness resets the count, a success resets it
+-- too). `needs_new_photo` is 1 once 3 attempts have failed in a row
+-- — the player must upload a NEW photo to try again; a missing
+-- OpenAI key never counts as an attempt (server-side problem, not
+-- a bad likeness).
+
+-- Successful portrait generations (Cayden, 2026-12-09 — portrait
+-- rules): one row per successful generation, append-only. The
+-- eligibility rules read this history: the FIRST generation is
+-- free; after it, up to 3 successful regenerations are allowed
+-- inside the 3-week grace window from mint, and after the window a
+-- new portrait needs 8 months since the last success here.
+CREATE TABLE IF NOT EXISTS portrait_generations(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  guild_id TEXT NOT NULL,
+  discord_id TEXT NOT NULL,
+  source TEXT NOT NULL CHECK(source IN ('upload', 'golfplus')),
+  generated_at TEXT NOT NULL,
+  archive_path TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_portrait_generations_player
+  ON portrait_generations(guild_id, discord_id, generated_at);
+
+-- Crew review of Golf+ avatars (Cayden, 2026-12-09 — portrait
+-- rules): a Golf+ avatar is only a valid likeness when it is
+-- relatable to a human (a cartoon/humanoid is fine). Logos,
+-- animals, text images and anything not based on human features
+-- are NOT — a blocked player stays with their stash avatar for the
+-- Golf+ path (they may still upload a photo during the window).
+-- One row per blocked player; deleting the row unblocks them
+-- (the correction path — every decision needs an undo).
+CREATE TABLE IF NOT EXISTS golfplus_portrait_blocks(
+  guild_id TEXT NOT NULL,
+  discord_id TEXT NOT NULL,
+  blocked_by TEXT,
+  blocked_at TEXT NOT NULL,
   PRIMARY KEY (guild_id, discord_id)
 );
 
@@ -959,6 +1001,34 @@ async def _migrate(db_path: str) -> None:
             await con.execute(
                 "ALTER TABLE card_photos ADD COLUMN"
                 " source TEXT NOT NULL DEFAULT 'upload'")
+            await con.commit()
+        # Trading cards (Cayden, 2026-12-09): portrait rules —
+        # generated_portraits.attempts / needs_new_photo track
+        # consecutive failed generations (3 in a row = upload a new
+        # photo). portrait_generations and golfplus_portrait_blocks
+        # are created by the SCHEMA executescript above.
+        cur = await con.execute("PRAGMA table_info(generated_portraits)")
+        gen_cols = [r[1] for r in await cur.fetchall()]
+        if "attempts" not in gen_cols:
+            await con.execute(
+                "ALTER TABLE generated_portraits ADD COLUMN"
+                " attempts INTEGER NOT NULL DEFAULT 0")
+            await con.commit()
+        if "needs_new_photo" not in gen_cols:
+            await con.execute(
+                "ALTER TABLE generated_portraits ADD COLUMN"
+                " needs_new_photo INTEGER NOT NULL DEFAULT 0")
+            await con.commit()
+        # Portrait archive (Cayden, 2026-12-09): every successful
+        # generation also lands as a file on disk; the history row
+        # records where, so a future-season card can reuse it.
+        cur = await con.execute(
+            "PRAGMA table_info(portrait_generations)")
+        hist_cols = [r[1] for r in await cur.fetchall()]
+        if "archive_path" not in hist_cols:
+            await con.execute(
+                "ALTER TABLE portrait_generations ADD COLUMN"
+                " archive_path TEXT")
             await con.commit()
         # Trading cards (Cayden, 2026-12-09): player_cards.hide_stats
         # (1 hides the card BACK from other players; the front is
@@ -2010,12 +2080,23 @@ def card_to_json(row: dict | None) -> dict | None:
     # (cards.AVATAR_PORTRAITS). None -> the app shows the trait-drawn
     # placeholder. Alumec's portrait is Josh (see cards.py).
     row["avatar_asset"] = cards.avatar_asset_path(row.get("discord_id"))
+    # Placed portrait (Cayden, 2026-12-09 -- Alumec's Josh): the
+    # card's portrait is a bundled asset that is never regenerated.
+    # The app shows the "placed" note in the photo section when
+    # this is true and a likeness is on file -- a saved photo never
+    # generates for these players.
+    row["placed"] = row["avatar_asset"] is not None
     # Server-generated portrait (2026-12-09): defaults for card
     # dicts built without a DB lookup (e.g. the mint conflict path);
     # get_player_card / get_card_by_serial overwrite these from
     # generated_portraits. 'none' = no generation ever queued.
     row.setdefault("portrait_status", "none")
     row.setdefault("avatar_url", None)
+    # Portrait lock state (Cayden, 2026-12-09 — portrait rules):
+    # set by _attach_generated_portrait on DB-backed cards; these
+    # defaults cover card dicts built without a DB lookup.
+    row.setdefault("next_portrait_eligible_at", None)
+    row.setdefault("portrait_lock_reason", None)
     return row
 
 
@@ -2057,6 +2138,17 @@ async def _attach_generated_portrait(db_path, guild_id,
     card["avatar_url"] = (
         cards.generated_portrait_url(card.get("discord_id"))
         if status == "ready" else None)
+    # Portrait lock state (Cayden, 2026-12-09 — portrait rules):
+    # next_portrait_eligible_at is an ISO datetime when a new
+    # portrait is time-locked (grace regens used / 8-month
+    # cooldown), else None; portrait_lock_reason names the lock
+    # ('needs_new_photo' / 'golfplus_blocked' / 'placed_portrait' /
+    # None). The app shows "Your portrait is set until <date>"
+    # when the date is set.
+    elig = await portrait_eligibility(db_path, guild_id,
+                                      card.get("discord_id"))
+    card["next_portrait_eligible_at"] = elig.get("next_eligible_at")
+    card["portrait_lock_reason"] = elig.get("reason")
     return card
 
 
@@ -2091,6 +2183,15 @@ async def save_card_photo(db_path, guild_id, discord_id: str,
         " source=excluded.source, uploaded_at=excluded.uploaded_at",
         (str(guild_id), discord_id, photo, content_type, source,
          utcnow_iso()),
+    )
+    # A new likeness starts a fresh failure cycle (Cayden,
+    # 2026-12-09): the 3-strike count and the needs-new-photo state
+    # belong to the OLD likeness, never to the new one.
+    await _execute(
+        db_path,
+        "UPDATE generated_portraits SET attempts = 0,"
+        " needs_new_photo = 0 WHERE guild_id = ? AND discord_id = ?",
+        (str(guild_id), discord_id),
     )
 
 
@@ -2151,6 +2252,30 @@ async def delete_card_photo(db_path, guild_id,
     return rowcount > 0
 
 
+# Portrait rules (Cayden, 2026-12-09 — minted cards stay fixed):
+# - PORTRAIT_GRACE_DAYS: the window from the card's minted date in
+#   which a player may import a photo for a look-alike.
+# - PORTRAIT_GRACE_REGENS: successful regenerations allowed inside
+#   that window, AFTER the first (free) generation.
+# - PORTRAIT_REGEN_COOLDOWN_DAYS: after the window, a new portrait
+#   is allowed only this many days after the last successful
+#   generation (8 months, rounded to days).
+PORTRAIT_GRACE_DAYS = 21
+PORTRAIT_GRACE_REGENS = 3
+PORTRAIT_REGEN_COOLDOWN_DAYS = 243
+
+
+def _parse_portrait_time(raw) -> datetime | None:
+    """ISO timestamp -> aware datetime, or None when unparseable."""
+    try:
+        dt = datetime.fromisoformat(raw)
+    except (ValueError, TypeError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 async def get_portrait_status(db_path, guild_id,
                               discord_id: str) -> str:
     """'pending' | 'ready' | 'failed' for a player's server-generated
@@ -2181,6 +2306,7 @@ async def get_generated_portrait(db_path, guild_id,
     return await _fetchone(
         db_path,
         "SELECT image, content_type, status, failure_reason,"
+        " attempts, needs_new_photo,"
         " updated_at FROM generated_portraits"
         " WHERE guild_id = ? AND discord_id = ?",
         (str(guild_id), discord_id),
@@ -2210,44 +2336,186 @@ async def mark_portrait_pending(db_path, guild_id,
 
 async def save_generated_portrait(db_path, guild_id, discord_id: str,
                                   image: bytes, content_type: str
-                                  ) -> None:
-    """Store a finished generated portrait ('ready')."""
-    await _execute(
-        db_path,
-        "INSERT INTO generated_portraits"
-        " (guild_id, discord_id, image, content_type, status,"
-        " failure_reason, created_at, updated_at)"
-        " VALUES (?,?,?,?, 'ready', NULL,?,?)"
-        " ON CONFLICT(guild_id, discord_id) DO UPDATE SET"
-        " image=excluded.image, content_type=excluded.content_type,"
-        " status='ready', failure_reason=NULL,"
-        " updated_at=excluded.updated_at",
-        (str(guild_id), discord_id, image, content_type,
-         utcnow_iso(), utcnow_iso()),
-    )
+                                  ) -> int:
+    """Store a finished generated portrait ('ready').
 
-
-async def mark_portrait_failed(db_path, guild_id, discord_id: str,
-                               reason: str) -> None:
-    """Record a failed generation ('failed' + reason, max 500 chars).
-
-    The reason is a safe diagnostic (e.g. 'openai_api_key_missing',
-    'openai_http_500') — never an API key, never a response body.
-    A failed row stays retryable via the crew regenerate endpoint.
+    A success resets the failure cycle (attempts back to 0, the
+    needs-new-photo flag cleared) and is recorded in
+    portrait_generations — the history the eligibility rules read.
     """
     await _execute(
         db_path,
         "INSERT INTO generated_portraits"
         " (guild_id, discord_id, image, content_type, status,"
-        " failure_reason, created_at, updated_at)"
-        " VALUES (?,?,NULL,NULL,'failed',?,?,?)"
+        " failure_reason, attempts, needs_new_photo,"
+        " created_at, updated_at)"
+        " VALUES (?,?,?,?, 'ready', NULL, 0, 0,?,?)"
+        " ON CONFLICT(guild_id, discord_id) DO UPDATE SET"
+        " image=excluded.image, content_type=excluded.content_type,"
+        " status='ready', failure_reason=NULL, attempts=0,"
+        " needs_new_photo=0,"
+        " updated_at=excluded.updated_at",
+        (str(guild_id), discord_id, image, content_type,
+         utcnow_iso(), utcnow_iso()),
+    )
+    photo = await get_card_photo(db_path, guild_id, discord_id)
+    return await record_portrait_generation(
+        db_path, guild_id, discord_id,
+        photo.get("source") if photo else "upload")
+
+
+async def record_portrait_generation(db_path, guild_id, discord_id: str,
+                                     source: str,
+                                     generated_at: str | None = None
+                                     ) -> int:
+    """Append one successful generation to the history; returns
+    the new row id (the archive filename keys off it).
+
+    `generated_at` is injectable (ISO string) so tests can place a
+    success in the past; production always passes None (now).
+    """
+    if source not in ("upload", "golfplus"):
+        source = "upload"
+    lastrowid, _ = await _execute(
+        db_path,
+        "INSERT INTO portrait_generations"
+        " (guild_id, discord_id, source, generated_at)"
+        " VALUES (?,?,?,?)",
+        (str(guild_id), discord_id, source,
+         generated_at or utcnow_iso()),
+    )
+    return lastrowid
+
+
+async def list_portrait_generations(db_path, guild_id,
+                                    discord_id: str) -> list[dict]:
+    """Successful generations for a player, oldest first."""
+    return await _fetchall(
+        db_path,
+        "SELECT id, source, generated_at, archive_path"
+        " FROM portrait_generations"
+        " WHERE guild_id = ? AND discord_id = ?"
+        " ORDER BY generated_at ASC, id ASC",
+        (str(guild_id), discord_id),
+    )
+
+
+async def set_portrait_generation_archive_path(
+        db_path, generation_id: int, archive_path: str) -> None:
+    """Record where one successful generation's archive file lives
+    (Cayden, 2026-12-09 -- portrait archive)."""
+    await _execute(
+        db_path,
+        "UPDATE portrait_generations SET archive_path = ?"
+        " WHERE id = ?",
+        (archive_path, generation_id),
+    )
+
+
+async def list_ready_portraits_for_archive(
+        db_path, guild_id) -> list[dict]:
+    """Ready portraits with their latest generation row, for the
+    archive backfill: one row per player whose generated portrait
+    is live. generation_id is None when the portrait predates the
+    history table (Baron + Goodknight, generated before this
+    build) -- the backfill records a history row for those from
+    the portrait's updated_at, so the generation counts and the
+    archive file has an id to key off.
+    """
+    return await _fetchall(
+        db_path,
+        "SELECT gp.discord_id, gp.image, gp.content_type,"
+        " gp.updated_at, pg.id AS generation_id,"
+        " pg.generated_at, pg.archive_path,"
+        " cp.source AS likeness_source"
+        " FROM generated_portraits gp"
+        " LEFT JOIN portrait_generations pg ON pg.id = ("
+        "  SELECT MAX(id) FROM portrait_generations"
+        "  WHERE guild_id = gp.guild_id"
+        "  AND discord_id = gp.discord_id)"
+        " LEFT JOIN card_photos cp ON cp.guild_id = gp.guild_id"
+        "  AND cp.discord_id = gp.discord_id"
+        " WHERE gp.guild_id = ? AND gp.status = 'ready'"
+        " AND gp.image IS NOT NULL"
+        " ORDER BY gp.discord_id",
+        (str(guild_id),),
+    )
+
+
+async def mark_portrait_failed(db_path, guild_id, discord_id: str,
+                               reason: str,
+                               count_attempt: bool = True) -> None:
+    """Record a failed generation ('failed' + reason, max 500 chars).
+
+    The reason is a safe diagnostic (e.g. 'openai_api_key_missing',
+    'openai_http_500') — never an API key, never a response body.
+    A failed row stays retryable via the crew regenerate endpoint.
+
+    Each counted failure is one strike toward the 3-in-a-row limit
+    (Cayden, 2026-12-09): at 3 strikes the player must upload a NEW
+    photo (needs_new_photo = 1) before anyone can try again. A
+    missing OpenAI key is NOT counted (count_attempt=False) — that
+    is a server-side problem, not a bad likeness, and must never
+    force a player to re-upload.
+    """
+    row = await get_generated_portrait(db_path, guild_id, discord_id)
+    attempts = int(row.get("attempts") or 0) if row else 0
+    if count_attempt:
+        attempts += 1
+    needs_new = 1 if attempts >= 3 else 0
+    await _execute(
+        db_path,
+        "INSERT INTO generated_portraits"
+        " (guild_id, discord_id, image, content_type, status,"
+        " failure_reason, attempts, needs_new_photo,"
+        " created_at, updated_at)"
+        " VALUES (?,?,NULL,NULL,'failed',?,?,?, ?,?)"
         " ON CONFLICT(guild_id, discord_id) DO UPDATE SET"
         " image=NULL, content_type=NULL, status='failed',"
         " failure_reason=excluded.failure_reason,"
+        " attempts=excluded.attempts,"
+        " needs_new_photo=excluded.needs_new_photo,"
         " updated_at=excluded.updated_at",
         (str(guild_id), discord_id, str(reason or "unknown")[:500],
-         utcnow_iso(), utcnow_iso()),
+         attempts, needs_new, utcnow_iso(), utcnow_iso()),
     )
+
+
+async def void_generated_portrait(db_path, guild_id,
+                                  discord_id: str) -> bool:
+    """Void a generated portrait that came out wrong (crew quality
+    rejection, Cayden 2026-12-09 -- Baron GGA-S1-0003 and Goodknight
+    GGA-S1-0004: the first live portraits pasted the photo's human
+    face onto the ball).
+
+    Deletes the portrait blob (status back to 'failed', reason
+    'quality_rejected') and VOIDS its row in portrait_generations
+    -- the generation never counts toward the window budget or the
+    8-month clock, as if it never happened. No strike is counted
+    and needs_new_photo is NOT set: the likeness is fine, the
+    prompt was the problem, so a normal regenerate / batch run
+    remakes it. The player re-enters the portrait queue (status
+    'failed', likeness still on file). Returns False when there is
+    no ready portrait to void.
+    """
+    row = await get_generated_portrait(db_path, guild_id, discord_id)
+    if row is None or row.get("status") != "ready" or not row.get("image"):
+        return False
+    # The portrait on file is always from the latest successful
+    # generation (each success replaces it), so the newest history
+    # row is the one to void.
+    await _execute(
+        db_path,
+        "DELETE FROM portrait_generations WHERE id = ("
+        " SELECT id FROM portrait_generations"
+        " WHERE guild_id = ? AND discord_id = ?"
+        " ORDER BY generated_at DESC, id DESC LIMIT 1)",
+        (str(guild_id), discord_id),
+    )
+    await mark_portrait_failed(db_path, guild_id, discord_id,
+                               "quality_rejected", count_attempt=False)
+    return True
+
 
 
 async def list_portrait_queue(db_path, guild_id) -> list[dict]:
@@ -2267,7 +2535,10 @@ async def list_portrait_queue(db_path, guild_id) -> list[dict]:
         " COALESCE(pc.golfplus_username, gp.golf_username)"
         "   AS golfplus_username,"
         " cp.source AS source, cp.uploaded_at AS uploaded_at,"
-        " gen.status AS portrait_status"
+        " gen.status AS portrait_status,"
+        " COALESCE(gen.needs_new_photo, 0) AS needs_new_photo,"
+        " CASE WHEN blk.discord_id IS NOT NULL THEN 1 ELSE 0 END"
+        "   AS golfplus_blocked"
         " FROM card_photos cp"
         " LEFT JOIN player_cards pc"
         "   ON pc.guild_id = cp.guild_id"
@@ -2278,6 +2549,9 @@ async def list_portrait_queue(db_path, guild_id) -> list[dict]:
         " LEFT JOIN generated_portraits gen"
         "   ON gen.guild_id = cp.guild_id"
         "  AND gen.discord_id = cp.discord_id"
+        " LEFT JOIN golfplus_portrait_blocks blk"
+        "   ON blk.guild_id = cp.guild_id"
+        "  AND blk.discord_id = cp.discord_id"
         " WHERE cp.guild_id = ?"
         "   AND (gen.status IS NULL OR gen.status != 'ready')"
         " ORDER BY cp.uploaded_at ASC",
@@ -2288,14 +2562,304 @@ async def list_portrait_queue(db_path, guild_id) -> list[dict]:
         did = str(row.get("discord_id"))
         if cards.avatar_asset_path(did) is not None:
             continue  # placed portrait — never in the queue
+        # A crew-blocked Golf+ avatar never queues: the player stays
+        # with their stash avatar for the Golf+ path (Cayden,
+        # 2026-12-09). An uploaded photo is unaffected — the block
+        # only ever covers the Golf+ avatar.
+        if (row.get("source") == "golfplus"
+                and row.get("golfplus_blocked")):
+            continue
         out.append({
             "discord_id": did,
             "golfplus_username": row.get("golfplus_username"),
             "source": row.get("source"),
             "portrait_status": row.get("portrait_status") or "none",
             "likeness_uploaded_at": row.get("uploaded_at"),
+            "needs_new_photo": bool(row.get("needs_new_photo")),
         })
     return out
+
+
+async def set_golfplus_portrait_blocked(db_path, guild_id,
+                                        discord_id: str, blocked: bool,
+                                        blocked_by: str | None = None
+                                        ) -> bool:
+    """Set (or clear) the crew block on a player's Golf+ avatar.
+
+    Blocked: their Golf+ avatar is not human-like (logo, animal,
+    text) and never generates — they keep their stash avatar for
+    the Golf+ path. Clearing is the correction path (every decision
+    needs an undo). Returns the new blocked state.
+    """
+    if blocked:
+        await _execute(
+            db_path,
+            "INSERT INTO golfplus_portrait_blocks"
+            " (guild_id, discord_id, blocked_by, blocked_at)"
+            " VALUES (?,?,?,?)"
+            " ON CONFLICT(guild_id, discord_id) DO UPDATE SET"
+            " blocked_by=excluded.blocked_by,"
+            " blocked_at=excluded.blocked_at",
+            (str(guild_id), discord_id, blocked_by, utcnow_iso()),
+        )
+        return True
+    _, rowcount = await _execute(
+        db_path,
+        "DELETE FROM golfplus_portrait_blocks"
+        " WHERE guild_id = ? AND discord_id = ?",
+        (str(guild_id), discord_id),
+    )
+    return False
+
+
+async def is_golfplus_portrait_blocked(db_path, guild_id,
+                                       discord_id: str) -> bool:
+    """True when crew blocked this player's Golf+ avatar."""
+    row = await _fetchone(
+        db_path,
+        "SELECT 1 AS x FROM golfplus_portrait_blocks"
+        " WHERE guild_id = ? AND discord_id = ?",
+        (str(guild_id), discord_id),
+    )
+    return row is not None
+
+
+async def list_golfplus_portrait_blocked(db_path, guild_id
+                                         ) -> list[dict]:
+    """Crew-blocked players with a Golf+ likeness on file — the
+    queue's 'blocked' list, same entry shape as list_portrait_queue
+    (plus golfplus_blocked=True). Placed-portrait players never
+    appear. Unblocking returns them to the queue."""
+    rows = await _fetchall(
+        db_path,
+        "SELECT cp.discord_id AS discord_id,"
+        " COALESCE(pc.golfplus_username, gp.golf_username)"
+        "   AS golfplus_username,"
+        " cp.source AS source, cp.uploaded_at AS uploaded_at,"
+        " gen.status AS portrait_status,"
+        " COALESCE(gen.needs_new_photo, 0) AS needs_new_photo"
+        " FROM card_photos cp"
+        " JOIN golfplus_portrait_blocks blk"
+        "   ON blk.guild_id = cp.guild_id"
+        "  AND blk.discord_id = cp.discord_id"
+        " LEFT JOIN player_cards pc"
+        "   ON pc.guild_id = cp.guild_id"
+        "  AND pc.discord_id = cp.discord_id"
+        " LEFT JOIN gate_profiles gp"
+        "   ON gp.guild_id = cp.guild_id"
+        "  AND gp.discord_id = cp.discord_id"
+        " LEFT JOIN generated_portraits gen"
+        "   ON gen.guild_id = cp.guild_id"
+        "  AND gen.discord_id = cp.discord_id"
+        " WHERE cp.guild_id = ? AND cp.source = 'golfplus'"
+        "   AND (gen.status IS NULL OR gen.status != 'ready')"
+        " ORDER BY cp.uploaded_at ASC",
+        (str(guild_id),),
+    )
+    out = []
+    for row in rows:
+        did = str(row.get("discord_id"))
+        if cards.avatar_asset_path(did) is not None:
+            continue
+        out.append({
+            "discord_id": did,
+            "golfplus_username": row.get("golfplus_username"),
+            "source": row.get("source"),
+            "portrait_status": row.get("portrait_status") or "none",
+            "likeness_uploaded_at": row.get("uploaded_at"),
+            "needs_new_photo": bool(row.get("needs_new_photo")),
+            "golfplus_blocked": True,
+        })
+    return out
+
+
+async def list_players_without_likeness(db_path, guild_id
+                                        ) -> list[dict]:
+    """Minted players with a Golf+ user id but no likeness on file
+    — the backfill set for the portrait-queue batch (Cayden,
+    2026-12-09): players minted before the Golf+ auto-download
+    shipped get their Golf+ avatar fetched + queued by the batch.
+    Blocked and placed-portrait players never appear."""
+    rows = await _fetchall(
+        db_path,
+        "SELECT gp.discord_id AS discord_id,"
+        " gp.golf_username AS golfplus_username,"
+        " gp.golf_user_id AS golf_user_id"
+        " FROM gate_profiles gp"
+        " JOIN player_cards pc"
+        "   ON pc.guild_id = gp.guild_id"
+        "  AND pc.discord_id = gp.discord_id"
+        " LEFT JOIN card_photos cp"
+        "   ON cp.guild_id = gp.guild_id"
+        "  AND cp.discord_id = gp.discord_id"
+        " LEFT JOIN golfplus_portrait_blocks blk"
+        "   ON blk.guild_id = gp.guild_id"
+        "  AND blk.discord_id = gp.discord_id"
+        " WHERE gp.guild_id = ? AND gp.golf_user_id IS NOT NULL"
+        "   AND cp.discord_id IS NULL AND blk.discord_id IS NULL"
+        " ORDER BY pc.minted_at ASC",
+        (str(guild_id),),
+    )
+    out = []
+    for row in rows:
+        did = str(row.get("discord_id"))
+        if cards.avatar_asset_path(did) is not None:
+            continue
+        out.append({
+            "discord_id": did,
+            "golfplus_username": row.get("golfplus_username"),
+            "golf_user_id": row.get("golf_user_id"),
+        })
+    return out
+
+
+def _history_gate(now: datetime, minted_at: datetime | None,
+                  successes: list[dict]):
+    """(allowed, reason, next_eligible_at) from generation history
+    alone — no likeness / block / failure state, just the clock.
+
+    The first generation is always free. Inside the grace window
+    (minted_at + PORTRAIT_GRACE_DAYS) up to PORTRAIT_GRACE_REGENS
+    successful regenerations are allowed after the first; past the
+    window a new portrait needs PORTRAIT_REGEN_COOLDOWN_DAYS since
+    the last success. Failures never count (only successes do).
+    """
+    if not successes:
+        return True, None, None
+    last = _parse_portrait_time(successes[-1].get("generated_at"))
+    if (minted_at is not None
+            and now < minted_at + timedelta(days=PORTRAIT_GRACE_DAYS)):
+        if len(successes) - 1 < PORTRAIT_GRACE_REGENS:
+            return True, None, None
+        nxt = (last + timedelta(days=PORTRAIT_REGEN_COOLDOWN_DAYS)
+               if last is not None else None)
+        return False, "grace_regens_used", nxt
+    if (last is not None
+            and now < last + timedelta(days=PORTRAIT_REGEN_COOLDOWN_DAYS)):
+        return (False, "cooldown",
+                last + timedelta(days=PORTRAIT_REGEN_COOLDOWN_DAYS))
+    return True, None, None
+
+
+async def portrait_eligibility(db_path, guild_id, discord_id: str,
+                               now: datetime | None = None) -> dict:
+    """One shared eligibility check for portrait generation (Cayden,
+    2026-12-09 — portrait rules). Every trigger — photo upload,
+    Golf+ avatar set, crew regenerate, the batch, the mint paths —
+    asks this one function, so the rules can never drift apart.
+
+    Returns:
+      allowed: a generation may run from the likeness on file now.
+      can_upload: storing a NEW photo now is allowed (and would
+        lead to a generation). A player in needs-new-photo state
+        may always upload (it is the remedy); a blocked Golf+ player
+        may always upload a photo (the block only covers Golf+).
+      can_use_golfplus: setting the Golf+ avatar as the likeness
+        now is allowed (can_upload, unless crew blocked it).
+      reason: None when allowed, else 'placed_portrait' |
+        'needs_new_photo' | 'no_card' | 'no_likeness' |
+        'golfplus_blocked' | 'grace_regens_used' | 'cooldown'.
+      next_eligible_at: ISO datetime when a generation becomes
+        allowed again (time-gated locks only), else None.
+      generations / regens_used_in_window / needs_new_photo /
+        golfplus_blocked: the state behind the decision.
+
+    Placed-portrait players (Alumec) may still store a
+    likeness — legacy behaviour, harmless, it never generates —
+    so can_upload stays True for them.
+    """
+    if isinstance(now, str):
+        now = _parse_portrait_time(now)
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    did = str(discord_id)
+    card_row = await _fetchone(
+        db_path,
+        "SELECT minted_at, avatar_features_json FROM player_cards"
+        " WHERE guild_id = ? AND discord_id = ?",
+        (str(guild_id), did),
+    )
+    minted_at = (_parse_portrait_time(card_row.get("minted_at"))
+                 if card_row else None)
+    features = {}
+    if card_row and card_row.get("avatar_features_json"):
+        try:
+            features = json.loads(
+                card_row["avatar_features_json"]) or {}
+        except (ValueError, TypeError):
+            features = {}
+    has_features = isinstance(features, dict) and bool(features)
+    photo = await get_card_photo(db_path, guild_id, did)
+    source = photo.get("source") if photo else None
+    successes = await list_portrait_generations(db_path, guild_id, did)
+    gen_row = await get_generated_portrait(db_path, guild_id, did)
+    needs_new = bool(gen_row.get("needs_new_photo")) if gen_row else False
+    blocked = await is_golfplus_portrait_blocked(db_path, guild_id, did)
+    hist_allowed, hist_reason, hist_next = _history_gate(
+        now, minted_at, successes)
+    in_window = (minted_at is not None
+                 and now < minted_at + timedelta(days=PORTRAIT_GRACE_DAYS))
+    base = {
+        "generations": len(successes),
+        "regens_used_in_window": (max(0, len(successes) - 1)
+                                  if in_window else 0),
+        "needs_new_photo": needs_new,
+        "golfplus_blocked": blocked,
+    }
+    if cards.avatar_asset_path(did) is not None:
+        return {**base, "allowed": False, "can_upload": True,
+                "can_use_golfplus": True,
+                "reason": "placed_portrait", "next_eligible_at": None}
+    if needs_new:
+        # The remedy is a NEW likeness — uploading (or setting the
+        # Golf+ avatar) is always allowed, generating from the
+        # current one is not.
+        return {**base, "allowed": False, "can_upload": True,
+                "can_use_golfplus": True,
+                "reason": "needs_new_photo", "next_eligible_at": None}
+    if card_row is None:
+        # No card yet: nothing to generate from (a portrait's
+        # features come from the card), but a likeness may be stored
+        # now — the mint path triggers generation once the card
+        # exists.
+        return {**base, "allowed": False, "can_upload": True,
+                "can_use_golfplus": True,
+                "reason": "no_card", "next_eligible_at": None}
+    if photo is None and not has_features:
+        return {**base, "allowed": False, "can_upload": hist_allowed,
+                "can_use_golfplus": hist_allowed and not blocked,
+                "reason": "no_likeness",
+                "next_eligible_at": (hist_next.isoformat()
+                                    if hist_next is not None else None)}
+    if photo is None:
+        # Feature-only (HASKE23, 2026-12-09 -- un-placed, remade
+        # from his stored random features): no likeness on file,
+        # but the generation can run from the stored set, so the
+        # history gate decides. A fresh first generation is free
+        # and starts the 8-month clock like anyone else's. Only a
+        # crew regenerate (force=True) can reach the worker this
+        # way -- the mint trigger and the batch both require a
+        # likeness on file, so no-likeness players still get their
+        # stash avatar at mint.
+        return {**base, "allowed": hist_allowed,
+                "can_upload": hist_allowed,
+                "can_use_golfplus": hist_allowed and not blocked,
+                "reason": hist_reason,
+                "next_eligible_at": (hist_next.isoformat()
+                                    if hist_next is not None else None)}
+    if source == "golfplus" and blocked:
+        # The block only ever covers the Golf+ path: a photo upload
+        # replaces the likeness and is still allowed.
+        return {**base, "allowed": False, "can_upload": True,
+                "can_use_golfplus": False,
+                "reason": "golfplus_blocked", "next_eligible_at": None}
+    return {**base, "allowed": hist_allowed,
+            "can_upload": hist_allowed,
+            "can_use_golfplus": hist_allowed and not blocked,
+            "reason": hist_reason,
+            "next_eligible_at": (hist_next.isoformat()
+                                if hist_next is not None else None)}
 
 
 async def get_player_card(db_path, guild_id, discord_id: str,
@@ -2506,18 +3070,27 @@ async def set_card_hide_stats(db_path, guild_id, discord_id: str,
 
 async def compute_card_rarity(db_path, guild_id,
                               discord_id: str) -> str:
-    """A player's rarity from their BEST Alpenglow finish.
+    """A player's rarity from their Alpenglow finishes.
 
     Reads season_points only — the only finishes the app can verify.
     Wins in Golf+ itself (e.g. Alumec's Cliffs win) are NOT in this
     table; they belong on the card as a featured round instead.
     Major-win Epic is deferred (tournaments carry no major flag yet),
-    so Epic here is 2+ wins in one season only. Rare is a win, or
-    5+ top-10 finishes in one season (Cayden, 2026-12-09).
+    so Epic here is 2+ wins in one card season only. Rare is a win,
+    or 5+ top-10 finishes in one card season (Cayden, 2026-12-09).
+
+    ONE CARD SEASON (Cayden, 2026-12-09): the 3 overlapping league
+    seasons (ProTour, GGAccessible, GGA Teams) count as ONE season
+    for the card, so wins and top-10s aggregate across ALL of the
+    player's finishes — no per-league-season grouping, no date
+    filter; every current finish counts toward the S1 card. Split
+    across CARD seasons (S1 vs S2) does NOT count — that scoping
+    lives in rarity_for_finishes' per-card-season lists, and only
+    matters once S2 cards exist.
     """
     rows = await _fetchall(
         db_path,
-        "SELECT sp.position, sp.season_id FROM season_points sp"
+        "SELECT sp.position FROM season_points sp"
         " JOIN seasons s ON s.id = sp.season_id"
         " WHERE s.guild_id = ? AND sp.player_discord_id = ?",
         (str(guild_id), discord_id),
@@ -2525,13 +3098,8 @@ async def compute_card_rarity(db_path, guild_id,
     if not rows:
         return "common"
     best = min(r["position"] for r in rows)
-    wins: dict[int, int] = {}
-    top10s: dict[int, int] = {}
-    for r in rows:
-        if r["position"] == 1:
-            wins[r["season_id"]] = wins.get(r["season_id"], 0) + 1
-        if r["position"] <= 10:
-            top10s[r["season_id"]] = top10s.get(r["season_id"], 0) + 1
+    wins = sum(1 for r in rows if r["position"] == 1)
+    top10s = sum(1 for r in rows if r["position"] <= 10)
     champion = False
     for season in await list_seasons(db_path, str(guild_id)):
         if season.get("status") != "completed":
@@ -2540,8 +3108,7 @@ async def compute_card_rarity(db_path, guild_id,
         if standings and standings[0].get("discord_id") == discord_id:
             champion = True
             break
-    return cards.rarity_for_finishes(best, list(wins.values()), champion,
-                                     list(top10s.values()))
+    return cards.rarity_for_finishes(best, [wins], champion, [top10s])
 
 
 async def mint_player_card(db_path, guild_id, discord_id: str,

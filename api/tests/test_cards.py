@@ -382,12 +382,13 @@ class CardsApiTestCase(ApiTestCase):
         card = self._mint("123").json()["card"]
         self.assertEqual(card["rarity"], "uncommon")
 
-    def test_mint_rarity_top_tens_split_across_seasons_uncommon(self):
+    def test_mint_rarity_top_tens_split_across_league_seasons_rare(self):
         sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
                                    "123"))
         sid2 = run(db.create_season(self.db_path, GUILD, "Spring 2027",
                                     "123"))
-        # 3 top-10s in Fall + 2 in Spring: season-scoped, no Rare.
+        # 3 top-10s in Fall + 2 in Spring: ONE card season (Cayden,
+        # 2026-12-09) -- the league-season split adds up to 5 -> Rare.
         for tid, pos in enumerate((5, 6, 7), start=1):
             run(db.record_season_points(self.db_path, sid, tid,
                                         [("123", pos, 5)]))
@@ -397,7 +398,7 @@ class CardsApiTestCase(ApiTestCase):
         self._seed_profile()
         self._fake_stats(RANKS_PAYLOAD)
         card = self._mint("123").json()["card"]
-        self.assertEqual(card["rarity"], "uncommon")
+        self.assertEqual(card["rarity"], "rare")
 
     # -- mint by username (in-app, no Discord verification) --------
     GOLF_USER = {"userId": 1341525, "username": "Alumec",

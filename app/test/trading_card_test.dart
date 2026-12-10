@@ -121,6 +121,10 @@ Future<void> _tick(WidgetTester tester, [int ticks = 1]) async {
 }
 
 void main() {
+  // The generated-portrait cache is static: reset it per test so
+  // one test's fetch never satisfies the next test's.
+  setUp(() => GeneratedPortraitCache.clearForTest());
+
   testWidgets('front shows the v4 layout for a full card',
       (WidgetTester tester) async {
     final card = TradingCard.fromJson(_alumecCardJson());
@@ -621,5 +625,118 @@ void main() {
     expect(calls, 2);
     expect(lastVersion, '2026-12-09T19:00:00+00:00');
     expect(_hasImageOf<MemoryImage>(tester), isTrue);
+  });
+  testWidgets('flipping front-back-front keeps the portrait, no refetch',
+      (WidgetTester tester) async {
+    // Placeholder flash (Goodknight, 2026-12-09): the hidden face
+    // leaves the tree past 90 degrees, disposing _AvatarArtState
+    // and its fetched bytes -- every spin/flip re-fetched the
+    // portrait and the trait-drawn placeholder flashed. The
+    // in-memory cache serves a remount synchronously instead.
+    final json = _alumecCardJson()
+      ..['avatar_url'] = '/api/players/636300639814549513/card/portrait'
+      ..['portrait_status'] = 'ready';
+    final card = TradingCard.fromJson(json);
+    var calls = 0;
+    await _pumpCard(tester, card, portraitFetcher: (url, {version}) async {
+      calls++;
+      return _pngBytes;
+    });
+    await _settlePortrait(tester);
+    expect(calls, 1);
+    expect(_hasImageOf<MemoryImage>(tester), isTrue);
+    expect(find.text('AL'), findsNothing);
+
+    // Flip to the back: the front face (and its _AvatarArtState)
+    // leaves the tree entirely.
+    await tester.tap(find.byType(TradingCardWidget));
+    await _tick(tester, 40);
+    expect(find.text('PERSONAL BESTS'), findsOneWidget);
+
+    // Flip back to the front: the portrait is there at once -- no
+    // second fetch, and the placeholder never reappears.
+    await tester.tap(find.byType(TradingCardWidget));
+    await _tick(tester, 40);
+    expect(_hasImageOf<MemoryImage>(tester), isTrue);
+    expect(find.text('AL'), findsNothing);
+    expect(calls, 1);
+  });
+
+  testWidgets('version bump refetches exactly once after a flip',
+      (WidgetTester tester) async {
+    // A regenerated portrait (void/regenerate) must still appear:
+    // a new version/status refetches once, even with the cache.
+    final json = _alumecCardJson()
+      ..['avatar_url'] = '/api/players/636300639814549513/card/portrait'
+      ..['portrait_status'] = 'ready';
+    final card = TradingCard.fromJson(json);
+    var calls = 0;
+    Future<Uint8List?> countingFetch(String url, {String? version}) async {
+      calls++;
+      return _pngBytes;
+    }
+
+    await _pumpCard(tester, card, portraitFetcher: countingFetch);
+    await _settlePortrait(tester);
+    expect(calls, 1);
+    await tester.tap(find.byType(TradingCardWidget));
+    await _tick(tester, 40);
+    await tester.tap(find.byType(TradingCardWidget));
+    await _tick(tester, 40);
+    expect(calls, 1);
+
+    // Same URL, new updated_at: the flip back refetches once.
+    final refreshed = TradingCard.fromJson(json
+      ..['updated_at'] = '2026-12-09T19:00:00+00:00');
+    await _pumpCard(tester, refreshed,
+        key: const ValueKey('refreshed'), portraitFetcher: countingFetch);
+    await _settlePortrait(tester);
+    expect(calls, 2);
+    expect(_hasImageOf<MemoryImage>(tester), isTrue);
+  });
+
+  test('portrait lock + placed flags parse', () {
+    // Portrait rules (Cayden, 2026-12-09): the card JSON carries
+    // the lock state and the placed flag for the Profile photo
+    // section.
+    final locked = TradingCard.fromJson({
+      'golfplus_username': 'Bob',
+      'discord_id': '999',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0009',
+      'rarity': 'common',
+      'portrait_status': 'ready',
+      'next_portrait_eligible_at': '2027-08-10T12:00:00+00:00',
+      'portrait_lock_reason': 'grace_regens_used',
+    });
+    expect(locked.portraitLocked, isTrue);
+    expect(locked.portraitLockReason, 'grace_regens_used');
+    expect(locked.nextPortraitEligibleAt,
+        DateTime.parse('2027-08-10T12:00:00+00:00'));
+
+    final placed = TradingCard.fromJson({
+      'golfplus_username': 'Alumec',
+      'discord_id': '636300639814549513',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0001',
+      'rarity': 'common',
+      'avatar_asset': 'assets/avatars/636300639814549513.webp',
+      'placed': true,
+      'has_card_photo': true,
+    });
+    expect(placed.placed, isTrue);
+    expect(placed.hasCardPhoto, isTrue);
+
+    final plain = TradingCard.fromJson({
+      'golfplus_username': 'Bob',
+      'discord_id': '999',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0010',
+      'rarity': 'common',
+    });
+    expect(plain.portraitLocked, isFalse);
+    expect(plain.placed, isFalse);
+    expect(plain.nextPortraitEligibleAt, isNull);
+    expect(plain.portraitLockReason, isNull);
   });
 }

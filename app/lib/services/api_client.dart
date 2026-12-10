@@ -67,6 +67,10 @@ String friendlyApiMessage(ApiException e) {
       return 'You need to be a member of the Alpenglow Discord server to get a card.';
     case 'golfplus_user_not_found':
       return 'No Golf+ player has that exact username — check the spelling.';
+    case 'portrait_locked':
+      // The server composes the dated lock message;
+      // surface it as-is.
+      return e.message;
     case 'golfplus_username_taken':
       return 'That Golf+ username is already linked to another Discord account.';
     case 'guild_check_unavailable':
@@ -868,14 +872,61 @@ class ApiClient {
   /// crew-only): players with a likeness on file but no generated
   /// portrait yet, oldest first. Placed-portrait players never
   /// appear. Returns an empty list when the queue is empty.
-  Future<List<PortraitQueueEntry>> getPortraitQueue() async {
+  /// The crew portrait queue from GET /api/cards/portrait-queue:
+  /// waiting players plus the Golf+ avatars crew set aside as not
+  /// human-like (Cayden, 2026-12-09 -- portrait rules).
+  Future<PortraitQueueData> getPortraitQueue() async {
     final body = await _get('/api/cards/portrait-queue');
-    final queue = (body as Map<String, dynamic>?)?['queue'];
-    if (queue is! List) return [];
-    return queue
-        .whereType<Map<String, dynamic>>()
-        .map(PortraitQueueEntry.fromJson)
-        .toList(growable: false);
+    if (body is! Map<String, dynamic>) return const PortraitQueueData();
+    return PortraitQueueData.fromJson(body);
+  }
+
+  /// Crew: fetch one queued player's stored Golf+ avatar image, so
+  /// crew can judge whether it is human-like before it generates.
+  /// Null when the player has no Golf+ avatar on file (404) -- the
+  /// server NEVER serves an uploaded photo.
+  Future<Uint8List?> fetchQueueGolfplusAvatar(String discordId) async {
+    final res = await _sendRaw((tok) => http.get(
+        _uri('/api/cards/portrait-queue/$discordId/golfplus-avatar'),
+        headers: _headersFor(tok)));
+    if (res.statusCode == 404) return null;
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      // Throws the mapped ApiException for the status.
+      _decode(res);
+    }
+    return res.bodyBytes;
+  }
+
+  /// Crew: block (or unblock) a player's Golf+ avatar as a
+  /// portrait likeness -- the "Keep stash" / "Allow Golf+ portrait"
+  /// action in the portrait queue. Unblocking is the correction
+  /// path: the likeness stays on file, so the player returns to
+  /// the queue.
+  Future<void> setGolfplusPortraitBlocked(
+      String discordId, bool blocked) async {
+    await _post(
+        '/api/players/$discordId/card/golfplus-block',
+        {'blocked': blocked});
+  }
+
+  /// Crew: (re)generate one player's portrait -- the per-player
+  /// retry / regenerate. The portrait rules apply: a time-locked
+  /// portrait is a 429 (ApiException code 'portrait_locked' with
+  /// the unlock date), a blocked Golf+ avatar or a 3-strike
+  /// failure is a 409.
+  Future<void> regeneratePortrait(String discordId) async {
+    await _post(
+        '/api/players/$discordId/card/portrait/regenerate', {});
+  }
+
+  /// Crew: void a generated portrait that came out wrong
+  /// (Cayden, 2026-12-09 -- Baron + Goodknight: the model pasted
+  /// the photo's human face onto the ball). The bad generation is
+  /// voided from history, so it costs the player nothing, and the
+  /// player re-enters the queue for a remake with the fixed
+  /// prompt.
+  Future<void> voidPortrait(String discordId) async {
+    await _post('/api/players/$discordId/card/portrait/void', {});
   }
 
   /// Generate every waiting portrait (POST

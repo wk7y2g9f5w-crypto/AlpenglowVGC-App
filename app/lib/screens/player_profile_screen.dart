@@ -27,8 +27,17 @@ class PlayerProfileScreen extends StatefulWidget {
 
 class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
   TradingCard? _card;
+  PlayerMe? _me;
   bool _loading = true;
   bool _error = false;
+  bool _actionBusy = false;
+
+  /// Crew viewing someone else's card (never their own -- the own
+  /// profile screen is where a player manages their portrait).
+  bool get _isCrewViewingOther =>
+      _me != null &&
+      _me!.isCrew &&
+      _me!.discordId != widget.discordId;
 
   @override
   void initState() {
@@ -43,9 +52,16 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
     });
     try {
       final card = await widget.api.getPlayerCard(widget.discordId);
+      PlayerMe? me;
+      try {
+        me = await widget.api.getMe();
+      } catch (_) {
+        me = null;
+      }
       if (!mounted) return;
       setState(() {
         _card = card;
+        _me = me;
         _loading = false;
       });
     } catch (_) {
@@ -54,6 +70,77 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
         _loading = false;
         _error = true;
       });
+    }
+  }
+
+  Future<void> _regenerate() async {
+    setState(() => _actionBusy = true);
+    try {
+      await widget.api.regeneratePortrait(widget.discordId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+            content: Text('Regenerating portrait — it will appear '
+                'on the card when ready.')),
+      );
+      await _load();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+            content: Text(e is ApiException
+                ? friendlyApiMessage(e)
+                : 'Could not regenerate the portrait — try again.')),
+      );
+    } finally {
+      if (mounted) setState(() => _actionBusy = false);
+    }
+  }
+
+  Future<void> _voidPortrait() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Void this portrait?'),
+        content: const Text(
+            'The generated portrait is deleted and its generation '
+            'is voided from history, so it costs the player '
+            'nothing — a bad result is a failure, not a portrait '
+            'change. The card falls back to the stash avatar until '
+            'it is regenerated.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Void portrait'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    setState(() => _actionBusy = true);
+    try {
+      await widget.api.voidPortrait(widget.discordId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+            content: Text('Portrait voided — regenerate it from the '
+                'queue or here when ready.')),
+      );
+      await _load();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+            content: Text(e is ApiException
+                ? friendlyApiMessage(e)
+                : 'Could not void the portrait — try again.')),
+      );
+    } finally {
+      if (mounted) setState(() => _actionBusy = false);
     }
   }
 
@@ -106,6 +193,31 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
                 statsHidden: _card!.statsHidden,
                 portraitFetcher: widget.api.fetchCardPortrait,
               ),
+              if (_isCrewViewingOther) ...[
+                const SizedBox(height: 16),
+                const Text('Crew portrait actions',
+                    style: TextStyle(
+                        fontSize: 16, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: _actionBusy ? null : _regenerate,
+                      icon: const Icon(Icons.refresh, size: 18),
+                      label: const Text('Regenerate portrait'),
+                    ),
+                    if (_card!.portraitStatus == 'ready')
+                      OutlinedButton.icon(
+                        onPressed: _actionBusy ? null : _voidPortrait,
+                        icon:
+                            const Icon(Icons.delete_outline, size: 18),
+                        label: const Text('Void portrait (bad result)'),
+                      ),
+                  ],
+                ),
+              ],
             ],
           ],
         ),

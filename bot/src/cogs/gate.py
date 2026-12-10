@@ -384,6 +384,43 @@ def parse_age(raw) -> int | None:
     return age if 13 <= age <= 100 else None
 
 
+async def _store_golfplus_likeness(db_path, guild_id, discord_id: str,
+                                   username: str) -> bool:
+    """Best-effort: store the player's Golf+ avatar as their card
+    likeness (source 'golfplus') -- the automatic first generation
+    (Cayden, 2026-12-09). Never raises. Returns True when a
+    likeness was stored. Skips when a likeness is already on file
+    (a photo they uploaded wins), when the player has a placed
+    portrait, or when crew blocked their Golf+ avatar. The portrait
+    itself is NOT generated here -- Golf+ likenesses wait in the
+    crew queue.
+    """
+    try:
+        if await db.has_card_photo(db_path, guild_id, discord_id):
+            return False
+        if cards.avatar_asset_path(discord_id) is not None:
+            return False
+        if await db.is_golfplus_portrait_blocked(
+                db_path, guild_id, discord_id):
+            return False
+        async with aiohttp.ClientSession() as session:
+            url = await golfplus.fetch_profile_image_url(session, username)
+            if not url:
+                return False
+            downloaded = await golfplus.download_profile_image(
+                session, url)
+            if downloaded is None:
+                return False
+        data, content_type = downloaded
+        await db.save_card_photo(db_path, guild_id, discord_id, data,
+                                 content_type, source="golfplus")
+        await db.mark_portrait_pending(db_path, guild_id, discord_id)
+        return True
+    except Exception:
+        return False
+
+
+
 async def handle_verification(interaction: discord.Interaction,
                               username: str, heard_from: str, age: str,
                               tz_choice: str | None,
@@ -493,6 +530,13 @@ async def handle_verification(interaction: discord.Interaction,
         await db.mint_player_card(
             db_path, interaction.guild.id, str(member.id),
             result.user["username"], stats=stats)
+        # Automatic first generation (Cayden, 2026-12-09): the
+        # player's Golf+ avatar becomes their likeness at
+        # verification. Best-effort -- a failure here never breaks
+        # the verification (the helper never raises).
+        await _store_golfplus_likeness(
+            db_path, interaction.guild.id, str(member.id),
+            result.user["username"])
     except Exception:
         log.warning("card mint failed for %s", member.id, exc_info=True)
     # Live board: a new signup appears on #gate-status right away.

@@ -887,6 +887,62 @@ String _initials(String name) {
 /// still generating ("pending") the placeholder shows and no fetch
 /// is attempted; the "Portrait generating…" note under the card says
 /// so (see TradingCardWidget).
+/// In-memory cache of fetched generated-portrait bytes, keyed by
+/// the portrait cache key (avatar_url|portrait_status|
+/// portrait_version).
+///
+/// Why: the hidden face leaves the widget tree entirely when the
+/// card passes 90 degrees (_FaceTransform returns
+/// SizedBox.shrink()), so _AvatarArtState is disposed and its
+/// fetched bytes are lost -- every spin/flip re-fetched the
+/// portrait and the trait-drawn placeholder flashed on the front
+/// (Goodknight, 2026-12-09). A remount with the same key now
+/// serves the bytes synchronously: no refetch, no flash. The cache
+/// is static so it covers every card in the app (the Profile
+/// screen and the player-profile screen share it -- both render
+/// TradingCardWidget with the same portraitFetcher).
+///
+/// In-flight fetches are deduplicated: one network call per key
+/// even if two faces mount at once. A new version/status refetches
+/// exactly once (the key changes), so a regenerated portrait
+/// appears after a void/regenerate. A failed fetch is never
+/// cached -- the placeholder shows instead, and the next mount
+/// retries. No prefetching: bytes land here only when a card
+/// actually displays them.
+class GeneratedPortraitCache {
+  static final Map<String, Uint8List> _bytes = {};
+  static final Map<String, Future<Uint8List?>> _inFlight = {};
+
+  static Uint8List? bytesFor(String key) => _bytes[key];
+
+  static Future<Uint8List?> fetch(
+      String key, Future<Uint8List?> Function() load) {
+    final cached = _bytes[key];
+    if (cached != null) return Future.value(cached);
+    final pending = _inFlight[key];
+    if (pending != null) return pending;
+    final future = load().then((bytes) {
+      _inFlight.remove(key);
+      if (bytes != null && bytes.isNotEmpty) _bytes[key] = bytes;
+      return bytes;
+    }, onError: (Object e) {
+      _inFlight.remove(key);
+      throw e;
+    });
+    _inFlight[key] = future;
+    return future;
+  }
+
+  /// Test-only: drop everything, for a fresh state per test.
+  /// Public (not private) so widget tests can reset it between
+  /// tests -- the cache is static, so without this one test's
+  /// fetch would satisfy the next test's.
+  static void clearForTest() {
+    _bytes.clear();
+    _inFlight.clear();
+  }
+}
+
 class _AvatarArt extends StatefulWidget {
   final AvatarTraits traits;
   final String initials;
@@ -964,16 +1020,24 @@ class _AvatarArtState extends State<_AvatarArt> {
   void _maybeLoad() {
     final key = _generatedApplies ? _cacheKey : null;
     if (key == _loadedKey) return;
-    // New key (or no portrait any more): drop the old bytes — the
-    // placeholder shows until the new fetch lands. Direct assignment
-    // (no setState): initState / didUpdateWidget already build after
+    // New key (or no portrait any more): the cached bytes for it
+    // (if any) serve synchronously -- a remount after a spin/flip
+    // shows the portrait at once instead of flashing the
+    // placeholder while it re-downloads. Direct assignment (no
+    // setState): initState / didUpdateWidget already build after
     // this, and the fetch completion below calls setState.
     _loadedKey = key;
-    _bytes = null;
+    _bytes = key == null
+        ? null
+        : GeneratedPortraitCache.bytesFor(key);
     final fetcher = widget.portraitFetcher;
     final url = widget.avatarUrl;
     if (key == null || fetcher == null || url == null) return;
-    fetcher(url, version: widget.portraitVersion).then((bytes) {
+    // Already cached: nothing to fetch.
+    if (_bytes != null) return;
+    GeneratedPortraitCache.fetch(key, () {
+      return fetcher(url, version: widget.portraitVersion);
+    }).then((bytes) {
       if (!mounted || _loadedKey != key) return;
       setState(() {
         // Null / empty = 404 or no portrait yet: fall back silently.

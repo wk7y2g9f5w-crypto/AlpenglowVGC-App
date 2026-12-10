@@ -118,12 +118,15 @@ class TestCardsPure(unittest.TestCase):
         self.assertEqual(f(3, [], False), "uncommon")
         self.assertEqual(f(1, [], False), "rare")
         self.assertEqual(f(5, [2], False), "epic")
-        # Two wins in one season is Epic; one win in each of two
-        # seasons is still just Rare ("2+ wins in a season").
+        # Two wins in one CARD season is Epic; one win in each of
+        # two CARD seasons (S1 + S2) is still just Rare ("2+ wins
+        # in a card season"). A split across LEAGUE seasons inside
+        # one card season DOES count -- compute_card_rarity adds
+        # those up into the single [2] above.
         self.assertEqual(f(1, [1, 1], False), "rare")
-        # 5+ top-10s in ONE season is Rare (Cayden, 2026-12-09);
-        # 4 is still Uncommon, and 3 + 2 split across seasons does
-        # not add up — the count is season-scoped.
+        # 5+ top-10s in ONE card season is Rare (Cayden, 2026-12-09);
+        # 4 is still Uncommon, and 3 + 2 split across CARD seasons
+        # does not add up -- the count is card-season-scoped.
         self.assertEqual(f(5, [], False, [5]), "rare")
         self.assertEqual(f(4, [], False, [4]), "uncommon")
         self.assertEqual(f(5, [], False, [3, 2]), "uncommon")
@@ -522,8 +525,9 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await db.compute_card_rarity(self.db_path, GUILD, "4"),
             "uncommon")
-        # Player "3": five top-10s split 3 + 2 across two seasons
-        # does NOT add up (season-scoped) -> Uncommon.
+        # Player "3": five top-10s split 3 + 2 across two league
+        # seasons ADD UP now (Cayden, 2026-12-09 -- one card
+        # season) -> Rare.
         sid2 = await self._season_with_points("S2")
         for tid, pos in enumerate((5, 6, 7), start=1):
             await db.record_season_points(
@@ -533,7 +537,7 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
                 self.db_path, sid2, tid, [("3", pos, 5)])
         self.assertEqual(
             await db.compute_card_rarity(self.db_path, GUILD, "3"),
-            "uncommon")
+            "rare")
 
     async def test_season_champion_is_legendary(self):
         sid = await self._season_with_points()
@@ -547,6 +551,40 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await db.compute_card_rarity(self.db_path, GUILD, "2"),
             "uncommon")
+
+    async def test_rarity_wins_split_across_league_seasons_is_epic(
+            self):
+        # One card season (Cayden, 2026-12-09): 1 win in ProTour +
+        # 1 win in GGAccessible is 2 wins in the card season -> Epic.
+        sid = await self._season_with_points()
+        sid2 = await self._season_with_points("S2")
+        await db.record_season_points(
+            self.db_path, sid, 1, [("2", 1, 20)])
+        await db.record_season_points(
+            self.db_path, sid2, 1, [("2", 1, 20)])
+        self.assertEqual(
+            await db.compute_card_rarity(self.db_path, GUILD, "2"),
+            "epic")
+
+    async def test_champion_of_one_league_season_is_legendary(self):
+        # Champion of ANY completed league season is Legendary --
+        # each league crowns its own champion (Cayden, 2026-12-09).
+        sid = await self._season_with_points()
+        sid2 = await self._season_with_points("S2")
+        await db.record_season_points(
+            self.db_path, sid, 1,
+            [("1", 1, 30), ("2", 2, 20)])
+        await db.record_season_points(
+            self.db_path, sid2, 1,
+            [("2", 1, 30), ("1", 2, 20)])
+        await db.complete_season(self.db_path, sid)
+        await db.complete_season(self.db_path, sid2)
+        self.assertEqual(
+            await db.compute_card_rarity(self.db_path, GUILD, "1"),
+            "legendary")
+        self.assertEqual(
+            await db.compute_card_rarity(self.db_path, GUILD, "2"),
+            "legendary")
 
     async def test_refresh_rarity_upgrades_in_place(self):
         sid = await self._season_with_points()

@@ -326,6 +326,155 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(card["stats"]["partial"])
         self.assertEqual(card["stats"]["pro_handicap_display"], "+5.9")
 
+    async def test_gate_stores_golfplus_avatar_as_likeness(self):
+        # Automatic first generation (Cayden, 2026-12-09): the gate
+        # downloads the player's Golf+ avatar and stores it as the
+        # likeness (source 'golfplus') at verification. No
+        # generation trigger from the bot -- the portrait waits in
+        # the crew queue.
+        ix = self._interaction(member=FakeMember("123"))
+        avatar = bytes.fromhex(
+            "89504e470d0a1a0a0000000d494844520000000100000001080200"
+            "0000907753de0000000c4944415478da6360000000020001e221"
+            "bc330000000049454e44ae426082")
+
+        async def _verify(session, name):
+            return ok_verification()
+
+        async def _stats(session, user_id):
+            return None
+
+        async def _url(session, name):
+            return "https://example.invalid/avatar.png"
+
+        async def _dl(session, url):
+            return (avatar, "image/png")
+
+        with patch.object(golfplus, "verify_username",
+                          side_effect=_verify), \
+                patch.object(golfplus, "fetch_pro_stats",
+                             side_effect=_stats), \
+                patch.object(golfplus, "fetch_profile_image_url",
+                             side_effect=_url), \
+                patch.object(golfplus, "download_profile_image",
+                             side_effect=_dl):
+            await gate.handle_verification(
+                ix, "Alumec", "A friend", "34", "America/Denver", "")
+        photo = await db.get_card_photo(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "123")
+        self.assertIsNotNone(photo)
+        self.assertEqual(photo["source"], "golfplus")
+        self.assertEqual(photo["photo"], avatar)
+        self.assertEqual(photo["content_type"], "image/png")
+        self.assertEqual(
+            await db.get_portrait_status(
+                self.db_path, gc.ALPENGLOW_GUILD_ID, "123"),
+            "pending")
+
+    async def test_gate_skips_avatar_when_likeness_already_on_file(
+            self):
+        # A photo the player uploaded wins: the Golf+ avatar never
+        # overwrites it.
+        await db.save_card_photo(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "123",
+            b"uploaded-bytes", "image/png", source="upload")
+        ix = self._interaction(member=FakeMember("123"))
+
+        async def _verify(session, name):
+            return ok_verification()
+
+        async def _stats(session, user_id):
+            return None
+
+        async def _url(session, name):
+            return "https://example.invalid/avatar.png"
+
+        async def _dl(session, url):
+            return (b"avatar-bytes", "image/png")
+
+        with patch.object(golfplus, "verify_username",
+                          side_effect=_verify), \
+                patch.object(golfplus, "fetch_pro_stats",
+                             side_effect=_stats), \
+                patch.object(golfplus, "fetch_profile_image_url",
+                             side_effect=_url), \
+                patch.object(golfplus, "download_profile_image",
+                             side_effect=_dl):
+            await gate.handle_verification(
+                ix, "Alumec", "A friend", "34", "America/Denver", "")
+        photo = await db.get_card_photo(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "123")
+        self.assertEqual(photo["source"], "upload")
+        self.assertEqual(photo["photo"], b"uploaded-bytes")
+
+    async def test_gate_skips_avatar_for_placed_player(self):
+        # Alumec's portrait is placed (Josh): no likeness is ever
+        # stored for him at verification.
+        ix = self._interaction()
+
+        async def _verify(session, name):
+            return ok_verification()
+
+        async def _stats(session, user_id):
+            return None
+
+        async def _url(session, name):
+            return "https://example.invalid/avatar.png"
+
+        async def _dl(session, url):
+            return (b"avatar-bytes", "image/png")
+
+        with patch.object(golfplus, "verify_username",
+                          side_effect=_verify), \
+                patch.object(golfplus, "fetch_pro_stats",
+                             side_effect=_stats), \
+                patch.object(golfplus, "fetch_profile_image_url",
+                             side_effect=_url), \
+                patch.object(golfplus, "download_profile_image",
+                             side_effect=_dl):
+            await gate.handle_verification(
+                ix, "Alumec", "A friend", "34", "America/Denver", "")
+        self.assertIsNone(await db.get_card_photo(
+            self.db_path, gc.ALPENGLOW_GUILD_ID,
+            "636300639814549513"))
+
+    async def test_gate_verification_succeeds_when_golfplus_avatar_unreachable(
+            self):
+        # The avatar download is best-effort: a Golf+ outage never
+        # fails a verification (no likeness stored, card still
+        # mints).
+        ix = self._interaction(member=FakeMember("123"))
+
+        async def _verify(session, name):
+            return ok_verification()
+
+        async def _stats(session, user_id):
+            return None
+
+        async def _url(session, name):
+            raise RuntimeError("golfplus down")
+
+        async def _dl(session, url):
+            raise RuntimeError("golfplus down")
+
+        with patch.object(golfplus, "verify_username",
+                          side_effect=_verify), \
+                patch.object(golfplus, "fetch_pro_stats",
+                             side_effect=_stats), \
+                patch.object(golfplus, "fetch_profile_image_url",
+                             side_effect=_url), \
+                patch.object(golfplus, "download_profile_image",
+                             side_effect=_dl):
+            await gate.handle_verification(
+                ix, "Alumec", "A friend", "34", "America/Denver", "")
+        self.assertEqual(len(ix.followup.sent), 1)
+        self.assertIn("Verified as **Alumec**", ix.followup.sent[0][0])
+        self.assertIsNone(await db.get_card_photo(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "123"))
+        card = await db.get_player_card(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "123")
+        self.assertIsNotNone(card)
+
     async def test_typed_timezone_is_resolved(self):
         ix = self._interaction()
 

@@ -1866,10 +1866,31 @@ class TradingCard {
   /// shown when a placed portrait ([avatarAsset]) exists.
   final String? avatarUrl;
 
+  /// True when the card's portrait is a placed bundled asset
+  /// (Cayden, 2026-12-09 -- Alumec's Josh): it is never
+  /// regenerated, and a saved likeness never generates for this
+  /// player. The Profile photo section shows the placed note
+  /// when this is true and a photo is on file.
+  final bool placed;
+
   /// Portrait generation state from the card JSON
   /// (`portrait_status`): "pending" | "ready" | "failed" | "none".
   /// Null on older API responses that predate portrait automation.
   final String? portraitStatus;
+
+  /// When a new portrait is next allowed, from the card JSON
+  /// (`next_portrait_eligible_at`, Cayden 2026-12-09 — portrait
+  /// rules): an ISO datetime when the portrait is time-locked
+  /// (grace regens used / 8-month cooldown), else null. The
+  /// Profile photo section shows "Your portrait is set until
+  /// `<date>`" when this is set.
+  final DateTime? nextPortraitEligibleAt;
+
+  /// Why a new portrait is currently locked, from the card JSON
+  /// (`portrait_lock_reason`): 'grace_regens_used' | 'cooldown' |
+  /// 'needs_new_photo' | 'golfplus_blocked' | 'placed_portrait' |
+  /// null when a generation is allowed now.
+  final String? portraitLockReason;
 
   /// Hide-my-stats (Cayden, 2026-12-09): true when the owner hid
   /// the BACK of their card from other players. The front — avatar,
@@ -1897,8 +1918,11 @@ class TradingCard {
     this.featured,
     required this.avatarTraits,
     this.avatarAsset,
+    this.placed = false,
     this.avatarUrl,
     this.portraitStatus,
+    this.nextPortraitEligibleAt,
+    this.portraitLockReason,
     this.avatarFeatures,
     this.hasCardPhoto = false,
     this.avatarSource,
@@ -1934,12 +1958,19 @@ class TradingCard {
       avatarAsset: (j['avatar_asset'] as String?)?.trim().isNotEmpty == true
           ? (j['avatar_asset'] as String).trim()
           : null,
+      placed: j['placed'] == true,
       avatarUrl: (j['avatar_url'] as String?)?.trim().isNotEmpty == true
           ? (j['avatar_url'] as String).trim()
           : null,
       portraitStatus:
           (j['portrait_status'] as String?)?.trim().isNotEmpty == true
               ? (j['portrait_status'] as String).trim().toLowerCase()
+              : null,
+      nextPortraitEligibleAt:
+          DateTime.tryParse(j['next_portrait_eligible_at']?.toString() ?? ''),
+      portraitLockReason:
+          (j['portrait_lock_reason'] as String?)?.trim().isNotEmpty == true
+              ? (j['portrait_lock_reason'] as String).trim().toLowerCase()
               : null,
       avatarFeatures: featuresRaw is Map<String, dynamic>
           ? AvatarTraits.fromJson(featuresRaw)
@@ -1976,6 +2007,42 @@ class TradingCard {
   /// True while the server is still generating the portrait — the
   /// card keeps showing the stash avatar / placeholder meanwhile.
   bool get portraitPending => portraitStatus == 'pending';
+
+  /// True when a new portrait is time-locked (grace regens used /
+  /// 8-month cooldown): the next one is allowed at
+  /// [nextPortraitEligibleAt]. The Profile photo section shows
+  /// 'Your portrait is set until' plus the date in this state.
+  bool get portraitLocked => nextPortraitEligibleAt != null;
+}
+
+/// The crew portrait queue from GET /api/cards/portrait-queue:
+/// players waiting for a portrait, plus the crew-blocked Golf+
+/// avatars. [queue] is the work list (oldest likeness first);
+/// [blocked] holds the Golf+ avatars crew set aside as not
+/// human-like — they never generate until crew unblocks them.
+class PortraitQueueData {
+  final List<PortraitQueueEntry> queue;
+  final List<PortraitQueueEntry> blocked;
+
+  const PortraitQueueData({this.queue = const [], this.blocked = const []});
+
+  factory PortraitQueueData.fromJson(Map<String, dynamic> j) {
+    List<PortraitQueueEntry> parseList(Object? raw, {bool blocked = false}) {
+      if (raw is! List) return const [];
+      return raw
+          .whereType<Map<String, dynamic>>()
+          .map((e) => PortraitQueueEntry.fromJson(e, blocked: blocked))
+          .toList(growable: false);
+    }
+
+    return PortraitQueueData(
+      queue: parseList(j['queue']),
+      blocked: parseList(j['blocked'], blocked: true),
+    );
+  }
+
+  /// Everyone waiting, blocked or not.
+  int get total => queue.length + blocked.length;
 }
 
 /// One waiting player from GET /api/cards/portrait-queue (crew-only):
@@ -1988,15 +2055,28 @@ class PortraitQueueEntry {
   final String portraitStatus;
   final String? likenessUploadedAt;
 
+  /// True when the last generation failed 3 times in a row -- the
+  /// player must upload a new photo before anyone can try again
+  /// (Cayden, 2026-12-09 -- portrait rules).
+  final bool needsNewPhoto;
+
+  /// True for entries from the queue's blocked list: crew set this
+  /// player's Golf+ avatar aside as not human-like (logo, animal,
+  /// text). They keep their stash avatar until crew unblocks them.
+  final bool blocked;
+
   const PortraitQueueEntry({
     required this.discordId,
     this.golfplusUsername,
     this.source,
     this.portraitStatus = 'none',
     this.likenessUploadedAt,
+    this.needsNewPhoto = false,
+    this.blocked = false,
   });
 
-  factory PortraitQueueEntry.fromJson(Map<String, dynamic> j) =>
+  factory PortraitQueueEntry.fromJson(Map<String, dynamic> j,
+          {bool blocked = false}) =>
       PortraitQueueEntry(
         discordId: (j['discord_id'] ?? '').toString(),
         golfplusUsername: (j['golfplus_username'] as String?)
@@ -2013,6 +2093,8 @@ class PortraitQueueEntry {
             ? (j['portrait_status'] as String).trim().toLowerCase()
             : 'none',
         likenessUploadedAt: j['likeness_uploaded_at']?.toString(),
+        needsNewPhoto: j['needs_new_photo'] == true,
+        blocked: blocked || j['golfplus_blocked'] == true,
       );
 
   /// Display name in the queue: Golf+ username, else the Discord id.

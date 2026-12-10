@@ -12,8 +12,11 @@ db.generated_portraits; the card JSON gains avatar_url + portrait_status.
 - unittest only; run with: python -m pytest tests/ -q
 """
 import os
+import shutil
 import sys
+import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -71,6 +74,32 @@ class PortraitsApiTestCase(ApiTestCase):
         self.addCleanup(setattr, main, "_schedule_portrait_generation",
                         self._orig_schedule)
         self.generate_calls = []
+        # Golf+ avatar fetch/download: None by default, so mint
+        # never calls the real Golf+ API (see _ensure_golfplus_
+        # likeness). Tests that need a Golf+ avatar override with
+        # _fake_golfplus_avatar().
+        self._orig_gp_url = main.fetch_golfplus_profile_image_url
+        self._orig_gp_dl = main.download_golfplus_avatar
+
+        async def _no_gp_url(username):
+            return None
+
+        async def _no_gp_dl(url):
+            return None
+
+        main.fetch_golfplus_profile_image_url = _no_gp_url
+        main.download_golfplus_avatar = _no_gp_dl
+        self.addCleanup(setattr, main,
+                        "fetch_golfplus_profile_image_url",
+                        self._orig_gp_url)
+        self.addCleanup(setattr, main,
+                        "download_golfplus_avatar", self._orig_gp_dl)
+        # Portrait archive: a fresh temp dir per test, via the env
+        # override (production derives it from the DB path).
+        self._archive_dir = tempfile.mkdtemp(prefix="portrait-archive-")
+        os.environ["PORTRAIT_ARCHIVE_DIR"] = self._archive_dir
+        self.addCleanup(os.environ.pop, "PORTRAIT_ARCHIVE_DIR", None)
+        self.addCleanup(shutil.rmtree, self._archive_dir, True)
 
     def _restore_key(self):
         if self._orig_key is None:
@@ -100,6 +129,89 @@ class PortraitsApiTestCase(ApiTestCase):
 
         main.generate_portrait_image = fake
         self.addCleanup(setattr, main, "generate_portrait_image", orig)
+
+    def _fake_golfplus_avatar(self):
+        """A Golf+ avatar is available (fake URL + bytes)."""
+        async def fake_url(username):
+            return "https://example.invalid/avatar.png"
+
+        async def fake_dl(u):
+            return (self.PHOTO_PNG, "image/png")
+
+        main.fetch_golfplus_profile_image_url = fake_url
+        main.download_golfplus_avatar = fake_dl
+
+    def _fake_generate_from_prompt(self, image=None, error=None):
+        """Mock the prompt-only (feature-only) generator."""
+        orig = main.generate_portrait_image_from_prompt
+        self.generate_from_prompt_calls = []
+
+        async def fake(prompt, *, api_key=None, model=None):
+            self.generate_from_prompt_calls.append({
+                "prompt": prompt, "api_key": api_key, "model": model})
+            if error is not None:
+                raise error
+            return (image if image is not None else self.PHOTO_PNG,
+                    "image/png")
+
+        main.generate_portrait_image_from_prompt = fake
+        self.addCleanup(setattr, main,
+                        "generate_portrait_image_from_prompt", orig)
+
+    def _archive_files(self, uid="123"):
+        player_dir = os.path.join(self._archive_dir, str(uid))
+        if not os.path.isdir(player_dir):
+            return []
+        return sorted(os.path.join(player_dir, f)
+                      for f in os.listdir(player_dir))
+
+    def _generations(self, uid="123"):
+        return run(db.list_portrait_generations(
+            self.db_path, GUILD, uid))
+
+    def _set_minted_days_ago(self, uid, days):
+        iso = (datetime.now(timezone.utc)
+               - timedelta(days=days)).isoformat()
+        run(db._execute(
+            self.db_path,
+            "UPDATE player_cards SET minted_at = ?"
+            " WHERE guild_id = ? AND discord_id = ?",
+            (iso, GUILD, uid)))
+
+    def _set_last_generation_days_ago(self, uid, days):
+        iso = (datetime.now(timezone.utc)
+               - timedelta(days=days)).isoformat()
+        run(db._execute(
+            self.db_path,
+            "UPDATE portrait_generations SET generated_at = ?"
+            " WHERE guild_id = ? AND discord_id = ?",
+            (iso, GUILD, uid)))
+
+    def _regenerate(self, uid):
+        return self.client.post(
+            f"/api/players/{uid}/card/portrait/regenerate",
+            headers=self.h("456"))
+
+    def _void(self, uid):
+        return self.client.post(
+            f"/api/players/{uid}/card/portrait/void",
+            headers=self.h("456"))
+
+    def _block(self, uid, blocked):
+        return self.client.post(
+            f"/api/players/{uid}/card/golfplus-block",
+            headers=self.h("456"), json={"blocked": blocked})
+
+    def _golfplus_avatar(self, uid="123"):
+        return self.client.post(
+            "/api/players/me/card/golfplus-avatar",
+            headers=self.h(uid))
+
+    def _queue_data(self):
+        r = self.client.get("/api/cards/portrait-queue",
+                            headers=self.h("456"))
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
 
     def _seed_profile(self, uid="123", username="Alumec",
                       golf_user_id=1341525, handicap=-5.9):
@@ -193,30 +305,22 @@ class PortraitsApiTestCase(ApiTestCase):
         self.assertEqual(card["portrait_status"], "pending")
         self.assertIsNone(card["avatar_url"])
 
-    def test_golfplus_avatar_schedules_generation(self):
+    def test_golfplus_avatar_queues_without_scheduling(self):
+        # Golf+ likenesses wait in the crew queue (Cayden,
+        # 2026-12-09 -- the queue is the review gate): the endpoint
+        # stores + marks pending but NEVER schedules a generation.
         self._minted("123")
-        orig_url = main.fetch_golfplus_profile_image_url
-        orig_dl = main.download_golfplus_avatar
-
-        async def fake_url(username):
-            return "https://example.invalid/avatar.png"
-
-        async def fake_dl(u):
-            return (self.PHOTO_PNG, "image/png")
-
-        main.fetch_golfplus_profile_image_url = fake_url
-        main.download_golfplus_avatar = fake_dl
-        self.addCleanup(setattr, main,
-                        "fetch_golfplus_profile_image_url", orig_url)
-        self.addCleanup(setattr, main,
-                        "download_golfplus_avatar", orig_dl)
-        r = self.client.post("/api/players/me/card/golfplus-avatar",
-                             headers=self.h("123"))
+        self._fake_golfplus_avatar()
+        r = self._golfplus_avatar("123")
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["avatar_source"], "golfplus")
         self.assertEqual(r.json()["portrait_status"], "pending")
-        self.assertEqual(self.scheduled, [("123", False)])
+        self.assertEqual(self.scheduled, [])
         self.assertEqual(self._portrait_status("123"), "pending")
+        self._crew(True)
+        self.assertEqual([q["discord_id"] for q in self._queue()],
+                         ["123"])
+        self.assertEqual(self._queue()[0]["source"], "golfplus")
 
     def test_upload_before_mint_then_mint_triggers_generation(self):
         # A likeness uploaded before the card exists (photo upload
@@ -330,50 +434,64 @@ class PortraitsApiTestCase(ApiTestCase):
         self.assertEqual(r.status_code, 404, r.text)
         self.assertEqual(self._run_worker("123"), "ready")
 
-    # -- transient failure: one retry, then failed -------------------
-    def test_transient_failure_retries_once_then_failed(self):
+    # -- failure: 3 attempts for ANY failure, then failed + -----
+    # -- needs-new-photo (Cayden, 2026-12-09 -- portrait rules) --
+    def test_failure_retries_three_times_then_needs_new_photo(self):
         self._minted("123")
         self.assertEqual(self._photo().status_code, 200)
         self._set_fake_key()
         self._fake_generate(error=main.PortraitGenerationError(
             "openai_http_500", transient=True))
         self.assertEqual(self._run_worker("123"), "failed")
-        self.assertEqual(len(self.generate_calls), 2)  # try + 1 retry
+        self.assertEqual(len(self.generate_calls), 3)
         self.assertEqual(self._portrait_status("123"), "failed")
         row = run(db.get_generated_portrait(
             self.db_path, GUILD, "123"))
         self.assertEqual(row["failure_reason"], "openai_http_500")
+        self.assertEqual(row["attempts"], 3)
+        self.assertEqual(row["needs_new_photo"], 1)
+        # The 3 strikes never consumed the window budget: a NEW
+        # photo retries as a fresh first generation (0 successes).
+        self.assertEqual(self._photo().status_code, 200)
+        self._fake_generate()
+        self.assertEqual(self._run_worker("123"), "ready")
+        self.assertEqual(len(self._generations("123")), 1)
 
-    def test_non_transient_failure_no_retry(self):
+    def test_non_transient_failure_retries_three_times(self):
         self._minted("123")
         self.assertEqual(self._photo().status_code, 200)
         self._set_fake_key()
         self._fake_generate(error=main.PortraitGenerationError(
             "openai_http_400", transient=False))
         self.assertEqual(self._run_worker("123"), "failed")
-        self.assertEqual(len(self.generate_calls), 1)
+        self.assertEqual(len(self.generate_calls), 3)
         self.assertEqual(self._portrait_status("123"), "failed")
+        row = run(db.get_generated_portrait(
+            self.db_path, GUILD, "123"))
+        self.assertEqual(row["attempts"], 3)
+        self.assertEqual(row["needs_new_photo"], 1)
 
     # -- placed portraits always win, never generate -----------------
     def test_placed_portrait_wins_no_generation(self):
-        # Alumec's avatar is Josh (placed portrait, 2026-12-09) —
-        # and HASKE23's is placed too. Neither is ever regenerated.
-        for uid in ("636300639814549513", "634406291439091743"):
-            self._seed_profile(uid, "Player" + uid[-2:])
-            self._fake_stats(RANKS_PAYLOAD)
-            self.assertEqual(self._mint(uid).status_code, 200)
-            self.assertEqual(self._photo(uid).status_code, 200)
-            self.assertEqual(self._photo(uid).json()["portrait_status"],
-                             "none")
-            self.assertNotIn((uid, False), self.scheduled)
-            self.assertEqual(self._run_worker(uid), "skipped_placed")
-            self.assertEqual(self._portrait_status(uid), "none")
-            card = self._card(uid)
-            self.assertEqual(card["portrait_status"], "none")
-            self.assertIsNone(card["avatar_url"])
-            self.assertEqual(
-                card["avatar_asset"], f"assets/avatars/{uid}.webp")
-            self.assertEqual(len(self.generate_calls), 0)
+        # Alumec's avatar is Josh (placed portrait, 2026-12-09).
+        # He is never regenerated (HASKE23 was un-placed in this
+        # build and regenerates from his stored features instead).
+        uid = "636300639814549513"
+        self._seed_profile(uid, "Alumec")
+        self._fake_stats(RANKS_PAYLOAD)
+        self.assertEqual(self._mint(uid).status_code, 200)
+        self.assertEqual(self._photo(uid).status_code, 200)
+        self.assertEqual(self._photo(uid).json()["portrait_status"],
+                         "none")
+        self.assertNotIn((uid, False), self.scheduled)
+        self.assertEqual(self._run_worker(uid), "skipped_placed")
+        self.assertEqual(self._portrait_status(uid), "none")
+        card = self._card(uid)
+        self.assertEqual(card["portrait_status"], "none")
+        self.assertIsNone(card["avatar_url"])
+        self.assertEqual(
+            card["avatar_asset"], f"assets/avatars/{uid}.webp")
+        self.assertEqual(len(self.generate_calls), 0)
 
     # -- queue endpoint: crew-only, lists pending players -----------
     def test_portrait_queue_lists_pending_and_is_crew_only(self):
@@ -421,17 +539,19 @@ class PortraitsApiTestCase(ApiTestCase):
 
     # -- regenerate endpoint -----------------------------------------
     def test_regenerate_404_without_likeness_and_retries_failed(self):
-        self._minted("123")
+        # No card at all: no likeness AND no stored features, so
+        # there is nothing to generate from.
         r = self.client.post(
-            "/api/players/123/card/portrait/regenerate",
+            "/api/players/999/card/portrait/regenerate",
             headers=self.h("456"))
         self.assertEqual(r.status_code, 403, r.text)  # crew-only first
         self._crew(True)
         r = self.client.post(
-            "/api/players/123/card/portrait/regenerate",
+            "/api/players/999/card/portrait/regenerate",
             headers=self.h("456"))
         self.assertEqual(r.status_code, 404, r.text)
         self.assertEqual(r.json()["code"], "no_likeness_on_file")
+        self._minted("123")
         # Upload, fail (no key), then regenerate retries it.
         self.assertEqual(self._photo("123").status_code, 200)
         self.assertEqual(self._run_worker("123"), "failed_no_key")
@@ -471,7 +591,8 @@ class PortraitsApiTestCase(ApiTestCase):
         self._crew(True)
         r = self._process()
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json(), {"scheduled": 0, "players": []})
+        self.assertEqual(r.json(), {"scheduled": 0, "players": [],
+                                    "skipped": [], "backfilled": 0})
         self.assertFalse(main._portrait_batch_running)
 
     def test_process_queue_schedules_all_in_order_and_runs(self):
@@ -563,8 +684,9 @@ class PortraitsApiTestCase(ApiTestCase):
             self._fake_stats(RANKS_PAYLOAD)
             self.assertEqual(self._mint(uid).status_code, 200)
             self.assertEqual(self._photo(uid).status_code, 200)
-        # First OpenAI call fails (non-transient: no retry); the
-        # rest succeed. The batch must still finish the queue.
+        # First player's generation fails (any failure retries 3
+        # times now); the rest succeed. The batch must still
+        # finish the queue.
         self._set_fake_key()
         calls = {"n": 0}
         orig = main.generate_portrait_image
@@ -576,7 +698,9 @@ class PortraitsApiTestCase(ApiTestCase):
             self.generate_calls.append({
                 "likeness": likeness, "content_type": content_type,
                 "prompt": prompt, "api_key": api_key, "model": model})
-            if calls["n"] == 1:
+            if calls["n"] <= 3:
+                # All 3 attempts for the first player fail (the
+                # retry budget is spent on this player alone).
                 raise main.PortraitGenerationError(
                     "openai_http_400", transient=False)
             return (self.PHOTO_PNG, "image/png")
@@ -590,11 +714,14 @@ class PortraitsApiTestCase(ApiTestCase):
         self._wait_batch_done()
         self._wait_statuses({"123": "failed", "456": "ready",
                              "789": "ready"})
-        self.assertEqual(len(self.generate_calls), 3)
+        # First player: 3 attempts; the other two: 1 each.
+        self.assertEqual(len(self.generate_calls), 5)
         self.assertEqual(self._portrait_status("123"), "failed")
         row = run(db.get_generated_portrait(
             self.db_path, GUILD, "123"))
         self.assertEqual(row["failure_reason"], "openai_http_400")
+        self.assertEqual(row["attempts"], 3)
+        self.assertEqual(row["needs_new_photo"], 1)
 
     def test_process_queue_already_running(self):
         self._minted("123")
@@ -605,6 +732,7 @@ class PortraitsApiTestCase(ApiTestCase):
         r = self._process()
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json(), {"scheduled": 0, "players": [],
+                                    "skipped": [], "backfilled": 0,
                                     "already_running": True})
         # Nothing was re-queued while the flag was up.
         self.assertEqual(self._portrait_status("123"), "pending")
@@ -652,10 +780,25 @@ class PortraitsApiTestCase(ApiTestCase):
                       "features say so", prompt)
         self.assertIn("DIMPLED GOLF-BALL HEAD", prompt)
         self.assertIn("NO number", prompt)
-        # With a likeness, the prompt names the attached photo.
+        # No-skin ruling (Cayden, 2026-12-09 -- Baron + Goodknight):
+        # the whole head, face included, is golf-ball surface.
+        self.assertIn("no skin", prompt.lower())
+        self.assertIn("no flesh tone", prompt.lower())
+        self.assertIn("same white dimpled material", prompt)
+        self.assertIn("Do NOT overlay the photo's face onto the "
+                      "ball", prompt)
+        self.assertIn("Do NOT copy the photo's skin", prompt)
+        self.assertIn("Morph the head into a golf ball", prompt)
+        # Hands are fine (Cayden, 2026-12-09 23:17 MST): no ban on
+        # hands, arms, or body parts below the head.
+        self.assertNotIn("no hands", prompt.lower())
+        self.assertNotIn("no arms", prompt.lower())
+        # With a likeness, the prompt names the attached photo --
+        # and the morph rule applies to it too.
         prompt2 = cards.portrait_prompt(features, True,
                                         likeness_kind="golfplus")
         self.assertIn("attached Golf+ avatar image", prompt2)
+        self.assertIn("Morph the head into a golf ball", prompt2)
 
     # -- OpenAI call shape (stubbed httpx, no network) --------------
     def test_generate_portrait_image_openai_call_shape(self):
@@ -791,6 +934,421 @@ class PortraitsApiTestCase(ApiTestCase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.content, self.PHOTO_PNG)
 
+
+    # -- portrait rules: the eligibility matrix -------------------
+    # -- (Cayden, 2026-12-09) -------------------------------------
+    def test_first_generation_free_four_regens_then_blocked_in_window(
+            self):
+        # First generation free + up to 3 regens inside the 21-day
+        # window = 4 successes; the 5th is blocked until 8 months
+        # after the last one.
+        self._minted("123")
+        self._set_fake_key()
+        self._fake_generate()
+        for _ in range(4):
+            self.assertEqual(self._photo().status_code, 200)
+            self.assertEqual(self._run_worker("123"), "ready")
+        self.assertEqual(len(self._generations("123")), 4)
+        r = self._photo()
+        self.assertEqual(r.status_code, 429, r.text)
+        self.assertEqual(r.json()["code"], "portrait_locked")
+        self.assertEqual(r.json()["reason"], "grace_regens_used")
+        # next_eligible_at = last success + 243 days.
+        last = self._generations("123")[-1]["generated_at"]
+        expected = (datetime.fromisoformat(last)
+                    + timedelta(days=243))
+        got = datetime.fromisoformat(r.json()["next_eligible_at"])
+        self.assertLess(abs((got - expected).total_seconds()), 120)
+        card = self._card("123")
+        self.assertEqual(card["portrait_lock_reason"],
+                         "grace_regens_used")
+        self.assertEqual(card["next_portrait_eligible_at"],
+                         r.json()["next_eligible_at"])
+        # Crew regenerate enforces the lock too (no bypass).
+        self._crew(True)
+        r = self._regenerate("123")
+        self.assertEqual(r.status_code, 429, r.text)
+        self.assertEqual(r.json()["code"], "portrait_locked")
+        self.assertEqual(r.json()["reason"], "grace_regens_used")
+
+    def test_after_window_cooldown_until_eight_months(self):
+        self._minted("123")
+        self._set_fake_key()
+        self._fake_generate()
+        self.assertEqual(self._photo().status_code, 200)
+        self.assertEqual(self._run_worker("123"), "ready")
+        # 30 days after mint (window over): a new portrait waits
+        # until 8 months after the last success.
+        self._set_minted_days_ago("123", 30)
+        r = self._photo()
+        self.assertEqual(r.status_code, 429, r.text)
+        self.assertEqual(r.json()["reason"], "cooldown")
+        # 250 days after the last success: allowed again.
+        self._set_last_generation_days_ago("123", 250)
+        self.assertEqual(self._photo().status_code, 200)
+
+    def test_never_generated_late_upload_once(self):
+        # No successful portrait at all (stash only): one first
+        # generation is allowed even after the window; after it,
+        # the 8-month rule applies.
+        self._minted("123")
+        self._set_minted_days_ago("123", 30)
+        self.assertEqual(self._photo().status_code, 200)
+        self._set_fake_key()
+        self._fake_generate()
+        self.assertEqual(self._run_worker("123"), "ready")
+        r = self._photo()
+        self.assertEqual(r.status_code, 429, r.text)
+        self.assertEqual(r.json()["reason"], "cooldown")
+
+    def test_golfplus_blocked_skipped_by_batch_and_regenerate(self):
+        self._minted("123")
+        self._fake_golfplus_avatar()
+        self.assertEqual(self._golfplus_avatar("123").status_code, 200)
+        self._crew(True)
+        r = self._block("123", True)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json(), {"discord_id": "123",
+                                    "golfplus_blocked": True})
+        r = self._regenerate("123")
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.json()["code"], "golfplus_blocked")
+        r = self._process()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["scheduled"], 0)
+        self.assertEqual(r.json()["skipped"],
+                         [{"discord_id": "123",
+                           "reason": "golfplus_blocked",
+                           "next_eligible_at": None}])
+        data = self._queue_data()
+        self.assertEqual(data["queue"], [])
+        self.assertEqual([b["discord_id"] for b in data["blocked"]],
+                         ["123"])
+        # Unblock is the correction path: back in the queue.
+        r = self._block("123", False)
+        self.assertEqual(r.json()["golfplus_blocked"], False)
+        r = self._regenerate("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["scheduled"])
+
+    def test_mint_never_fails_when_golfplus_unreachable(self):
+        # Portrait logic never breaks a mint: a Golf+ outage is
+        # swallowed and the card still mints.
+        async def boom(username):
+            raise RuntimeError("golfplus down")
+
+        main.fetch_golfplus_profile_image_url = boom
+        self._seed_profile("123")
+        self._fake_stats(RANKS_PAYLOAD)
+        self.assertEqual(self._mint("123").status_code, 200)
+
+    # -- void endpoint (Cayden, 2026-12-09 -- Baron + Goodknight) -
+    def test_void_endpoint(self):
+        r = self.client.post("/api/players/123/card/portrait/void",
+                             headers=self.h("456"))
+        self.assertEqual(r.status_code, 403, r.text)  # crew-only
+        self._crew(True)
+        self._minted("123")
+        self._set_fake_key()
+        self._fake_generate()
+        self.assertEqual(self._photo().status_code, 200)
+        self.assertEqual(self._run_worker("123"), "ready")
+        self.assertEqual(len(self._generations("123")), 1)
+        r = self._void("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json(), {"voided": True, "discord_id": "123",
+                                    "portrait_status": "failed"})
+        # History voided: as if the generation never happened.
+        self.assertEqual(self._generations("123"), [])
+        self.assertEqual(self._portrait_status("123"), "failed")
+        # The player re-enters the queue for a remake.
+        self.assertEqual([q["discord_id"] for q in self._queue()],
+                         ["123"])
+        r = self._regenerate("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self._run_worker("123", force=True), "ready")
+        self.assertEqual(len(self._generations("123")), 1)
+        # Placed portraits cannot be voided (nothing generated).
+        self._seed_profile("636300639814549513", "Alumec")
+        self._fake_stats(RANKS_PAYLOAD)
+        self.assertEqual(
+            self._mint("636300639814549513").status_code, 200)
+        r = self._void("636300639814549513")
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.json()["code"], "placed_portrait_exists")
+        # A non-ready portrait has nothing to void.
+        self._minted("456")
+        self.assertEqual(self._photo("456").status_code, 200)
+        r = self._void("456")
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "portrait_not_ready")
+
+    # -- feature-only regenerate (HASKE23, 2026-12-09) -------------
+    def test_feature_only_regenerate_haske23(self):
+        uid = "634406291439091743"
+        self._seed_profile(uid, "HASKE23", golf_user_id=2000,
+                           handicap=1.0)
+        self._fake_stats(RANKS_PAYLOAD)
+        self.assertEqual(self._mint(uid).status_code, 200)
+        # No likeness: the worker (not forced) has nothing to do,
+        # and the batch never picks up a feature-only player.
+        self.assertEqual(self._run_worker(uid), "no_likeness")
+        self._crew(True)
+        r = self._process()
+        self.assertEqual(r.json()["scheduled"], 0)
+        self.assertEqual(r.json()["backfilled"], 0)
+        # Crew regenerate runs from the stored random features.
+        self._set_fake_key()
+        self._fake_generate_from_prompt()
+        r = self._regenerate(uid)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["scheduled"])
+        self.assertEqual(self._run_worker(uid, force=True), "ready")
+        self.assertEqual(len(self.generate_from_prompt_calls), 1)
+        self.assertEqual(len(self.generate_calls), 0)
+        prompt = self.generate_from_prompt_calls[0]["prompt"]
+        self.assertIn("Morph the head into a golf ball", prompt)
+        self.assertNotIn("attached card photo", prompt)
+        # A fresh first generation: free, starts the 8-month clock.
+        self.assertEqual(len(self._generations(uid)), 1)
+        # Feature-only generations archive too (any source).
+        self.assertEqual(len(self._archive_files(uid)), 1)
+        card = self._card(uid)
+        self.assertEqual(card["portrait_status"], "ready")
+        self.assertEqual(card["avatar_url"],
+                         f"/api/players/{uid}/card/portrait")
+        # No likeness AND no stored features is still a 404.
+        r = self._regenerate("999")
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "no_likeness_on_file")
+
+    # -- prompt-only generator: generations endpoint ---------------
+    def test_generate_portrait_image_from_prompt_openai_call_shape(
+            self):
+        import base64
+        import httpx
+
+        posts = []
+
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {"data": [{"b64_json": base64.b64encode(
+                    self.__class__.png).decode()}]}
+
+        FakeResp.png = self.PHOTO_PNG
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, headers=None, files=None,
+                           data=None, json=None):
+                posts.append({"url": url, "headers": headers,
+                              "files": files, "data": data,
+                              "json": json})
+                return FakeResp()
+
+        orig_client = httpx.AsyncClient
+        httpx.AsyncClient = FakeClient
+        self.addCleanup(setattr, httpx, "AsyncClient", orig_client)
+        self._set_fake_key()
+        image, mime = run(main.generate_portrait_image_from_prompt(
+            "a test prompt"))
+        self.assertEqual(image, self.PHOTO_PNG)
+        self.assertEqual(mime, "image/png")
+        self.assertEqual(len(posts), 1)
+        post = posts[0]
+        # Generations (not edits): a prompt-only JSON body, no
+        # likeness file — the edits endpoint cannot run without one.
+        self.assertEqual(
+            post["url"],
+            "https://api.openai.com/v1/images/generations")
+        self.assertEqual(post["headers"]["Authorization"],
+                         "Bearer sk-test-fake")
+        self.assertIsNone(post["files"])
+        self.assertIsNone(post["data"])
+        self.assertEqual(post["json"]["model"],
+                         "gpt-image-2.6-sunburst")
+        self.assertEqual(post["json"]["size"], "1024x1024")
+        self.assertEqual(post["json"]["quality"], "medium")
+        self.assertEqual(post["json"]["prompt"], "a test prompt")
+
+    # -- queue Golf+ avatar serve + block endpoints -----------------
+    def test_queue_golfplus_avatar_and_block_endpoints(self):
+        self._minted("123")
+        self._fake_golfplus_avatar()
+        self.assertEqual(self._golfplus_avatar("123").status_code, 200)
+        # Crew-only.
+        r = self.client.get(
+            "/api/cards/portrait-queue/123/golfplus-avatar",
+            headers=self.h("456"))
+        self.assertEqual(r.status_code, 403, r.text)
+        self._crew(True)
+        r = self.client.get(
+            "/api/cards/portrait-queue/123/golfplus-avatar",
+            headers=self.h("456"))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.content, self.PHOTO_PNG)
+        self.assertEqual(r.headers["content-type"], "image/png")
+        # An uploaded photo is NEVER served (404).
+        self._minted("456")
+        self.assertEqual(self._photo("456").status_code, 200)
+        r = self.client.get(
+            "/api/cards/portrait-queue/456/golfplus-avatar",
+            headers=self.h("456"))
+        self.assertEqual(r.status_code, 404, r.text)
+        # No card at all: the block endpoint 404s.
+        r = self._block("999", True)
+        self.assertEqual(r.status_code, 404, r.text)
+
+    # -- batch backfills Golf+ likenesses for minted players -------
+    def test_batch_backfills_golfplus_likeness_for_minted_player(self):
+        self._minted("123")
+        self._fake_golfplus_avatar()
+        self._crew(True)
+        self._set_fake_key()
+        self._fake_generate()
+        r = self._process()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["scheduled"], 1)
+        self.assertEqual(r.json()["backfilled"], 1)
+        self.assertEqual(r.json()["players"][0]["discord_id"], "123")
+        self.assertEqual(r.json()["players"][0]["source"], "golfplus")
+        self._wait_batch_done()
+        self.assertEqual(self._portrait_status("123"), "ready")
+
+    # -- placed players get the `placed` flag, never a generation --
+    def test_placed_upload_returns_placed_flag(self):
+        uid = "636300639814549513"
+        self._seed_profile(uid, "Alumec")
+        self._fake_stats(RANKS_PAYLOAD)
+        self.assertEqual(self._mint(uid).status_code, 200)
+        r = self._photo(uid)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["placed"])
+        self.assertEqual(r.json()["portrait_status"], "none")
+        self.assertEqual(self.scheduled, [])
+        self._fake_golfplus_avatar()
+        r = self._golfplus_avatar(uid)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["placed"])
+        self.assertEqual(r.json()["portrait_status"], "none")
+        # Card JSON carries the flag too; a normal player is False.
+        card = self._card(uid)
+        self.assertTrue(card["placed"])
+        self._minted("123")
+        self.assertEqual(self._photo().status_code, 200)
+        r = self._photo()
+        self.assertFalse(r.json()["placed"])
+        self.assertFalse(self._card("123")["placed"])
+
+    # -- portrait archive (Cayden, 2026-12-09) --------------------
+    def test_successful_generation_writes_archive_file(self):
+        self._minted("123")
+        self.assertEqual(self._photo().status_code, 200)
+        self._set_fake_key()
+        self._fake_generate()
+        self.assertEqual(self._run_worker("123"), "ready")
+        files = self._archive_files("123")
+        self.assertEqual(len(files), 1)
+        import re
+        self.assertRegex(os.path.basename(files[0]),
+                         r"^\d{8}T\d{6}Z-\d+\.png$")
+        with open(files[0], "rb") as f:
+            self.assertEqual(f.read(), self.PHOTO_PNG)
+        gens = self._generations("123")
+        self.assertEqual(len(gens), 1)
+        self.assertEqual(gens[0]["archive_path"], files[0])
+        # A second generation keeps its own file -- never
+        # overwritten (history is the point).
+        self.assertEqual(self._photo().status_code, 200)
+        self.assertEqual(self._run_worker("123"), "ready")
+        files2 = self._archive_files("123")
+        self.assertEqual(len(files2), 2)
+        self.assertNotEqual(files2[0], files2[1])
+        for path in files2:
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), self.PHOTO_PNG)
+
+    def test_archive_write_failure_does_not_fail_generation(self):
+        # Point the archive at an unwritable location (a file, not
+        # a dir): the generation still succeeds -- the blob is the
+        # source of truth.
+        blocker = os.path.join(self._archive_dir, "blocker")
+        with open(blocker, "wb") as f:
+            f.write(b"x")
+        os.environ["PORTRAIT_ARCHIVE_DIR"] = os.path.join(
+            blocker, "portraits")
+        self._minted("123")
+        self.assertEqual(self._photo().status_code, 200)
+        self._set_fake_key()
+        self._fake_generate()
+        self.assertEqual(self._run_worker("123"), "ready")
+        self.assertEqual(self._portrait_status("123"), "ready")
+        self.assertIsNone(self._generations("123")[0]["archive_path"])
+        # The backfill picks it up once the dir is good again.
+        os.environ["PORTRAIT_ARCHIVE_DIR"] = self._archive_dir
+        self.assertEqual(run(main._backfill_portrait_archive()), 1)
+        files = self._archive_files("123")
+        self.assertEqual(len(files), 1)
+        with open(files[0], "rb") as f:
+            self.assertEqual(f.read(), self.PHOTO_PNG)
+        # Idempotent: a second backfill writes nothing new.
+        self.assertEqual(run(main._backfill_portrait_archive()), 0)
+        self.assertEqual(len(self._archive_files("123")), 1)
+
+    def test_archive_backfill_for_portrait_without_history(self):
+        # A ready portrait predating the history table (Baron +
+        # Goodknight live): no generation row at all. The backfill
+        # records one (from the portrait's updated_at) and archives
+        # the blob.
+        self._minted("123")
+        self.assertEqual(self._photo().status_code, 200)
+        self._set_fake_key()
+        self._fake_generate()
+        self.assertEqual(self._run_worker("123"), "ready")
+        # Wipe the history row + file, as if the portrait predated
+        # the history table.
+        run(db._execute(self.db_path,
+                        "DELETE FROM portrait_generations"
+                        " WHERE guild_id = ? AND discord_id = ?",
+                        (GUILD, "123")))
+        for path in self._archive_files("123"):
+            os.remove(path)
+        self.assertEqual(self._generations("123"), [])
+        self.assertEqual(run(main._backfill_portrait_archive()), 1)
+        files = self._archive_files("123")
+        self.assertEqual(len(files), 1)
+        with open(files[0], "rb") as f:
+            self.assertEqual(f.read(), self.PHOTO_PNG)
+        gens = self._generations("123")
+        self.assertEqual(len(gens), 1)
+        self.assertEqual(gens[0]["archive_path"], files[0])
+
+    def test_void_leaves_archive_file(self):
+        self._minted("123")
+        self.assertEqual(self._photo().status_code, 200)
+        self._set_fake_key()
+        self._fake_generate()
+        self.assertEqual(self._run_worker("123"), "ready")
+        files = self._archive_files("123")
+        self.assertEqual(len(files), 1)
+        self._crew(True)
+        self.assertEqual(self._void("123").status_code, 200)
+        self.assertEqual(self._generations("123"), [])
+        # The archive preserves the voided generation even though
+        # its history row is gone.
+        self.assertTrue(os.path.exists(files[0]))
+        with open(files[0], "rb") as f:
+            self.assertEqual(f.read(), self.PHOTO_PNG)
 
 # Unbind the imported base class so pytest does not collect ApiTestCase's whole
 # suite a second time under this module. Each duplicate suite burns another

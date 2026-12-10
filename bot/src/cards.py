@@ -358,7 +358,6 @@ def is_valid_avatar_features(features) -> bool:
 # the card JSON and the app shows it instead of the placeholder.
 AVATAR_PORTRAITS = frozenset({
     "636300639814549513",  # Alumec — Josh (v2 portrait, no jersey number)
-    "634406291439091743",
 })
 
 
@@ -422,6 +421,21 @@ def portrait_prompt(features, has_photo, likeness_kind="photo"):
     from the stored random set (or the card photo) — never Josh's own
     swept-up dark hair, goatee or mustache unless the set says so;
     NO number / text / logo on the jersey.
+
+    NO-SKIN RULE (Cayden, 2026-12-09 -- Baron GGA-S1-0003 and
+    Goodknight GGA-S1-0004: the first live photo portraits pasted
+    the photo's human face -- skin tone, nose, lips, beard -- onto
+    the ball): the ENTIRE head, face included, is white dimpled
+    golf-ball surface. There is NO skin, NO flesh tone, NO realistic
+    human skin anywhere on the head or face. The eyes, eyebrows,
+    nose, lips, ears, beard and mustache are part of the golf ball
+    itself, formed from the same white dimpled material as the rest
+    of the head -- keep the person's key identifying features (face
+    shape, beard style and colour, eye shape, nose shape, smile)
+    but render them entirely in golf-ball white. Do NOT overlay the
+    photo's face onto the ball. Do NOT copy the photo's skin. Morph
+    the head into a golf ball. Hands are fine -- no ban on hands,
+    arms or the pose below the head.
     """
     hair_desc = (
         "bald head, no hair"
@@ -434,12 +448,15 @@ def portrait_prompt(features, has_photo, likeness_kind="photo"):
             "avatar's hair, facial hair and expression from the "
             "image as the likeness. (This is the player's own Golf+ "
             "avatar, pulled from their verified Golf+ account.) "
+            "Morph the head into a golf ball: the face is white "
+            "dimpled golf-ball surface, no skin tone. "
         )
     elif has_photo:
         likeness = (
             "Likeness: the attached card photo — use the person's "
             "hair, facial hair and expression from the photo as the "
-            "likeness. "
+            "likeness. Morph the head into a golf ball: the face is "
+            "white dimpled golf-ball surface, no skin tone. "
         )
     else:
         likeness = (
@@ -463,7 +480,17 @@ def portrait_prompt(features, has_photo, likeness_kind="photo"):
         "Josh-style GGA trading-card portrait, square head-and-shoulders "
         "shot of a MALE golfer. THE HEAD IS ALWAYS A DIMPLED GOLF-BALL HEAD, Josh style: "
         "chunky, dimpled white golf-ball head, no neck. Never a normal "
-        "human head. The hair, eyes, eyebrows, ears, nose and facial "
+        "human head. THE ENTIRE HEAD, FACE INCLUDED, IS WHITE DIMPLED "
+        "GOLF-BALL SURFACE: no skin, no flesh tone, no realistic human "
+        "skin anywhere on the head or face. The eyes, eyebrows, nose, "
+        "lips, ears, beard and mustache are part of the golf ball "
+        "itself, formed from the same white dimpled material as the "
+        "rest of the head — keep the person's key identifying "
+        "features (face shape, beard style and colour, eye shape, "
+        "nose shape, smile) but render them entirely in golf-ball "
+        "white. Do NOT overlay the photo's face onto the ball. Do "
+        "NOT copy the photo's skin. Morph the head into a golf ball. "
+        "The hair, eyes, eyebrows, ears, nose and facial "
         "hair come ONLY from the features above (or the photo) — do NOT "
         "copy the reference mascot's swept-up dark hair, goatee or "
         "mustache unless the features say so; this portrait must look "
@@ -478,6 +505,7 @@ def portrait_prompt(features, has_photo, likeness_kind="photo"):
         "reference portrait. No text, no letters, no numbers, no "
         "logos anywhere."
     )
+
 
 
 def stash_avatar_asset_path(stash_id) -> str | None:
@@ -497,11 +525,17 @@ def rarity_for_finishes(best_position, wins_by_season,
 
     ``best_position`` is the player's best (lowest) season_points
     position across all seasons, or None when they have no finishes.
-    ``wins_by_season`` is the win count per season (position-1 rows).
-    ``top10s_by_season`` is the top-10 count per season (position <= 10
-    rows): 5+ top-10s in ONE season is Rare, as an alternative path to
-    a tournament win (Cayden, 2026-12-09). Split across seasons it
-    does not count — 3 + 2 is still Uncommon.
+    ``wins_by_season`` is the win count per CARD season (position-1
+    rows); ``top10s_by_season`` is the top-10 count per CARD season
+    (position <= 10 rows): 5+ top-10s in ONE card season is Rare, as
+    an alternative path to a tournament win (Cayden, 2026-12-09).
+
+    ONE CARD SEASON (Cayden, 2026-12-09): the 3 overlapping league
+    seasons (ProTour, GGAccessible, GGA Teams) count as ONE season
+    for the card, so a split across LEAGUE seasons DOES count -- 3
+    top-10s in ProTour + 2 in GGAccessible is 5 in the card season
+    (Rare), and 1 win + 1 win is 2 (Epic). Split across CARD
+    seasons (S1 vs S2) does NOT count -- [1, 1] is still just Rare.
     """
     if is_season_champion:
         return "legendary"

@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../models/models.dart';
@@ -386,6 +387,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           'The photo is never shown on the card.',
               style: const TextStyle(color: Colors.grey),
             ),
+            PortraitStatusNotes(card: card),
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
@@ -427,11 +429,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
     if (_photoBusy) return;
     setState(() => _photoBusy = true);
     try {
-      await _api.useGolfplusAvatar();
+      final result = await _api.useGolfplusAvatar();
       if (!mounted) return;
-      showSnack(context,
-          'Golf+ avatar saved — it will be used as the likeness for '
-          'your portrait.');
+      showSnack(
+          context,
+          result['placed'] == true
+              ? 'Your portrait is placed — your Golf+ avatar is '
+                  "saved but won't generate a new portrait."
+              : 'Golf+ avatar saved — it will be used as the likeness '
+                  'for your portrait.');
       await _loadCard();
     } on ApiException catch (e) {
       if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
@@ -492,15 +498,19 @@ class _ProfileScreenState extends State<ProfileScreen> {
         }
         return;
       }
-      await _api.uploadCardPhoto(
+      final result = await _api.uploadCardPhoto(
         bytes: bytes,
         filename: picked.name,
         contentType: contentType,
       );
       if (!mounted) return;
-      showSnack(context,
-          'Card photo saved — it will be used as the likeness for '
-          'your portrait.');
+      showSnack(
+          context,
+          result['placed'] == true
+              ? 'Your portrait is placed — this photo is saved but '
+                  "won't generate a new portrait."
+              : 'Card photo saved — it will be used as the likeness '
+                  'for your portrait.');
       await _loadCard();
     } on ApiException catch (e) {
       if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
@@ -956,3 +966,45 @@ enum _CardState {
   /// Anything else went wrong loading/minting the card.
   error,
 }
+
+
+/// The status notes under "Card photo (optional)": the portrait
+/// lock ("Your portrait is set until" plus the date, Cayden
+/// 2026-12-09 -- portrait rules) and the placed-portrait note (a
+/// saved photo never generates for a placed portrait). A separate
+/// widget so tests can drive it with a bare TradingCard -- the full
+/// Profile screen needs auth + settings scaffolding to pump.
+class PortraitStatusNotes extends StatelessWidget {
+  final TradingCard card;
+
+  const PortraitStatusNotes({super.key, required this.card});
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (card.portraitLocked)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              'Your portrait is set until '
+              '${DateFormat('MMM d, yyyy').format(card.nextPortraitEligibleAt!)}'
+              ' — a new portrait is allowed 8 months after the last one.',
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ),
+        if (card.placed && card.hasCardPhoto)
+          const Padding(
+            padding: EdgeInsets.only(top: 8),
+            child: Text(
+              'Your portrait is placed — this photo is saved but '
+              "won't generate a new portrait.",
+              style: TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
