@@ -52,6 +52,13 @@ COURSES = [
     "TPC River Highlands",
     "Bellerive Country Club",
     "Royal Dornoch",
+    # Added 2026-12-10: the 5 newest Golf+ course releases (Cayden).
+    # Names + pars straight from Golf+ (golfplusvr.com Courses data).
+    "Cliffhangers",
+    "Ozarks National",
+    "Royal Birkdale",
+    "Dynasty",
+    "Grass Clippings",
 ]
 
 
@@ -233,6 +240,19 @@ COURSE_PARS = {
     # hiddenscotland.com)
     # Note: the ladies' card is par 76 — not used.
     "Royal Dornoch": [4, 3, 4, 4, 4, 3, 4, 4, 5, 3, 4, 5, 3, 4, 4, 4, 4, 4],
+
+    # Added 2026-12-10: the 5 newest Golf+ course releases.
+    # Source for all five: Golf+ website Courses data (golfplusvr.com) — Golf+ pars.
+    # Cliffhangers is Golf+'s first 18-hole par-3 course (all par 3s, total par 54), Big Cedar Lodge.
+    "Cliffhangers": [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3],
+    # Ozarks National (Coore & Crenshaw, Big Cedar Lodge), total par 71.
+    "Ozarks National": [5, 3, 4, 4, 4, 3, 5, 3, 5, 4, 5, 3, 4, 4, 4, 4, 3, 4],
+    # Royal Birkdale (The Open 2026), total par 70.
+    "Royal Birkdale": [4, 4, 4, 3, 4, 4, 3, 4, 4, 4, 4, 3, 4, 5, 3, 4, 5, 4],
+    # Dynasty (Golf+ Original, China), total par 72.
+    "Dynasty": [4, 4, 3, 4, 5, 4, 3, 5, 4, 4, 4, 4, 3, 5, 4, 4, 3, 5],
+    # Grass Clippings (night golf, Tempe AZ), total par 60.
+    "Grass Clippings": [4, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 3, 3, 4, 3, 3, 4],
 }
 
 
