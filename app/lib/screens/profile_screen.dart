@@ -54,6 +54,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
   _CardState _cardState = _CardState.loading;
   bool _cardRefreshing = false;
 
+  /// True while Cayden's once-per-season card regeneration is
+  /// running (Cayden, 2026-12-10).
+  bool _cardRegenerating = false;
+
   /// Poll timer while a portrait is generating: re-fetches the card
   /// every few seconds so the finished portrait appears without a
   /// manual refresh (Cayden, 2026-12-10 — auto queue and run).
@@ -254,7 +258,55 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
   }
 
-  Widget _buildCardSection() {
+  /// Cayden-only full card regeneration (Cayden, 2026-12-10): the
+  /// one deliberate re-roll per card season — re-pulls the Golf+
+  /// stats and recomputes rarity, same serial. The portrait is
+  /// untouched. Confirmation first: this rewrites the card.
+  Future<void> _regenerateCard(String discordId) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Regenerate your card?'),
+        content: const Text(
+            'This re-pulls your Golf+ stats and recomputes rarity, '
+            'replacing what the card shows now. A card can only be '
+            'regenerated once per season, and the portrait is not '
+            'touched.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Regenerate card'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || _cardRegenerating) return;
+    setState(() => _cardRegenerating = true);
+    try {
+      final card = await _api.regenerateTradingCard(discordId);
+      if (!mounted) return;
+      setState(() {
+        _card = card;
+        _cardState = _CardState.ready;
+      });
+      _maybeStartPortraitPoll();
+      showSnack(context, 'Card regenerated.');
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
+    } catch (e) {
+      if (mounted) {
+        showSnack(context, 'Card regeneration failed: $e', error: true);
+      }
+    } finally {
+      if (mounted) setState(() => _cardRegenerating = false);
+    }
+  }
+
+  Widget _buildCardSection(PlayerMe me) {
     switch (_cardState) {
       case _CardState.loading:
         return const SizedBox(
@@ -288,6 +340,32 @@ class _ProfileScreenState extends State<ProfileScreen> {
             const SizedBox(height: 8),
             TradingCardWidget(
                 card: card, portraitFetcher: _api.fetchCardPortrait),
+            // Cayden only (Cayden, 2026-12-10): the once-per-season
+            // full card regeneration — stats + rarity, same serial,
+            // portrait untouched. A minted card is otherwise locked.
+            if (me.discordId == PlayerMe.caydenDiscordId) ...[
+              const SizedBox(height: 12),
+              const Text(
+                  'Once per season — rewrites your card\'s stats and '
+                  'rarity from Golf+. The portrait is not touched.',
+                  style: TextStyle(color: Colors.grey)),
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton.icon(
+                  onPressed: _cardRegenerating
+                      ? null
+                      : () => _regenerateCard(me.discordId),
+                  icon: _cardRegenerating
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.autorenew, size: 18),
+                  label: const Text('Regenerate card'),
+                ),
+              ),
+            ],
             const SizedBox(height: 12),
             _buildCardPhotoSection(card),
           ],
@@ -723,7 +801,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
           return ListView(
             padding: const EdgeInsets.all(16),
             children: [
-              _buildCardSection(),
+              _buildCardSection(data.me),
               const SizedBox(height: 20),
               if (widget.gateActive &&
                   (data.me.golfplusHandle == null ||

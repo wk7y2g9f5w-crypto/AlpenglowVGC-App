@@ -47,6 +47,12 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
       _me!.isCrew &&
       _me!.discordId != widget.discordId;
 
+  /// Cayden only (Cayden, 2026-12-10): a minted card is LOCKED, so
+  /// the one full stats + rarity regeneration per card season
+  /// belongs to him alone — crew included, nobody else sees it.
+  bool get _isCayden =>
+      _me != null && _me!.discordId == PlayerMe.caydenDiscordId;
+
   @override
   void initState() {
     super.initState();
@@ -161,6 +167,54 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
             content: Text(e is ApiException
                 ? friendlyApiMessage(e)
                 : 'Could not refresh the card — try again.')),
+      );
+    } finally {
+      if (mounted) setState(() => _actionBusy = false);
+    }
+  }
+
+  /// Cayden-only full card regeneration (Cayden, 2026-12-10): the
+  /// one deliberate re-roll per card season — re-pulls the member's
+  /// Golf+ stats and recomputes rarity, same serial. The portrait
+  /// is untouched. Confirmation first: this rewrites the card.
+  Future<void> _regenerateCard() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Regenerate this card?'),
+        content: const Text(
+            'This re-pulls the player\'s Golf+ stats and recomputes '
+            'rarity, replacing what the card shows now. A card can '
+            'only be regenerated once per season, and the portrait '
+            'is not touched.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Regenerate card'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    setState(() => _actionBusy = true);
+    try {
+      await widget.api.regenerateTradingCard(widget.discordId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Card regenerated.')),
+      );
+      await _load();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+            content: Text(e is ApiException
+                ? friendlyApiMessage(e)
+                : 'Could not regenerate the card — try again.')),
       );
     } finally {
       if (mounted) setState(() => _actionBusy = false);
@@ -302,6 +356,30 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
                             const Icon(Icons.delete_outline, size: 18),
                         label: const Text('Void portrait (bad result)'),
                       ),
+                  ],
+                ),
+              ],
+              if (_isCayden) ...[
+                const SizedBox(height: 16),
+                const Text('Card regeneration',
+                    style: TextStyle(
+                        fontSize: 16, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 8),
+                const Text(
+                    'Once per season — rewrites this card\'s stats '
+                    'and rarity from Golf+. The portrait is not '
+                    'touched.',
+                    style: TextStyle(color: Colors.grey)),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: _actionBusy ? null : _regenerateCard,
+                      icon: const Icon(Icons.autorenew, size: 18),
+                      label: const Text('Regenerate card'),
+                    ),
                   ],
                 ),
               ],

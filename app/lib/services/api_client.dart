@@ -748,6 +748,23 @@ class ApiClient {
     return TradingCard.fromJson(card);
   }
 
+  /// Cayden only: fully regenerate one member's card in place
+  /// (POST /api/players/{discordId}/card/regenerate) — re-pulls
+  /// full Golf+ stats and recomputes rarity, same serial, once per
+  /// card season (Cayden, 2026-12-10). The server returns 403 for
+  /// anyone but Cayden and 429 once the season's regeneration is
+  /// used; the portrait is untouched. Throws ApiException with code
+  /// "card_not_found" when the member has no card yet.
+  Future<TradingCard> regenerateTradingCard(String discordId) async {
+    final body = await _post('/api/players/$discordId/card/regenerate');
+    final card = (body as Map<String, dynamic>?)?['card'];
+    if (card is! Map<String, dynamic>) {
+      throw ApiException('Card regeneration returned no card',
+          statusCode: 200);
+    }
+    return TradingCard.fromJson(card);
+  }
+
   /// Mint the caller's card from a Golf+ username typed in the app
   /// (POST /api/players/me/card/mint-by-username). Cayden
   /// (2026-12-09): being in the Discord server plus a Golf+ username

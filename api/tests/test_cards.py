@@ -685,6 +685,157 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["card"]["serial"], "GGA-S1-0001")
 
+    # -- Cayden-only card regeneration ----------------------------------
+    # (Cayden, 2026-12-10: a minted card is LOCKED, so the one
+    # deliberate re-roll — full stats + rarity, same serial — belongs
+    # to Cayden alone, once per card season. The portrait is never
+    # touched.)
+    CAYDEN = "636300639814549513"
+
+    def _regen(self, uid="123", caller=CAYDEN):
+        return self.client.post(
+            f"/api/players/{uid}/card/regenerate",
+            headers=self.h(caller))
+
+    def test_owner_regen_rewrites_stats_and_rarity_same_serial(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        card = self._mint("123").json()["card"]
+        self.assertEqual(card["rarity"], "common")
+        self.assertEqual(card["stats"]["strokes_gained"], 8.26)
+        # Golf+ stats move and a win lands after mint: the regen
+        # rewrites the frozen snapshot AND recomputes rarity.
+        changed = {**RANKS_PAYLOAD, "strokesGained": 5.5,
+                   "handicap": -2.0}
+        self._fake_stats(changed)
+        sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
+                                   "123"))
+        run(db.record_season_points(self.db_path, sid, self.t_open,
+                                    [("123", 1, 20)]))
+        r = self._regen("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse(r.json()["created"])
+        regenerated = r.json()["card"]
+        self.assertEqual(regenerated["serial"], "GGA-S1-0001")
+        self.assertEqual(regenerated["stats"]["strokes_gained"], 5.5)
+        self.assertEqual(
+            regenerated["stats"]["pro_handicap_display"], "+2")
+        self.assertEqual(regenerated["rarity"], "rare")
+
+    def test_regen_non_owner_403_including_crew(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        # The card's own owner, not Cayden, not crew.
+        r = self._regen("123", caller="123")
+        self.assertEqual(r.status_code, 403, r.text)
+        self.assertEqual(r.json()["code"], "not_card_regen_owner")
+        # Crew is not Cayden either.
+        self._crew(True)
+        r = self._regen("123", caller="456")
+        self.assertEqual(r.status_code, 403, r.text)
+        self.assertEqual(r.json()["code"], "not_card_regen_owner")
+
+    def test_regen_second_time_same_season_429(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        r1 = self._regen("123")
+        self.assertEqual(r1.status_code, 200, r1.text)
+        r2 = self._regen("123")
+        self.assertEqual(r2.status_code, 429, r2.text)
+        self.assertEqual(r2.json()["code"], "card_regeneration_used")
+        self.assertEqual(r2.json()["card_season"], "S1")
+
+    def test_regen_404_no_card_or_profile(self):
+        r = self._regen("999")
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "no_gate_profile")
+        # Gate profile but no card yet: nothing to regenerate.
+        self._seed_profile(uid="789", username="NoCard",
+                           golf_user_id=999999)
+        r = self._regen("789")
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "card_not_found")
+
+    def test_regen_leaves_portrait_untouched(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        run(db.save_generated_portrait(self.db_path, GUILD, "123",
+                                       b"portrait-bytes", "image/png"))
+        before = run(db.get_generated_portrait(self.db_path, GUILD,
+                                               "123"))
+        self.assertEqual(before["status"], "ready")
+        r = self._regen("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["card"]["portrait_status"], "ready")
+        after = run(db.get_generated_portrait(self.db_path, GUILD,
+                                              "123"))
+        self.assertEqual(after["image"], before["image"])
+        self.assertEqual(after["status"], "ready")
+        self.assertEqual(after["updated_at"], before["updated_at"])
+        # The regen itself was recorded (once per season).
+        self.assertTrue(run(db.has_regenerated_card_this_season(
+            self.db_path, GUILD, "123")))
+
+    def test_regen_snapshots_pre_regen_version(self):
+        # The version BEFORE the change is saved as its own copy
+        # (Cayden, 2026-12-10) — the old card survives for
+        # collections while the live card carries the new values.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        card = self._mint("123").json()["card"]
+        self.assertEqual(card["stats"]["strokes_gained"], 8.26)
+        self.assertEqual(card["rarity"], "common")
+        run(db.save_generated_portrait(self.db_path, GUILD, "123",
+                                       b"portrait-bytes", "image/png"))
+        portrait = run(db.get_generated_portrait(self.db_path, GUILD,
+                                                 "123"))
+        changed = {**RANKS_PAYLOAD, "strokesGained": 5.5}
+        self._fake_stats(changed)
+        sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
+                                   "123"))
+        run(db.record_season_points(self.db_path, sid, self.t_open,
+                                    [("123", 1, 20)]))
+        r = self._regen("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        live = r.json()["card"]
+        self.assertEqual(live["stats"]["strokes_gained"], 5.5)
+        self.assertEqual(live["rarity"], "rare")
+        versions = run(db.list_card_versions(self.db_path, GUILD,
+                                             "123"))
+        self.assertEqual(len(versions), 1)
+        saved = versions[0]
+        self.assertEqual(saved["serial"], "GGA-S1-0001")
+        self.assertEqual(saved["reason"], "card_regen")
+        self.assertEqual(saved["stats"]["strokes_gained"], 8.26)
+        self.assertEqual(saved["rarity"], "common")
+        self.assertEqual(saved["portrait_version"],
+                         portrait["updated_at"])
+        self.assertIsNotNone(saved["saved_at"])
+        # A refused second regen snapshots nothing more.
+        r2 = self._regen("123")
+        self.assertEqual(r2.status_code, 429, r2.text)
+        versions = run(db.list_card_versions(self.db_path, GUILD,
+                                             "123"))
+        self.assertEqual(len(versions), 1)
+
+    def test_regen_golfplus_unreachable_503_and_not_consumed(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._fake_stats(None)  # Golf+ unreachable at regen time.
+        r = self._regen("123")
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json()["code"], "golfplus_unavailable")
+        # The failed attempt did not consume the season's regen.
+        self.assertFalse(run(db.has_regenerated_card_this_season(
+            self.db_path, GUILD, "123")))
+        self._fake_stats(RANKS_PAYLOAD)
+        r = self._regen("123")
+        self.assertEqual(r.status_code, 200, r.text)
+
     # -- featured round --------------------------------------------------
     def test_featured_set_clear_crew_only(self):
         self._seed_profile()

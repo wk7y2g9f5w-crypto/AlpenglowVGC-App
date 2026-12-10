@@ -7108,6 +7108,84 @@ async def refresh_player_card(discord_id: str, user: CrewUser) -> dict:
     return {"card": existing, "created": False}
 
 
+@app.post("/api/players/{discord_id}/card/regenerate")
+async def regenerate_player_card(discord_id: str,
+                                 user: CurrentUser) -> dict:
+    """Cayden only: fully regenerate one member's card in place
+    (same serial) — re-pull full Golf+ stats and recompute rarity
+    from current season points (Cayden, 2026-12-10).
+
+    A minted card is LOCKED, so this is the one deliberate re-roll:
+    once per card season, and only Cayden may use it — everyone
+    else, crew included, gets 403. The portrait is untouched: no
+    reset, no regeneration, no eligibility change, no archive
+    change. 404 when the player has no gate profile or no card;
+    429 when a regeneration was already used this season; 503 when
+    Golf+ is unreachable (stats cannot be re-pulled, so nothing is
+    rewritten and the season's regeneration is not consumed)."""
+    if user["discord_id"] != cards.CARD_REGEN_OWNER_ID:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "not_card_regen_owner",
+                    "message": "Only Cayden can regenerate a card."},
+        )
+    pid = str(discord_id)
+    profile = await db.get_gate_profile(DB_PATH, GUILD_ID, pid)
+    if profile is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "no_gate_profile",
+                    "message": "This player has not verified a Golf+ "
+                               "account."},
+        )
+    existing = await db.get_player_card(DB_PATH, GUILD_ID, pid)
+    if existing is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "card_not_found"},
+        )
+    if await db.has_regenerated_card_this_season(DB_PATH, GUILD_ID,
+                                                 pid):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"code": "card_regeneration_used",
+                    "card_season": cards.CARD_SEASON,
+                    "message": "This card was already regenerated once "
+                               f"in season {cards.CARD_SEASON}."},
+        )
+    payload = await fetch_golfplus_pro_stats(profile["golf_user_id"])
+    stats = (cards.parse_pro_stats(payload)
+             if payload is not None else None)
+    if stats is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "golfplus_unavailable",
+                    "message": "Golf+ stats are unreachable right now "
+                               "— try again later."},
+        )
+    # History first (Cayden, 2026-12-10): the version BEFORE the
+    # change is saved as its own copy, so the old card survives for
+    # collections. Snapshot before the rewrite, never after.
+    await db.snapshot_card_version(DB_PATH, GUILD_ID, pid, "card_regen")
+    card = await db.regenerate_card_stats(DB_PATH, GUILD_ID, pid, stats)
+    if card is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "card_not_found"},
+        )
+    if not await db.record_card_regeneration(DB_PATH, GUILD_ID, pid):
+        # Lost a race with a concurrent regeneration — the other one
+        # already used this season's single regeneration.
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={"code": "card_regeneration_used",
+                    "card_season": cards.CARD_SEASON,
+                    "message": "This card was already regenerated once "
+                               f"in season {cards.CARD_SEASON}."},
+        )
+    return {"card": card, "created": False}
+
+
 @app.post("/api/players/{discord_id}/card/featured")
 async def set_card_featured_route(discord_id: str,
                                   body: FeaturedRoundUpdate,

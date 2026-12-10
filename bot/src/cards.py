@@ -360,6 +360,16 @@ AVATAR_PORTRAITS = frozenset({
     "636300639814549513",  # Alumec — Josh (v2 portrait, no jersey number)
 })
 
+# Cayden-only full card regeneration (Cayden, 2026-12-10): a minted
+# card is LOCKED (stats + rarity frozen), except the portrait (own
+# rules) and the faulty-snapshot heal — so the one deliberate
+# re-roll, a full stats + rarity regeneration once per card season,
+# belongs to Cayden alone. Only Alumec (636300639814549513) may call
+# POST /api/players/{discord_id}/card/regenerate; everyone else,
+# crew included, gets 403. No live guild-owner lookup — this is his
+# server and the rule names him.
+CARD_REGEN_OWNER_ID = "636300639814549513"
+
 
 def avatar_asset_path(discord_id) -> str | None:
     """Bundled portrait asset for a player, or None when they have

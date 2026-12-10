@@ -733,6 +733,48 @@ CREATE TABLE IF NOT EXISTS portrait_generations(
 CREATE INDEX IF NOT EXISTS idx_portrait_generations_player
   ON portrait_generations(guild_id, discord_id, generated_at);
 
+-- Full card regenerations (Cayden, 2026-12-10 — card lock): a minted
+-- card's stats + rarity are LOCKED, so the one deliberate re-roll
+-- belongs to Cayden alone, once per card season. One row per player
+-- per guild per card season — the PRIMARY KEY is the enforcement, so
+-- a second regeneration in the same season is refused (and a race
+-- between two concurrent attempts can only record one).
+CREATE TABLE IF NOT EXISTS card_regenerations(
+  guild_id TEXT NOT NULL,
+  discord_id TEXT NOT NULL,
+  card_season TEXT NOT NULL,
+  regenerated_at TEXT NOT NULL,
+  PRIMARY KEY (guild_id, discord_id, card_season)
+);
+
+-- Card history (Cayden, 2026-12-10): every time a card changes, the
+-- version BEFORE the change is saved as its own copy — "all minted
+-- copies are saved prior to being changed" — so old-season cards
+-- survive for collections. Append-only; one row per saved version.
+-- `reason` names what changed it ('card_regen' now; the automatic
+-- rarity upgrade is a later follow-up and reuses the same helper).
+-- The live card stays the single current version; these rows are the
+-- archive. The portrait is referenced, not copied: portrait_version
+-- (the generated portrait's updated_at, the same value the card
+-- JSON carries) + avatar_asset (placed / stash asset path), so a
+-- saved version can say which portrait it had.
+CREATE TABLE IF NOT EXISTS player_card_versions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  guild_id TEXT NOT NULL,
+  discord_id TEXT NOT NULL,
+  card_season TEXT NOT NULL,
+  serial TEXT NOT NULL,
+  stats_json TEXT,
+  rarity TEXT NOT NULL,
+  featured_json TEXT,
+  portrait_version TEXT,
+  avatar_asset TEXT,
+  reason TEXT NOT NULL,
+  saved_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_player_card_versions_player
+  ON player_card_versions(guild_id, discord_id, card_season, saved_at);
+
 -- Crew review of Golf+ avatars (Cayden, 2026-12-09 — portrait
 -- rules): a Golf+ avatar is only a valid likeness when it is
 -- relatable to a human (a cartoon/humanoid is fine). Logos,
@@ -3316,6 +3358,151 @@ async def fill_card_stats(db_path, guild_id, discord_id: str,
     )
     return await get_player_card(db_path, guild_id, discord_id,
                                  card_season), True
+
+
+async def regenerate_card_stats(db_path, guild_id, discord_id: str,
+                                stats: dict,
+                                card_season: str = cards.CARD_SEASON
+                                ) -> dict | None:
+    """Full card regeneration (Cayden-only, once per card season):
+    overwrite the stats snapshot UNCONDITIONALLY and recompute
+    rarity from current season points — same serial, same card.
+
+    Unlike fill_card_stats, a full snapshot IS replaced: this is the
+    one deliberate re-roll per season, and the caller (the regen
+    endpoint) enforces the once-per-season rule via
+    record_card_regeneration. The portrait is never touched here —
+    no reset, no regeneration, no eligibility change — and neither
+    are the stored features, the stash claim, or the featured round.
+    Returns the card, or None when the player has none."""
+    card = await get_player_card(db_path, guild_id, discord_id,
+                                 card_season)
+    if card is None:
+        return None
+    rarity = await compute_card_rarity(db_path, guild_id, discord_id)
+    await _execute(
+        db_path,
+        "UPDATE player_cards SET stats_json = ?, rarity = ?,"
+        " updated_at = ?"
+        " WHERE guild_id = ? AND discord_id = ? AND card_season = ?",
+        (json.dumps(stats), rarity, utcnow_iso(), str(guild_id),
+         discord_id, card_season),
+    )
+    return await get_player_card(db_path, guild_id, discord_id,
+                                 card_season)
+
+
+async def has_regenerated_card_this_season(
+        db_path, guild_id, discord_id: str,
+        card_season: str = cards.CARD_SEASON) -> bool:
+    """True when Cayden already used this player's one regeneration
+    for this card season."""
+    row = await _fetchone(
+        db_path,
+        "SELECT 1 FROM card_regenerations"
+        " WHERE guild_id = ? AND discord_id = ? AND card_season = ?",
+        (str(guild_id), discord_id, card_season),
+    )
+    return row is not None
+
+
+async def record_card_regeneration(db_path, guild_id, discord_id: str,
+                                   card_season: str = cards.CARD_SEASON
+                                   ) -> bool:
+    """Record a full card regeneration. Returns False when one was
+    already recorded for this player + card season — the PRIMARY KEY
+    is the backstop, so a race between two concurrent attempts can
+    only record one (the loser gets False and must report 429)."""
+    try:
+        await _execute(
+            db_path,
+            "INSERT INTO card_regenerations"
+            " (guild_id, discord_id, card_season, regenerated_at)"
+            " VALUES (?,?,?,?)",
+            (str(guild_id), discord_id, card_season, utcnow_iso()),
+        )
+        return True
+    except sqlite3.IntegrityError:
+        return False
+
+
+async def snapshot_card_version(db_path, guild_id, discord_id: str,
+                                reason: str,
+                                card_season: str = cards.CARD_SEASON
+                                ) -> int | None:
+    """Save the card's CURRENT version to the history BEFORE it is
+    changed (Cayden, 2026-12-10: every version before a change is
+    saved as its own copy, so old cards survive for collections).
+
+    Shared by every change path — the Cayden-only regen calls it
+    before rewriting stats + rarity; the automatic rarity upgrade
+    is a later follow-up and reuses this helper (it must NOT be
+    retrofitted in the regen build). Returns the history row id, or
+    None when the player has no card (nothing to snapshot). The
+    portrait is referenced, not copied: portrait_version is the
+    generated portrait's updated_at when one is ready, and
+    avatar_asset is the placed / stash asset path — together they
+    say which portrait the saved version had."""
+    card = await get_player_card(db_path, guild_id, discord_id,
+                                 card_season)
+    if card is None:
+        return None
+    portrait = await get_generated_portrait(db_path, guild_id,
+                                            discord_id)
+    portrait_version = (
+        portrait.get("updated_at")
+        if portrait and portrait.get("status") == "ready"
+        else None)
+    lastrowid, _ = await _execute(
+        db_path,
+        "INSERT INTO player_card_versions"
+        " (guild_id, discord_id, card_season, serial, stats_json,"
+        " rarity, featured_json, portrait_version, avatar_asset,"
+        " reason, saved_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (str(guild_id), discord_id, card_season, card["serial"],
+         json.dumps(card.get("stats"))
+         if card.get("stats") is not None else None,
+         card["rarity"],
+         json.dumps(card.get("featured"))
+         if card.get("featured") is not None else None,
+         portrait_version, card.get("avatar_asset"), reason,
+         utcnow_iso()),
+    )
+    return lastrowid
+
+
+async def list_card_versions(db_path, guild_id, discord_id: str,
+                             card_season: str = cards.CARD_SEASON
+                             ) -> list[dict]:
+    """Saved pre-change versions of a card, oldest first — the
+    collection archive. Each row carries the version's stats,
+    rarity, featured round, portrait reference, reason, and when
+    it was saved."""
+    rows = await _fetchall(
+        db_path,
+        "SELECT id, guild_id, discord_id, card_season, serial,"
+        " stats_json, rarity, featured_json, portrait_version,"
+        " avatar_asset, reason, saved_at FROM player_card_versions"
+        " WHERE guild_id = ? AND discord_id = ? AND card_season = ?"
+        " ORDER BY saved_at ASC, id ASC",
+        (str(guild_id), discord_id, card_season),
+    )
+    out = []
+    for row in rows:
+        row = dict(row)
+        try:
+            row["stats"] = (json.loads(row.pop("stats_json"))
+                            if row.get("stats_json") else None)
+        except (ValueError, TypeError):
+            row["stats"] = None
+        try:
+            row["featured"] = (json.loads(row.pop("featured_json"))
+                               if row.get("featured_json") else None)
+        except (ValueError, TypeError):
+            row["featured"] = None
+        out.append(row)
+    return out
 
 
 async def set_timezone(db_path, discord_id: str, tz_name: str | None) -> None:
