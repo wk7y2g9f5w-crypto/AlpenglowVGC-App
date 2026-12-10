@@ -625,6 +625,18 @@ void main() {
     expect(calls, 2);
     expect(lastVersion, '2026-12-09T19:00:00+00:00');
     expect(_hasImageOf<MemoryImage>(tester), isTrue);
+
+    // Same updated_at, new portrait_version (void/regenerate —
+    // Baron, 2026-12-10): the card's updated_at never moves on a
+    // regenerate, so the portrait version is the cache-buster.
+    // One refetch, with the new version.
+    final regenerated = TradingCard.fromJson(json
+      ..['portrait_version'] = '2026-12-09T20:00:00+00:00');
+    await _pumpCard(tester, regenerated, portraitFetcher: countingFetch);
+    await _settlePortrait(tester);
+    expect(calls, 3);
+    expect(lastVersion, '2026-12-09T20:00:00+00:00');
+    expect(_hasImageOf<MemoryImage>(tester), isTrue);
   });
   testWidgets('flipping front-back-front keeps the portrait, no refetch',
       (WidgetTester tester) async {
@@ -706,11 +718,13 @@ void main() {
       'serial': 'GGA-S1-0009',
       'rarity': 'common',
       'portrait_status': 'ready',
+      'portrait_version': '2026-12-09T19:30:00+00:00',
       'next_portrait_eligible_at': '2027-08-10T12:00:00+00:00',
       'portrait_lock_reason': 'grace_regens_used',
     });
     expect(locked.portraitLocked, isTrue);
     expect(locked.portraitLockReason, 'grace_regens_used');
+    expect(locked.portraitVersion, '2026-12-09T19:30:00+00:00');
     expect(locked.nextPortraitEligibleAt,
         DateTime.parse('2027-08-10T12:00:00+00:00'));
 

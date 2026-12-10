@@ -2092,6 +2092,7 @@ def card_to_json(row: dict | None) -> dict | None:
     # generated_portraits. 'none' = no generation ever queued.
     row.setdefault("portrait_status", "none")
     row.setdefault("avatar_url", None)
+    row.setdefault("portrait_version", None)
     # Portrait lock state (Cayden, 2026-12-09 — portrait rules):
     # set by _attach_generated_portrait on DB-backed cards; these
     # defaults cover card dicts built without a DB lookup.
@@ -2129,15 +2130,34 @@ async def _attach_generated_portrait(db_path, guild_id,
     when one is ready — otherwise None. Placed portraits are
     untouched (avatar_asset still carries them); a ready generated
     portrait is the card's avatar when there is no placed one.
+    portrait_version: the generated portrait row's updated_at when
+    one is ready, else None — the app's portrait cache-buster
+    (Cayden, 2026-12-10 — Baron: a void/regenerate never moved
+    player_cards.updated_at, so the app served the old bytes from
+    its in-memory cache under the same key; the portrait carries
+    its own version now). Only status + updated_at are read here —
+    never the image bytes, so a card read stays cheap.
     """
     if card is None:
         return None
-    status = await get_portrait_status(db_path, guild_id,
-                                       card.get("discord_id"))
+    row = await _fetchone(
+        db_path,
+        "SELECT status, updated_at FROM generated_portraits"
+        " WHERE guild_id = ? AND discord_id = ?",
+        (str(guild_id), card.get("discord_id")),
+    )
+    if row is None:
+        status = "none"
+    else:
+        status = row.get("status")
+        status = status if status in ("pending", "ready", "failed") \
+            else "none"
     card["portrait_status"] = status
     card["avatar_url"] = (
         cards.generated_portrait_url(card.get("discord_id"))
         if status == "ready" else None)
+    card["portrait_version"] = (
+        row.get("updated_at") if status == "ready" else None)
     # Portrait lock state (Cayden, 2026-12-09 — portrait rules):
     # next_portrait_eligible_at is an ISO datetime when a new
     # portrait is time-locked (grace regens used / 8-month

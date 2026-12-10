@@ -1878,6 +1878,15 @@ class TradingCard {
   /// Null on older API responses that predate portrait automation.
   final String? portraitStatus;
 
+  /// Version of the server-generated portrait, from the card JSON
+  /// (`portrait_version`, Cayden 2026-12-10 — Baron): the generated
+  /// portrait row's `updated_at`, so a void/regenerate moves it even
+  /// though the card's `updated_at` does not. The widget uses this as
+  /// its portrait cache-buster, falling back to [updatedAt] when
+  /// there is no generated portrait (placed/stash/placeholder).
+  /// Null when no generated portrait is ready.
+  final String? portraitVersion;
+
   /// When a new portrait is next allowed, from the card JSON
   /// (`next_portrait_eligible_at`, Cayden 2026-12-09 — portrait
   /// rules): an ISO datetime when the portrait is time-locked
@@ -1921,6 +1930,7 @@ class TradingCard {
     this.placed = false,
     this.avatarUrl,
     this.portraitStatus,
+    this.portraitVersion,
     this.nextPortraitEligibleAt,
     this.portraitLockReason,
     this.avatarFeatures,
@@ -1965,6 +1975,10 @@ class TradingCard {
       portraitStatus:
           (j['portrait_status'] as String?)?.trim().isNotEmpty == true
               ? (j['portrait_status'] as String).trim().toLowerCase()
+              : null,
+      portraitVersion:
+          (j['portrait_version'] as String?)?.trim().isNotEmpty == true
+              ? (j['portrait_version'] as String).trim()
               : null,
       nextPortraitEligibleAt:
           DateTime.tryParse(j['next_portrait_eligible_at']?.toString() ?? ''),

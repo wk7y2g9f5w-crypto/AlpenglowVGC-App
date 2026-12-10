@@ -541,6 +541,44 @@ class PortraitsApiTestCase(ApiTestCase):
         self.assertEqual(self._run_worker("123"), "already_ready")
         self.assertEqual(len(self.generate_calls), 1)
 
+    def test_portrait_version_moves_on_regenerate(self):
+        # Baron, 2026-12-10: a void/regenerate never moved
+        # player_cards.updated_at, so the app served the old bytes
+        # from its in-memory cache under the same key. The card JSON
+        # now carries portrait_version from the generated portrait
+        # row's updated_at, which moves on every save.
+        card = self._minted("123")
+        # No generated portrait yet: no version.
+        self.assertIsNone(card.get("portrait_version"))
+        self.assertEqual(card["portrait_status"], "none")
+        run(db.save_generated_portrait(
+            self.db_path, GUILD, "123", self.PHOTO_PNG, "image/png"))
+        card = self._card("123")
+        self.assertEqual(card["portrait_status"], "ready")
+        v1 = card.get("portrait_version")
+        self.assertIsNotNone(v1)
+        # The version IS the portrait row's updated_at.
+        row = run(db.get_generated_portrait(self.db_path, GUILD, "123"))
+        self.assertEqual(v1, row["updated_at"])
+        # A second save (regenerate) moves the version even though
+        # the card's updated_at does not.
+        card_updated_at = card["updated_at"]
+        time.sleep(0.01)  # updated_at has microsecond precision;
+        # the sleep only removes all doubt about equal timestamps.
+        run(db.save_generated_portrait(
+            self.db_path, GUILD, "123", self.PHOTO_PNG, "image/png"))
+        card = self._card("123")
+        v2 = card.get("portrait_version")
+        self.assertIsNotNone(v2)
+        self.assertNotEqual(v2, v1)
+        self.assertEqual(card["updated_at"], card_updated_at)
+        # Voiding clears it: no ready portrait, no version.
+        self.assertTrue(run(db.void_generated_portrait(
+            self.db_path, GUILD, "123")))
+        card = self._card("123")
+        self.assertEqual(card["portrait_status"], "failed")
+        self.assertIsNone(card.get("portrait_version"))
+
     def test_reupload_after_ready_requeues(self):
         self._minted("123")
         self.assertEqual(self._photo().status_code, 200)

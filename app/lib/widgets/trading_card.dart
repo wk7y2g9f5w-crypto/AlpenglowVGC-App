@@ -644,7 +644,12 @@ class _CardFace extends StatelessWidget {
             // placed portraits (incl. stash avatars) always win.
             avatarUrl: card.avatarUrl,
             portraitStatus: card.portraitStatus,
-            portraitVersion: card.updatedAt,
+            // The portrait's own version (generated_portraits.
+            // updated_at) — a void/regenerate moves it even though
+            // the card's updated_at does not (Baron, 2026-12-10);
+            // falls back to the card's updated_at when there is no
+            // generated portrait (placed/stash/placeholder).
+            portraitVersion: card.portraitVersion ?? card.updatedAt,
             portraitFetcher: portraitFetcher,
           ),
         ),
@@ -955,8 +960,12 @@ class _AvatarArt extends StatefulWidget {
   /// "pending" | "ready" | "failed" | "none" | null.
   final String? portraitStatus;
 
-  /// Cache-buster for the generated portrait (the card's
-  /// `updated_at`).
+  /// Cache-buster for the generated portrait: the portrait's own
+  /// version (`portrait_version` from the card JSON — the generated
+  /// portrait row's updated_at), falling back to the card's
+  /// `updated_at` when there is no generated portrait. A
+  /// void/regenerate moves the portrait version even though the
+  /// card's updated_at does not (Baron, 2026-12-10).
   final String? portraitVersion;
 
   /// Fetches the portrait bytes (see [PortraitFetcher]).
@@ -989,7 +998,8 @@ class _AvatarArtState extends State<_AvatarArt> {
   /// The fetch re-runs only when one of those changes — never on
   /// every build (the card's 16ms spin timer rebuilds constantly).
   /// A regenerated portrait is picked up via the pending → ready
-  /// transition or the `updated_at` bump on the card.
+  /// transition or the portrait-version bump — the card's
+  /// `updated_at` never moves on a regenerate (Baron, 2026-12-10).
   String? get _cacheKey {
     final url = widget.avatarUrl;
     if (url == null || url.isEmpty) return null;
