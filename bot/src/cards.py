@@ -375,6 +375,29 @@ def avatar_asset_path(discord_id) -> str | None:
     return None
 
 
+# Pre-generated stash avatars (Cayden, 2026-12-09): 45 random male
+# golf-ball-head portraits, auto-assigned at mint so every player
+# gets a portrait without waiting for generation. The stash pool
+# lives in the goal files (avatar-stash/available + registry.json);
+# the repo carries copies under app/assets/avatars/stash/, which
+# must be re-copied if a stash file is ever regenerated. Claims are
+# recorded in db.stash_avatar_claims — the DB is the live source of
+# truth for who holds what; registry.json is the generation record.
+# Precedence on the card: placed portrait (AVATAR_PORTRAITS) >
+# stash avatar > trait-drawn placeholder.
+STASH_AVATAR_IDS = tuple(f"stash-{i:02d}" for i in range(1, 46))
+STASH_AVATAR_DIR = "assets/avatars/stash"
+
+
+def stash_avatar_asset_path(stash_id) -> str | None:
+    """Bundled stash asset for a stash id (e.g. "stash-07"), or None
+    when the id is not one of the 45."""
+    sid = str(stash_id or "").strip()
+    if sid in STASH_AVATAR_IDS:
+        return f"{STASH_AVATAR_DIR}/{sid}.webp"
+    return None
+
+
 def rarity_for_finishes(best_position, wins_by_season,
                         is_season_champion: bool,
                         top10s_by_season=None) -> str:
@@ -400,6 +423,40 @@ def rarity_for_finishes(best_position, wins_by_season,
     if best_position is not None and best_position <= 10:
         return "uncommon"
     return "common"
+
+
+# Card-back stats (Cayden, 2026-12-09): the fields the card back
+# shows — SG breakdown, personal bests, FIR/GIR, scoring totals.
+# When a player hides their stats, these are omitted for other
+# players; the front (avatar, featured round / wins, handicap,
+# strokes-gained total, rarity, serial) is always visible.
+BACK_STATS_FIELDS = (
+    "strokes_gained_tee", "strokes_gained_approach",
+    "strokes_gained_greenside", "strokes_gained_putting",
+    "strokes_gained_rank", "best_round", "longest_drive",
+    "longest_hole_out", "fairways_hit_pct", "greens_in_reg_pct",
+    "birdies", "eagles", "albatrosses", "condors", "hole_in_ones",
+)
+
+
+def public_card_view(card, viewer_sees_stats: bool) -> dict | None:
+    """A card as a viewer may see it. When the viewer may not see
+    stats (the owner hid them and the viewer is neither the owner
+    nor crew), the back-stats fields are None and stats_hidden is
+    True; the front is always present. Returns a copy — the stored
+    card is never mutated."""
+    if card is None:
+        return None
+    view = dict(card)
+    stats = card.get("stats")
+    if isinstance(stats, dict):
+        stats = dict(stats)
+        if not viewer_sees_stats:
+            for key in BACK_STATS_FIELDS:
+                stats[key] = None
+        view["stats"] = stats
+    view["stats_hidden"] = not viewer_sees_stats
+    return view
 
 
 def validate_featured(featured) -> dict:

@@ -4,6 +4,7 @@ import '../models/models.dart';
 import '../services/api_client.dart';
 import '../screens/player_stats_screen.dart';
 import 'common.dart';
+import 'player_name.dart';
 
 /// Season points standings list, shared by the tournament detail
 /// Leaderboard tab's "Season" dropdown and the standalone Season
@@ -120,8 +121,11 @@ class _SeasonStandingsViewState extends State<SeasonStandingsView> {
                         color: i == 1 ? Colors.white : Colors.black87,
                         fontWeight: FontWeight.bold)),
               ),
-              title: Text(
-                golferDisplayName(e.displayName, e.golfplusHandle),
+              title: PlayerName(
+                api: widget.api,
+                discordId: e.discordId,
+                displayName:
+                    golferDisplayName(e.displayName, e.golfplusHandle),
                 style: const TextStyle(fontWeight: FontWeight.w600),
               ),
               subtitle: Text(

@@ -475,13 +475,24 @@ async def handle_verification(interaction: discord.Interaction,
     )
     # Trading card (Cayden, 2026-12-09): mint on verification,
     # best-effort — a mint failure must never break a verification.
-    # The snapshot here is partial (handicap only, no extra Golf+ call);
-    # the API fills in the full stats the first time the card is read.
+    # Full Golf+ stats are pulled here at mint time, so the card is
+    # complete from the start (HASKE23's card minted partial — only
+    # the handicap — because the first version skipped this call).
+    # Partial (handicap only) is the fallback when Golf+ is
+    # unreachable; the API fills it in on the first later mint call.
     try:
+        stats = cards.partial_stats(result.handicap)
+        try:
+            async with aiohttp.ClientSession() as session:
+                full = await golfplus.fetch_pro_stats(
+                    session, result.user["userId"])
+            if full is not None:
+                stats = full
+        except Exception:
+            pass
         await db.mint_player_card(
             db_path, interaction.guild.id, str(member.id),
-            result.user["username"],
-            stats=cards.partial_stats(result.handicap))
+            result.user["username"], stats=stats)
     except Exception:
         log.warning("card mint failed for %s", member.id, exc_info=True)
     # Live board: a new signup appears on #gate-status right away.

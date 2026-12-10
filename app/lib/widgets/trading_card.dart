@@ -22,7 +22,14 @@ import '../models/models.dart';
 class TradingCardWidget extends StatefulWidget {
   final TradingCard card;
 
-  const TradingCardWidget({super.key, required this.card});
+  /// True when this response had the back-stats omitted — you're
+  /// viewing someone else's card and they hid their stats (Cayden,
+  /// 2026-12-09). The front is always shown; the back face becomes
+  /// a "Stats hidden by this player" message instead of the stats.
+  final bool statsHidden;
+
+  const TradingCardWidget(
+      {super.key, required this.card, this.statsHidden = false});
 
   @override
   State<TradingCardWidget> createState() => _TradingCardWidgetState();
@@ -159,6 +166,7 @@ class _TradingCardWidgetState extends State<TradingCardWidget> {
                         front: false,
                         width: width,
                         height: height,
+                        statsHidden: widget.statsHidden,
                       ),
                     ),
                   ],
@@ -296,11 +304,16 @@ class _CardFace extends StatelessWidget {
   final double width;
   final double height;
 
+  /// True when the back face must hide the stats (see
+  /// TradingCardWidget.statsHidden).
+  final bool statsHidden;
+
   const _CardFace({
     required this.card,
     required this.front,
     required this.width,
     required this.height,
+    this.statsHidden = false,
   });
 
   /// Scale factor for every size on the face: 1.0 at the 360px design
@@ -343,7 +356,52 @@ class _CardFace extends StatelessWidget {
   /// Column report its natural height (a Column under a tight height
   /// would flag an overflow instead); the FittedBox then scales it
   /// to the card. At the design width the scale is 1.0.
+  ///
+  /// When the owner hid their stats, the back is a message instead
+  /// of the stat rows (Cayden, 2026-12-09) — the front, rarity and
+  /// card itself are always visible.
   Widget _buildBackScaled() {
+    if (statsHidden) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _header(),
+          SizedBox(height: _d(4)),
+          _namePlate(),
+          SizedBox(height: _d(4)),
+          const Expanded(
+            child: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.visibility_off_outlined,
+                      color: Colors.grey, size: 32),
+                  SizedBox(height: 8),
+                  Text(
+                    'Stats hidden by this player',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold),
+                  ),
+                  SizedBox(height: 4),
+                  Text(
+                    'The front of the card is always visible — '
+                    'only the stats on the back are hidden.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.grey, fontSize: 12),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          _footerBox(),
+          SizedBox(height: _d(5)),
+          _finePrint(),
+        ],
+      );
+    }
     final contentWidth = width - _d(28);
     return FittedBox(
       fit: BoxFit.scaleDown,

@@ -646,6 +646,10 @@ CREATE TABLE IF NOT EXISTS player_cards(
   featured_json TEXT,
   avatar_traits_json TEXT NOT NULL DEFAULT '{}',
   avatar_features_json TEXT NOT NULL DEFAULT '{}',
+  -- Hide-my-stats (Cayden, 2026-12-09): 1 hides the BACK of the
+  -- card (the stats) from other players; the front — avatar, wins,
+  -- handicap, rarity, the card itself — is always visible.
+  hide_stats INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL,
   UNIQUE(guild_id, discord_id, card_season)
 );
@@ -673,6 +677,21 @@ CREATE TABLE IF NOT EXISTS card_photos(
     CHECK(source IN ('upload', 'golfplus')),
   uploaded_at TEXT NOT NULL,
   PRIMARY KEY (guild_id, discord_id)
+);
+
+-- Stash avatar claims (Cayden, 2026-12-09): the 45 pre-generated
+-- stash portraits are auto-assigned at mint — one stash id per
+-- player per guild, lowest-numbered unclaimed id first. stash_id is
+-- the primary key, so an id can only ever be claimed once, by one
+-- player. The DB is the live source of truth for who holds what;
+-- the stash registry.json in the goal files is the generation
+-- record. A player with a placed portrait (cards.AVATAR_PORTRAITS)
+-- never gets a claim.
+CREATE TABLE IF NOT EXISTS stash_avatar_claims(
+  stash_id TEXT PRIMARY KEY,
+  guild_id TEXT,
+  discord_id TEXT NOT NULL,
+  claimed_at TEXT
 );
 """
 
@@ -910,6 +929,17 @@ async def _migrate(db_path: str) -> None:
             await con.execute(
                 "ALTER TABLE card_photos ADD COLUMN"
                 " source TEXT NOT NULL DEFAULT 'upload'")
+            await con.commit()
+        # Trading cards (Cayden, 2026-12-09): player_cards.hide_stats
+        # (1 hides the card BACK from other players; the front is
+        # always visible). Pre-existing cards default to visible.
+        # stash_avatar_claims is created by the SCHEMA executescript.
+        cur = await con.execute("PRAGMA table_info(player_cards)")
+        pc_cols = [r[1] for r in await cur.fetchall()]
+        if "hide_stats" not in pc_cols:
+            await con.execute(
+                "ALTER TABLE player_cards ADD COLUMN"
+                " hide_stats INTEGER NOT NULL DEFAULT 0")
             await con.commit()
         # Gate-status board (Cayden 2026-12-02): first_verified_at never
         # moves on re-verify, so "new signups" measures from first signup.
@@ -1856,6 +1886,23 @@ async def get_gate_profile(db_path, guild_id, discord_id: str) -> dict | None:
     return row
 
 
+async def get_gate_profile_by_golfplus_username(db_path, guild_id,
+                                                golf_username: str
+                                                ) -> dict | None:
+    """Gate profile for a Golf+ username in a guild (case-insensitive),
+    or None. Used by in-app username minting (Cayden, 2026-12-09): one
+    Golf+ username belongs to one Discord account."""
+    row = await _fetchone(
+        db_path,
+        "SELECT * FROM gate_profiles WHERE guild_id = ?"
+        " AND LOWER(golf_username) = LOWER(?)",
+        (str(guild_id), (golf_username or "").strip()),
+    )
+    if row is not None:
+        row["tours"] = _json_str_list(row.get("tours"))
+    return row
+
+
 async def list_gate_profiles(db_path, guild_id) -> list[dict]:
     """Verified profiles for one guild only — a GGA board never lists
     Alpenglow verifiers, and vice versa."""
@@ -1925,11 +1972,29 @@ def card_to_json(row: dict | None) -> dict | None:
     # this; anything else reports None. The photo itself is never in
     # the JSON.
     row.setdefault("avatar_source", None)
+    # Hide-my-stats (Cayden, 2026-12-09): 1 hides the card BACK
+    # from other players; the front is always visible. False when
+    # the column is missing (pre-migration rows).
+    row["hide_stats"] = bool(row.get("hide_stats"))
     # Bundled generated portrait, when one exists for this player
     # (cards.AVATAR_PORTRAITS). None -> the app shows the trait-drawn
     # placeholder. Alumec's portrait is Josh (see cards.py).
     row["avatar_asset"] = cards.avatar_asset_path(row.get("discord_id"))
     return row
+
+
+async def _apply_stash_asset(db_path, guild_id, card: dict | None
+                             ) -> dict | None:
+    """Fill in avatar_asset from a stash claim when the player has no
+    placed portrait. Precedence: placed portrait > stash avatar >
+    trait-drawn placeholder (Cayden, 2026-12-09)."""
+    if card is None or card.get("avatar_asset"):
+        return card
+    claim = await get_stash_claim(db_path, guild_id,
+                                  card.get("discord_id"))
+    if claim:
+        card["avatar_asset"] = cards.stash_avatar_asset_path(claim)
+    return card
 
 
 async def has_card_photo(db_path, guild_id, discord_id: str) -> bool:
@@ -2038,7 +2103,7 @@ async def get_player_card(db_path, guild_id, discord_id: str,
             db_path, guild_id, discord_id)
         card["avatar_source"] = await get_card_photo_source(
             db_path, guild_id, discord_id)
-    return card
+    return await _apply_stash_asset(db_path, guild_id, card)
 
 
 async def get_player_cards(db_path, guild_id,
@@ -2057,6 +2122,7 @@ async def get_player_cards(db_path, guild_id,
     for card in cards_out:
         card["has_card_photo"] = has_photo
         card["avatar_source"] = source
+        await _apply_stash_asset(db_path, guild_id, card)
     return cards_out
 
 
@@ -2082,7 +2148,146 @@ async def get_card_by_serial(db_path, serial: str) -> dict | None:
             db_path, card["guild_id"], card["discord_id"])
         card["avatar_source"] = await get_card_photo_source(
             db_path, card["guild_id"], card["discord_id"])
-    return card
+    return await _apply_stash_asset(
+        db_path, card["guild_id"] if card else None, card)
+
+
+async def get_stash_claim(db_path, guild_id, discord_id: str
+                          ) -> str | None:
+    """Stash avatar id claimed by a player in a guild, or None.
+
+    Falls back to a claim held in another guild — or recorded
+    without a guild (manual --assign-stash for a player with no card
+    yet): one player holds one stash avatar, whichever guild it was
+    recorded under (like placed portraits, which are global per
+    Discord id)."""
+    row = await _fetchone(
+        db_path,
+        "SELECT stash_id FROM stash_avatar_claims"
+        " WHERE guild_id = ? AND discord_id = ?",
+        (str(guild_id), discord_id),
+    )
+    if row is not None:
+        return row.get("stash_id")
+    row = await _fetchone(
+        db_path,
+        "SELECT stash_id FROM stash_avatar_claims"
+        " WHERE discord_id = ? LIMIT 1",
+        (discord_id,),
+    )
+    return (row or {}).get("stash_id")
+
+
+async def _claim_stash_in_tx(con, guild_id, discord_id: str
+                             ) -> str | None:
+    """Claim the lowest-numbered unclaimed stash avatar, inside an
+    open BEGIN IMMEDIATE transaction (the caller commits).
+
+    Returns the stash id — an existing claim is returned as-is — or
+    None when the player has a placed portrait or the stash is empty.
+    Minting must never fail because the stash ran out.
+    """
+    if cards.avatar_asset_path(discord_id) is not None:
+        return None
+    cur = await con.execute(
+        "SELECT stash_id FROM stash_avatar_claims"
+        " WHERE guild_id = ? AND discord_id = ?",
+        (str(guild_id), discord_id))
+    row = await cur.fetchone()
+    if row is not None:
+        return row[0]
+    # A claim held in another guild (or recorded guild-less) is the
+    # player's stash avatar everywhere — one avatar per player.
+    cur = await con.execute(
+        "SELECT stash_id FROM stash_avatar_claims"
+        " WHERE discord_id = ? LIMIT 1",
+        (discord_id,))
+    row = await cur.fetchone()
+    if row is not None:
+        return row[0]
+    cur = await con.execute("SELECT stash_id FROM stash_avatar_claims")
+    claimed = {r[0] for r in await cur.fetchall()}
+    for sid in cards.STASH_AVATAR_IDS:
+        if sid not in claimed:
+            await con.execute(
+                "INSERT INTO stash_avatar_claims"
+                " (stash_id, guild_id, discord_id, claimed_at)"
+                " VALUES (?,?,?,?)",
+                (sid, str(guild_id), discord_id, utcnow_iso()))
+            return sid
+    return None
+
+
+async def claim_stash_avatar(db_path, guild_id, discord_id: str
+                             ) -> str | None:
+    """Claim a stash avatar for a player (or return their existing
+    claim). Atomic — the BEGIN IMMEDIATE transaction serializes
+    concurrent mints. None when the player has a placed portrait or
+    the stash is empty."""
+    async with _connect(db_path) as con:
+        con.row_factory = aiosqlite.Row
+        await con.execute("BEGIN IMMEDIATE")
+        try:
+            sid = await _claim_stash_in_tx(con, guild_id, discord_id)
+            await con.execute("COMMIT")
+        except Exception:
+            await con.execute("ROLLBACK")
+            raise
+        return sid
+
+
+async def record_stash_claim(db_path, guild_id, discord_id: str,
+                             stash_id: str) -> bool:
+    """Record a manual stash assignment (e.g. --assign-stash) in the
+    claims table. False when the stash id is already claimed by
+    someone else — the caller must refuse the assignment — or the id
+    is not one of the 45. True when recorded (or already recorded
+    for this player)."""
+    sid = str(stash_id or "").strip()
+    if sid not in cards.STASH_AVATAR_IDS:
+        return False
+    existing = await _fetchone(
+        db_path,
+        "SELECT guild_id, discord_id FROM stash_avatar_claims"
+        " WHERE stash_id = ?",
+        (sid,),
+    )
+    if existing is not None:
+        # Same player, any guild: already theirs (idempotent).
+        return str(existing.get("discord_id")) == str(discord_id)
+    try:
+        await _execute(
+            db_path,
+            "INSERT INTO stash_avatar_claims"
+            " (stash_id, guild_id, discord_id, claimed_at)"
+            " VALUES (?,?,?,?)",
+            (sid, str(guild_id), discord_id, utcnow_iso()),
+        )
+    except sqlite3.IntegrityError:
+        return False
+    return True
+
+
+async def set_card_hide_stats(db_path, guild_id, discord_id: str,
+                              value: bool,
+                              card_season: str = cards.CARD_SEASON
+                              ) -> dict | None:
+    """Set a card's hide_stats flag (1 hides the card BACK from other
+    players; the front is always visible). Returns the card, or None
+    when the player has none."""
+    card = await get_player_card(db_path, guild_id, discord_id,
+                                 card_season)
+    if card is None:
+        return None
+    await _execute(
+        db_path,
+        "UPDATE player_cards SET hide_stats = ?, updated_at = ?"
+        " WHERE guild_id = ? AND discord_id = ? AND card_season = ?",
+        (1 if value else 0, utcnow_iso(), str(guild_id), discord_id,
+         card_season),
+    )
+    return await get_player_card(db_path, guild_id, discord_id,
+                                 card_season)
 
 
 async def compute_card_rarity(db_path, guild_id,
@@ -2160,8 +2365,17 @@ async def mint_player_card(db_path, guild_id, discord_id: str,
             ) as cur:
                 row = await cur.fetchone()
             if row is not None:
+                # A card minted before stash auto-assign (Cayden,
+                # 2026-12-09) claims on re-mint / Refresh — same
+                # serial, same card, now with a stash avatar unless
+                # it already has a placed portrait.
+                await _claim_stash_in_tx(con, guild_id, discord_id)
                 await con.execute("COMMIT")
-                return card_to_json(dict(row)), False
+                existing = await get_player_card(
+                    db_path, guild_id, discord_id, card_season)
+                if existing is None:
+                    return card_to_json(dict(row)), False
+                return existing, False
             async with con.execute(
                 "SELECT serial FROM player_cards WHERE card_season = ?",
                 (card_season,),
@@ -2188,6 +2402,12 @@ async def mint_player_card(db_path, guild_id, discord_id: str,
                  json.dumps(featured) if featured is not None else None,
                  json.dumps(traits), json.dumps(features), now),
             )
+            # Stash auto-assign (Cayden, 2026-12-09): everyone gets a
+            # random avatar at mint — claimed in the same transaction
+            # as the card, so two concurrent mints can't take the
+            # same stash id. A placed portrait skips the claim; an
+            # empty stash leaves the placeholder (mint never fails).
+            await _claim_stash_in_tx(con, guild_id, discord_id)
             await con.commit()
         except sqlite3.IntegrityError:
             await con.execute("ROLLBACK")

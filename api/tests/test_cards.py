@@ -86,8 +86,10 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(card["golfplus_username"], "Alumec")
         self.assertEqual(card["stats"]["pro_handicap_display"], "+4.687")
         self.assertEqual(card["stats"]["strokes_gained"], 8.26)
-        # No bundled portrait for this test id -> no avatar asset.
-        self.assertIsNone(card.get("avatar_asset"))
+        # No placed portrait -> the first stash avatar (stash-01),
+        # auto-assigned at mint (Cayden, 2026-12-09).
+        self.assertEqual(card.get("avatar_asset"),
+                         "assets/avatars/stash/stash-01.webp")
         # Random features are stored at mint (never re-rolled) and no
         # card photo is on file yet.
         self.assertEqual(set(card["avatar_features"]), {
@@ -302,6 +304,26 @@ class CardsApiTestCase(ApiTestCase):
                                 headers=self.h("123")).json()["card"]
         self.assertEqual(card3["avatar_source"], "upload")
 
+    def test_get_my_card_lazily_claims_stash_avatar(self):
+        # A card minted before stash auto-assign (no claim on file)
+        # picks its stash avatar up the first time the owner opens
+        # Profile — the GET assigns idempotently.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        run(db._execute(
+            self.db_path,
+            "DELETE FROM stash_avatar_claims WHERE discord_id = '123'"))
+        card = self.client.get("/api/players/me/card",
+                               headers=self.h("123")).json()["card"]
+        self.assertEqual(card["avatar_asset"],
+                         "assets/avatars/stash/stash-01.webp")
+        # Second read keeps the same claim — never re-rolled.
+        card2 = self.client.get("/api/players/me/card",
+                                headers=self.h("123")).json()["card"]
+        self.assertEqual(card2["avatar_asset"],
+                         "assets/avatars/stash/stash-01.webp")
+
     def test_mint_serials_sequence(self):
         self._seed_profile("123", "Alumec")
         self._seed_profile("456", "Bob", golf_user_id=999, handicap=2.0)
@@ -377,6 +399,102 @@ class CardsApiTestCase(ApiTestCase):
         card = self._mint("123").json()["card"]
         self.assertEqual(card["rarity"], "uncommon")
 
+    # -- mint by username (in-app, no Discord verification) --------
+    GOLF_USER = {"userId": 1341525, "username": "Alumec",
+                 "discriminator": "8204"}
+
+    def _fake_member(self, value=True):
+        orig = main.fetch_guild_member
+
+        async def fake(discord_id):
+            return value
+
+        main.fetch_guild_member = fake
+        self.addCleanup(setattr, main, "fetch_guild_member", orig)
+
+    def _fake_golfplus_user(self, user):
+        orig = main.fetch_golfplus_user
+
+        async def fake(username):
+            return user
+
+        main.fetch_golfplus_user = fake
+        self.addCleanup(setattr, main, "fetch_golfplus_user", orig)
+
+    def _mint_by_username(self, uid="123", username="Alumec"):
+        return self.client.post(
+            "/api/players/me/card/mint-by-username",
+            headers=self.h(uid),
+            json={"golfplus_username": username})
+
+    def test_mint_by_username_success(self):
+        self._fake_member(True)
+        self._fake_golfplus_user(dict(self.GOLF_USER))
+        self._fake_stats(RANKS_PAYLOAD)
+        r = self._mint_by_username()
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertTrue(body["created"])
+        card = body["card"]
+        self.assertEqual(card["serial"], "GGA-S1-0001")
+        self.assertFalse(card["stats"]["partial"])
+        self.assertEqual(card["stats"]["strokes_gained"], 8.26)
+        # The gate profile is saved from the in-app input, so later
+        # mint/refresh calls work as if verified in Discord.
+        profile = run(db.get_gate_profile(self.db_path, GUILD, "123"))
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile["golf_username"], "Alumec")
+        self.assertEqual(profile["golf_user_id"], 1341525)
+        self.assertEqual(profile["tours"], ["protour", "ggaccessible"])
+        # Second call returns the same card — never a duplicate.
+        r2 = self._mint_by_username()
+        self.assertEqual(r2.status_code, 200, r2.text)
+        self.assertFalse(r2.json()["created"])
+        self.assertEqual(r2.json()["card"]["serial"], "GGA-S1-0001")
+
+    def test_mint_by_username_requires_guild_member(self):
+        self._fake_member(False)
+        r = self._mint_by_username()
+        self.assertEqual(r.status_code, 403, r.text)
+        self.assertEqual(r.json()["code"], "not_guild_member")
+
+    def test_mint_by_username_guild_check_unavailable(self):
+        self._fake_member(None)
+        r = self._mint_by_username()
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json()["code"], "guild_check_unavailable")
+
+    def test_mint_by_username_golfplus_not_found(self):
+        self._fake_member(True)
+        self._fake_golfplus_user(None)
+        r = self._mint_by_username(username="Nobody")
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "golfplus_user_not_found")
+
+    def test_mint_by_username_taken_by_another_account(self):
+        self._seed_profile("456", "Alumec")
+        self._fake_member(True)
+        self._fake_golfplus_user(dict(self.GOLF_USER))
+        r = self._mint_by_username("123")
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.json()["code"], "golfplus_username_taken")
+
+    def test_mint_by_username_blank_is_422(self):
+        self._fake_member(True)
+        r = self._mint_by_username(username="   ")
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertEqual(r.json()["code"], "golfplus_username_invalid")
+
+    def test_mint_by_username_partial_when_golfplus_stats_down(self):
+        # Full stats at mint, partial only as fallback (same as the
+        # Discord path): the card still mints with the handicap.
+        self._fake_member(True)
+        self._fake_golfplus_user(dict(self.GOLF_USER))
+        self._fake_stats(None)
+        r = self._mint_by_username()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["card"]["stats"]["partial"])
+
     # -- reads ---------------------------------------------------------
     def test_get_card_by_serial(self):
         self._seed_profile()
@@ -390,18 +508,78 @@ class CardsApiTestCase(ApiTestCase):
                             headers=self.h("123"))
         self.assertEqual(r.status_code, 404, r.text)
 
-    def test_get_other_players_card_needs_crew(self):
+    def test_get_other_players_card_is_public(self):
+        # Cards are public to any authenticated member (Cayden,
+        # 2026-12-09: long-press a name to see their profile) —
+        # no crew gate on the read itself.
         self._seed_profile("123", "Alumec")
         self._fake_stats(RANKS_PAYLOAD)
         self._mint("123")
         r = self.client.get("/api/players/123/card",
                             headers=self.h("456"))
-        self.assertEqual(r.status_code, 403, r.text)
-        self._crew(True)
-        r = self.client.get("/api/players/123/card",
-                            headers=self.h("456"))
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["card"]["serial"], "GGA-S1-0001")
+        self.assertFalse(r.json()["card"]["stats_hidden"])
+
+    # -- hide my stats (card back only; front always visible) -----
+    def _set_privacy(self, uid="123", hide=True):
+        return self.client.post("/api/players/me/card/privacy",
+                                headers=self.h(uid),
+                                json={"hide_stats": hide})
+
+    def test_card_privacy_requires_card(self):
+        r = self._set_privacy("123", True)
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "card_not_found")
+
+    def test_hidden_stats_omitted_for_others_not_owner_or_crew(self):
+        self._seed_profile("123", "Alumec")
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        r = self._set_privacy("123", True)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["card"]["hide_stats"])
+        # Another player: front visible, back omitted.
+        other = self.client.get("/api/players/123/card",
+                                headers=self.h("456")).json()["card"]
+        self.assertTrue(other["stats_hidden"])
+        self.assertEqual(other["rarity"], "common")
+        self.assertEqual(other["stats"]["pro_handicap_display"],
+                         "+4.687")
+        self.assertEqual(other["stats"]["strokes_gained"], 8.26)
+        for key in ("strokes_gained_tee", "strokes_gained_approach",
+                    "strokes_gained_greenside", "strokes_gained_putting",
+                    "strokes_gained_rank", "best_round",
+                    "longest_drive", "longest_hole_out",
+                    "fairways_hit_pct", "greens_in_reg_pct", "birdies",
+                    "eagles", "albatrosses", "condors", "hole_in_ones"):
+            self.assertIsNone(other["stats"][key], key)
+        # Same serial lookup hides the back the same way.
+        by_serial = self.client.get("/api/cards/GGA-S1-0001",
+                                    headers=self.h("456")).json()["card"]
+        self.assertTrue(by_serial["stats_hidden"])
+        self.assertIsNone(by_serial["stats"]["best_round"])
+        # Owner still sees everything.
+        mine = self.client.get("/api/players/123/card",
+                               headers=self.h("123")).json()["card"]
+        self.assertFalse(mine["stats_hidden"])
+        self.assertEqual(mine["stats"]["best_round"],
+                         {"score": 57, "course": "Wolf Creek"})
+        # Crew sees everything too.
+        self._crew(True)
+        crew = self.client.get("/api/players/123/card",
+                               headers=self.h("456")).json()["card"]
+        self.assertFalse(crew["stats_hidden"])
+        self.assertEqual(crew["stats"]["best_round"],
+                         {"score": 57, "course": "Wolf Creek"})
+        # Unhiding restores the back for everyone.
+        self.assertEqual(self._set_privacy("123", False).status_code,
+                         200)
+        shown = self.client.get("/api/players/123/card",
+                                headers=self.h("456")).json()["card"]
+        self.assertFalse(shown["stats_hidden"])
+        self.assertEqual(shown["stats"]["best_round"],
+                         {"score": 57, "course": "Wolf Creek"})
 
     # -- rarity refresh -------------------------------------------------
     def test_refresh_rarity_crew_only_and_upgrades(self):

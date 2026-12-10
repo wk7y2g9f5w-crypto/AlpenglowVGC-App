@@ -6,6 +6,7 @@ import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../widgets/common.dart';
 import '../widgets/course_art.dart';
+import '../widgets/player_name.dart';
 import '../widgets/season_standings_view.dart';
 import 'profile_screen.dart';
 import 'tee_time_detail_screen.dart';
@@ -1489,9 +1490,27 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
                         color: i == 0 ? Colors.white : Colors.black87,
                         fontWeight: FontWeight.bold)),
               ),
-              title: Text(
-                  '${e.name}${e.onCourse ? ' ⛳' : ''}${e.isPending ? ' ⏳' : ''}',
-                  style: const TextStyle(fontWeight: FontWeight.w600)),
+              title: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: PlayerName(
+                      api: _api,
+                      discordId: e.discordId ?? '',
+                      displayName: e.name,
+                      style:
+                          const TextStyle(fontWeight: FontWeight.w600),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (e.onCourse || e.isPending)
+                    Text(
+                      '${e.onCourse ? ' ⛳' : ''}${e.isPending ? ' ⏳' : ''}',
+                      style:
+                          const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                ],
+              ),
               subtitle: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
@@ -1582,12 +1601,17 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
                                       mainAxisAlignment:
                                           MainAxisAlignment.spaceBetween,
                                       children: [
-                                        Text(
-                                            (m['display_name'] ?? '?')
-                                                .toString(),
-                                            style: const TextStyle(
-                                                color: Colors.grey,
-                                                fontSize: 12)),
+                                        PlayerName(
+                                          api: _api,
+                                          discordId: (m['discord_id'] ?? '')
+                                              .toString(),
+                                          displayName:
+                                              (m['display_name'] ?? '?')
+                                                  .toString(),
+                                          style: const TextStyle(
+                                              color: Colors.grey,
+                                              fontSize: 12),
+                                        ),
                                         Text(
                                             (m['total'] as num?)
                                                     ?.toString() ??
@@ -1719,8 +1743,10 @@ class _PlayersTabState extends State<_PlayersTab> {
               : Colors.grey.shade600,
         ),
       ),
-      title: Text(
-        p.golfplusHandle,
+      title: PlayerName(
+        api: _api,
+        discordId: p.discordId,
+        displayName: p.golfplusHandle,
         style: const TextStyle(fontWeight: FontWeight.w600),
       ),
       trailing: p.registered

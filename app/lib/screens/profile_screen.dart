@@ -54,6 +54,13 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// True while a card photo is being picked or uploaded.
   bool _photoBusy = false;
 
+  /// Golf+ username typed in the app for the in-app mint path
+  /// (Cayden, 2026-12-09): being in the Discord server plus a Golf+
+  /// username is enough for a card — Discord verification is not
+  /// required.
+  final _usernameCtrl = TextEditingController();
+  bool _mintBusy = false;
+
   ApiClient get _api => ApiClient(
       baseUrl: widget.settings.baseUrl, token: widget.auth.token ?? '');
 
@@ -68,6 +75,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   void dispose() {
     _tzCtrl.dispose();
     _handleCtrl.dispose();
+    _usernameCtrl.dispose();
     super.dispose();
   }
 
@@ -135,6 +143,38 @@ class _ProfileScreenState extends State<ProfileScreen> {
         _card = null;
         _cardState = _CardState.error;
       });
+    }
+  }
+
+  /// In-app mint: the player types their Golf+ username and gets
+  /// their card without verifying in Discord (Cayden, 2026-12-09).
+  /// The server checks guild membership, the exact Golf+ match, and
+  /// that the username isn't linked to another Discord account.
+  Future<void> _mintByUsername() async {
+    final username = _usernameCtrl.text.trim();
+    if (username.isEmpty) {
+      showSnack(context, 'Enter your Golf+ username first.',
+          error: true);
+      return;
+    }
+    if (_mintBusy) return;
+    setState(() => _mintBusy = true);
+    try {
+      final card = await _api.mintByUsername(username);
+      if (!mounted) return;
+      setState(() {
+        _card = card;
+        _cardState = _CardState.ready;
+      });
+      showSnack(context, 'Your trading card is ready.');
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
+    } catch (e) {
+      if (mounted) {
+        showSnack(context, 'Couldn\'t mint your card: $e', error: true);
+      }
+    } finally {
+      if (mounted) setState(() => _mintBusy = false);
     }
   }
 
@@ -209,13 +249,65 @@ class _ProfileScreenState extends State<ProfileScreen> {
           ],
         );
       case _CardState.noGateProfile:
-        return const Card(
+        // Two ways to get a card (Cayden, 2026-12-09): type your
+        // Golf+ username here, or verify in Discord. Either one is
+        // enough — the only other requirement is being in the server.
+        return Card(
           margin: EdgeInsets.zero,
-          child: ListTile(
-            leading: Icon(Icons.style_outlined),
-            title: Text('No trading card yet'),
-            subtitle: Text(
-                'Verify your Golf+ account in Discord to get your card.'),
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.style_outlined),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text('No trading card yet',
+                          style: TextStyle(fontWeight: FontWeight.bold)),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Enter your Golf+ username exactly as it appears '
+                  'in-game — as long as you\'re in the Alpenglow '
+                  'Discord server, that\'s all you need for a card.',
+                  style: TextStyle(color: Colors.grey),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _usernameCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Golf+ username',
+                    hintText: 'Exactly as it appears in-game',
+                    border: OutlineInputBorder(),
+                  ),
+                  textCapitalization: TextCapitalization.none,
+                  autocorrect: false,
+                  onSubmitted: (_) => _mintByUsername(),
+                ),
+                const SizedBox(height: 8),
+                FilledButton.icon(
+                  onPressed: _mintBusy ? null : _mintByUsername,
+                  icon: _mintBusy
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child:
+                              CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.style_outlined, size: 18),
+                  label: const Text('Get my card'),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Or verify your Golf+ account in Discord — either '
+                  'way works.',
+                  style: TextStyle(color: Colors.grey),
+                ),
+              ],
+            ),
           ),
         );
       case _CardState.error:

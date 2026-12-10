@@ -68,9 +68,13 @@ That copies the portrait into app/assets/avatars/, registers the
 id, moves the stash file to used/, records the player in
 registry.json, and — when --db points at a DB holding the card —
 writes the stash feature set onto the card's avatar_features_json
-so the stored look matches the portrait. With no --db (or no card
-in it) the assignment still stands; the portrait is what the app
-shows. --dry-run prints the pick and changes nothing.
+so the stored look matches the portrait. With --db it also checks
+the stash_avatar_claims table first (refusing an id already claimed
+there, e.g. by mint auto-assign) and records the claim, since the
+DB — not registry.json — is the live source of truth for who holds
+what. With no --db (or no card in it) the assignment still stands;
+the portrait is what the app shows. --dry-run prints the pick and
+changes nothing.
 
 Rules the prompt enforces (do not soften these):
 - Head is ALWAYS a dimpled golf-ball head, Josh style: chunky,
@@ -357,6 +361,90 @@ async def _write_card_features(db_path, discord_id, features):
     return False
 
 
+async def _stash_claim_owner(db_path, stash_id):
+    """Discord id holding a stash claim in the DB, or None.
+
+    The claims table (db.stash_avatar_claims) is the live source of
+    truth — registry.json only knows about manual assignments, so a
+    stash id auto-assigned at mint would still read "available"
+    there. Returns None when the DB is missing or has no claim.
+    """
+    if not os.path.exists(db_path):
+        return None
+    try:
+        import aiosqlite
+    except Exception as exc:
+        print(f"NOTE: could not open DB ({exc}) — stash claim not "
+              f"checked.")
+        return None
+    try:
+        async with aiosqlite.connect(db_path) as conn:
+            cur = await conn.execute(
+                "SELECT discord_id FROM stash_avatar_claims "
+                "WHERE stash_id = ?", (stash_id,))
+            row = await cur.fetchone()
+            return row[0] if row else None
+    except Exception as exc:
+        print(f"NOTE: could not check stash claim ({exc}).")
+        return None
+
+
+async def _record_stash_claim(db_path, discord_id, stash_id):
+    """Record a manual stash assignment in the DB claims table.
+
+    Best-effort (same pattern as _write_card_features): the guild is
+    the one holding the player's card, Alpenglow first; with no card
+    in either guild the claim is recorded guild-less. Returns True
+    when recorded.
+    """
+    if not os.path.exists(db_path):
+        print(f"NOTE: no DB at {db_path} — stash claim not recorded.")
+        return False
+    try:
+        import aiosqlite
+        from src import gate_config as gc
+    except Exception as exc:
+        print(f"NOTE: could not open DB ({exc}) — stash claim not "
+              f"recorded.")
+        return False
+    try:
+        async with aiosqlite.connect(db_path) as conn:
+            guild_id = None
+            for gid in (gc.ALPENGLOW_GUILD_ID, gc.GGA_GUILD_ID):
+                cur = await conn.execute(
+                    "SELECT 1 FROM player_cards WHERE guild_id = ? "
+                    "AND discord_id = ?", (gid, discord_id))
+                if await cur.fetchone():
+                    guild_id = gid
+                    break
+            await conn.execute(
+                "INSERT INTO stash_avatar_claims"
+                " (stash_id, guild_id, discord_id, claimed_at)"
+                " VALUES (?,?,?,?)",
+                (stash_id, guild_id, discord_id,
+                 datetime.datetime.now(datetime.timezone.utc).isoformat()))
+            await conn.commit()
+            print(f"Stash claim recorded in the DB (guild {guild_id}).")
+            return True
+    except Exception as exc:
+        print(f"NOTE: could not record stash claim ({exc}).")
+        return False
+
+
+async def _pick_first_free_stash(registry, db_path, discord_id):
+    """First stash id available in the registry AND unclaimed in the
+    DB (auto-assign at mint never touches registry.json, so a
+    registry-'available' id may already belong to someone)."""
+    avatars = registry.get("avatars", {})
+    for sid in sorted(avatars):
+        if avatars[sid].get("status") != "available":
+            continue
+        owner = await _stash_claim_owner(db_path, sid)
+        if owner is None or owner == discord_id:
+            return sid, avatars[sid]
+    raise ValueError("stash is empty — no available avatars left")
+
+
 def _assign_stash(discord_id, args):
     """Assign the next available stash avatar to a player.
 
@@ -366,10 +454,31 @@ def _assign_stash(discord_id, args):
     """
     try:
         registry = _load_stash_registry(args.stash_dir)
-        sid, entry = _pick_stash_avatar(registry, args.stash_pick)
     except (OSError, ValueError) as exc:
         print(f"Cannot assign a stash avatar: {exc}")
         return 2
+    if args.stash_pick:
+        try:
+            sid, entry = _pick_stash_avatar(registry, args.stash_pick)
+        except (OSError, ValueError) as exc:
+            print(f"Cannot assign a stash avatar: {exc}")
+            return 2
+        # The DB claims table is the live source of truth (stash ids
+        # are also auto-assigned at mint, which never touches
+        # registry.json): refuse an id the DB holds for someone else.
+        if os.path.exists(args.db):
+            owner = asyncio.run(_stash_claim_owner(args.db, sid))
+            if owner is not None and owner != discord_id:
+                print(f"Cannot assign a stash avatar: {sid} is already "
+                      f"claimed in the DB by {owner} — pick another one.")
+                return 2
+    else:
+        try:
+            sid, entry = asyncio.run(_pick_first_free_stash(
+                registry, args.db, discord_id))
+        except ValueError as exc:
+            print(f"Cannot assign a stash avatar: {exc}")
+            return 2
     src = os.path.join(args.stash_dir, "available", entry["file"])
     size = _validate_portrait(src)
     dest = os.path.join(args.assets_dir, f"{discord_id}.webp")
@@ -398,6 +507,7 @@ def _assign_stash(discord_id, args):
     print(f"Moved {entry['file']} to used/; registry updated.")
     asyncio.run(_write_card_features(
         args.db, discord_id, entry["features"]))
+    asyncio.run(_record_stash_claim(args.db, discord_id, sid))
     print("Next: flutter analyze + flutter test, then push.")
     return 0
 

@@ -7,6 +7,7 @@ import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../widgets/common.dart';
 import '../widgets/course_art.dart';
+import '../widgets/player_name.dart';
 import 'score_entry_screen.dart';
 import 'verify_scorecards_screen.dart';
 
@@ -761,8 +762,12 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
               ...tt.players.map((p) => ListTile(
                     contentPadding: EdgeInsets.zero,
                     leading: const Icon(Icons.person),
-                    title: Text(
-                        golferDisplayName(p.displayName, p.golfplusHandle)),
+                    title: PlayerName(
+                      api: _api,
+                      discordId: p.discordId,
+                      displayName: golferDisplayName(
+                          p.displayName, p.golfplusHandle),
+                    ),
                     subtitle: (p.teamName != null &&
                             p.teamName!.isNotEmpty)
                         ? Text('Team: ${p.teamName}',

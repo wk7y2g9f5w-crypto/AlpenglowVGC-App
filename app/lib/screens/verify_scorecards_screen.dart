@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
+import '../widgets/player_name.dart';
 
 /// Admin review screen for verifying scorecards in a tee time.
 /// Shows all players' cards; verify individually or all at once.
@@ -196,9 +197,13 @@ class _VerifyScorecardsScreenState extends State<VerifyScorecardsScreen> {
                                   ? name[0].toUpperCase()
                                   : '?'),
                             ),
-                            title: Text(name,
-                                style: const TextStyle(
-                                    fontWeight: FontWeight.w600)),
+                            title: PlayerName(
+                              api: _api,
+                              discordId: e.player.discordId,
+                              displayName: name,
+                              style: const TextStyle(
+                                  fontWeight: FontWeight.w600),
+                            ),
                             subtitle: card == null
                                 ? const Text('No scorecard submitted',
                                     style: TextStyle(

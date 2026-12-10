@@ -266,6 +266,66 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
             sorted(r.name for r in ix.user.roles),
             ["Accessible", "Teams"])
 
+    async def test_mint_pulls_full_stats(self):
+        # Full Golf+ stats at mint (Cayden, 2026-12-09): HASKE23's
+        # card minted partial because the gate skipped the Golf+ call.
+        ix = self._interaction()
+        full = cards.parse_pro_stats({
+            "handicap": -5.9, "strokesGained": 8.26,
+            "strokesGainedOffTheTee": 0.4,
+            "strokesGainedApproachTheGreen": 2.69,
+            "strokesGainedAroundTheGreen": 0.29,
+            "strokesGainedPutting": 4.89, "bestRoundScore": 57,
+            "bestRoundCourse": "wolf creek",
+            "numBirdies": 3496, "numEagles": 280,
+            "numAlbatrosses": 3, "numCondors": 0, "numHoleInOnes": 6,
+            "numFairwaysHit": 4843, "numHolesWithFairwaysPlayed": 12824,
+            "numGreensInRegulation": 9994, "numHolesPlayed": 17066,
+        })
+
+        async def _verify(session, name):
+            return ok_verification()
+
+        async def _stats(session, user_id):
+            return full
+
+        with patch.object(golfplus, "verify_username",
+                          side_effect=_verify), \
+                patch.object(golfplus, "fetch_pro_stats",
+                             side_effect=_stats):
+            await gate.handle_verification(
+                ix, "Alumec", "A friend", "34", "America/Denver", "")
+        card = await db.get_player_card(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
+        self.assertIsNotNone(card)
+        self.assertFalse(card["stats"]["partial"])
+        self.assertEqual(card["stats"]["strokes_gained"], 8.26)
+        self.assertEqual(card["stats"]["best_round"],
+                         {"score": 57, "course": "Wolf Creek"})
+
+    async def test_mint_partial_when_golfplus_unreachable(self):
+        # Minting must never fail verification: when the full-stats
+        # fetch fails, the card still mints with the handicap only.
+        ix = self._interaction()
+
+        async def _verify(session, name):
+            return ok_verification()
+
+        async def _stats(session, user_id):
+            return None
+
+        with patch.object(golfplus, "verify_username",
+                          side_effect=_verify), \
+                patch.object(golfplus, "fetch_pro_stats",
+                             side_effect=_stats):
+            await gate.handle_verification(
+                ix, "Alumec", "A friend", "34", "America/Denver", "")
+        card = await db.get_player_card(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
+        self.assertIsNotNone(card)
+        self.assertTrue(card["stats"]["partial"])
+        self.assertEqual(card["stats"]["pro_handicap_display"], "+5.9")
+
     async def test_typed_timezone_is_resolved(self):
         ix = self._interaction()
 

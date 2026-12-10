@@ -1838,15 +1838,13 @@ async def fetch_golfplus_pro_stats(user_id: int) -> dict | None:
         return None
 
 
-async def fetch_golfplus_profile_image_url(golf_username: str
-                                           ) -> str | None:
-    """profileImageUrl for a Golf+ username, or None.
+async def fetch_golfplus_user(golf_username: str) -> dict | None:
+    """Exact-matched Golf+ user row for a username, or None.
 
     Same search endpoint the gate uses; exact-match only. None when
-    Golf+ is unreachable, the name has no exact match, or the player
-    has no profile image. The URL is signed/expiring (Oculus CDN) —
-    the caller downloads + stores a copy, never hotlinks it. Single
-    function so unit tests can monkeypatch it.
+    Golf+ is unreachable, the name has no exact match, or more than
+    one player shares it. Single function so unit tests can
+    monkeypatch it.
     """
     clean = (golf_username or "").strip()
     if not clean:
@@ -1872,7 +1870,23 @@ async def fetch_golfplus_profile_image_url(golf_username: str
                and str(u.get("username", "")).lower() == needle]
     if len(matches) != 1:
         return None
-    url = matches[0].get("profileImageUrl")
+    return matches[0]
+
+
+async def fetch_golfplus_profile_image_url(golf_username: str
+                                           ) -> str | None:
+    """profileImageUrl for a Golf+ username, or None.
+
+    Same search endpoint the gate uses; exact-match only. None when
+    Golf+ is unreachable, the name has no exact match, or the player
+    has no profile image. The URL is signed/expiring (Oculus CDN) —
+    the caller downloads + stores a copy, never hotlinks it. Single
+    function so unit tests can monkeypatch it.
+    """
+    user = await fetch_golfplus_user(golf_username)
+    if user is None:
+        return None
+    url = user.get("profileImageUrl")
     return url if isinstance(url, str) and url.strip() else None
 
 
@@ -1915,6 +1929,49 @@ async def _refresh_card_rarities(guild_id, discord_ids) -> None:
             DB_PATH, guild_id, discord_ids)
     except Exception:
         pass
+
+
+async def fetch_guild_member(discord_id: str) -> bool | None:
+    """Is this Discord user a member of the Alpenglow guild?
+
+    Bot-token lookup GET /guilds/{guild_id}/members/{discord_id} —
+    the same mechanism _fetch_guild_standing uses. True = member,
+    False = Discord answered 404 (not a member; local accounts are
+    never members), None = the check could not be performed (no bot
+    token configured, network/Discord failure). Single function so
+    unit tests can monkeypatch it.
+    """
+    if str(discord_id).startswith(LOCAL_KEY_PREFIX):
+        return False
+    headers = _discord_headers()
+    guild_id = _discord_guild_id()
+    if headers is None or not guild_id:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                f"https://discord.com/api/v10/guilds/{guild_id}"
+                f"/members/{discord_id}",
+                headers=headers,
+            )
+    except (httpx.HTTPError, httpx.InvalidURL):
+        return None
+    if resp.status_code == 200:
+        return True
+    if resp.status_code == 404:
+        return False
+    return None
+
+
+def _tours_for_handicap(handicap) -> list[str]:
+    """Tours for a Pro handicap — the gate's rule (bot/src/
+    gate_config.py tours_for_handicap: 5 or better, stored <= 5,
+    gets both tours; anything else, or no handicap on file, gets
+    Accessible only). Inlined here because the API imports src from
+    the golf-tournament-bot copy, which has no gate_config module."""
+    if handicap is not None and handicap <= 5:
+        return ["protour", "ggaccessible"]
+    return ["ggaccessible"]
 
 
 # --------------------------------------------------------------------------
@@ -6768,7 +6825,12 @@ class FeaturedRoundUpdate(BaseModel):
 
 @app.get("/api/players/me/card")
 async def get_my_card(user: CurrentUser) -> dict:
-    """The caller's card. 404 when none — GET never auto-mints."""
+    """The caller's card. 404 when none — GET never auto-mints.
+
+    A card minted before stash auto-assign claims its stash avatar
+    lazily here (idempotent; a read that assigns is intended): the
+    owner opening Profile is how a placeholder card picks up its
+    portrait. A placed portrait never gets a claim."""
     card = await db.get_player_card(DB_PATH, GUILD_ID, user["discord_id"])
     if card is None:
         raise HTTPException(
@@ -6776,7 +6838,13 @@ async def get_my_card(user: CurrentUser) -> dict:
             detail={"code": "card_not_found",
                     "message": "No trading card yet — mint one first."},
         )
-    return {"card": card}
+    if card.get("avatar_asset") is None:
+        claimed = await db.claim_stash_avatar(
+            DB_PATH, GUILD_ID, user["discord_id"])
+        if claimed is not None:
+            card = await db.get_player_card(
+                DB_PATH, GUILD_ID, user["discord_id"])
+    return {"card": cards.public_card_view(card, True)}
 
 
 @app.post("/api/players/me/card/mint")
@@ -6817,28 +6885,141 @@ async def mint_my_card(user: CurrentUser) -> dict:
     return {"card": card, "created": created}
 
 
+class MintByUsername(BaseModel):
+    golfplus_username: str
+
+
+@app.post("/api/players/me/card/mint-by-username")
+async def mint_my_card_by_username(user: CurrentUser,
+                                   body: MintByUsername) -> dict:
+    """Mint the caller's card from a Golf+ username typed in the app.
+
+    Cayden (2026-12-09): the ONLY requirements for a card are being
+    in the Discord server AND (a Golf+ username in the app OR
+    verifying through Discord) — Discord verification is not
+    required. The username must be an exact Golf+ match, must not
+    already belong to another Discord account, and the caller must be
+    a guild member (bot-token member lookup). The gate profile is
+    saved from the in-app input (the table has no source field), so
+    later mint/refresh calls work exactly as if the player had
+    verified in Discord — including the full-stats fetch at mint.
+    """
+    pid = user["discord_id"]
+    username = (body.golfplus_username or "").strip()
+    if not username or len(username) > 64:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "golfplus_username_invalid",
+                    "message": "Enter your exact Golf+ username."},
+        )
+    member = await fetch_guild_member(pid)
+    if member is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "guild_check_unavailable",
+                    "message": "Could not check Discord membership — "
+                               "try again shortly."},
+        )
+    if not member:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "not_guild_member",
+                    "message": "You need to be a member of the "
+                               "Alpenglow Discord server to get a card."},
+        )
+    golf_user = await fetch_golfplus_user(username)
+    if golf_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "golfplus_user_not_found",
+                    "message": "No Golf+ player has that exact "
+                               "username — check the spelling."},
+        )
+    taken = await db.get_gate_profile_by_golfplus_username(
+        DB_PATH, GUILD_ID, username)
+    if taken is not None and str(taken["discord_id"]) != pid:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "golfplus_username_taken",
+                    "message": "That Golf+ username is already linked "
+                               "to another Discord account."},
+        )
+    try:
+        golf_user_id = int(golf_user.get("userId"))
+    except (TypeError, ValueError):
+        golf_user_id = None
+    if golf_user_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "golfplus_user_not_found",
+                    "message": "No Golf+ player has that exact "
+                               "username — check the spelling."},
+        )
+    payload = await fetch_golfplus_pro_stats(golf_user_id)
+    stats = (cards.parse_pro_stats(payload)
+             if payload is not None else None)
+    handicap = stats["pro_handicap"] if stats is not None else None
+    await db.upsert_player(DB_PATH, pid,
+                           user.get("display_name") or username)
+    await db.set_golfplus_handle(DB_PATH, pid, golf_user["username"])
+    await db.save_gate_profile(
+        DB_PATH, GUILD_ID, pid, golf_user["username"], golf_user_id,
+        handicap, _tours_for_handicap(handicap))
+    existing = await db.get_player_card(DB_PATH, GUILD_ID, pid)
+    if existing is not None:
+        if cards.is_partial(existing.get("stats")) and stats is not None:
+            existing, _ = await db.fill_card_stats(
+                DB_PATH, GUILD_ID, pid, stats)
+        return {"card": existing, "created": False}
+    if stats is None:
+        stats = cards.partial_stats(handicap)
+    card, created = await db.mint_player_card(
+        DB_PATH, GUILD_ID, pid, golf_user["username"], stats=stats)
+    return {"card": card, "created": created}
+
+
 @app.get("/api/players/{discord_id}/card")
 async def get_player_card_route(discord_id: str,
                                 user: CurrentUser) -> dict:
-    """One player's card: the owner, or crew. "me" maps to the caller."""
+    """One player's card — public to any authenticated member
+    (Cayden, 2026-12-09: long-press a name anywhere to see their
+    profile). "me" maps to the caller. When the owner hid their
+    stats, other players (not crew) see the front only: the
+    back-stats fields are omitted and stats_hidden is true. The
+    owner and crew always see the full card. A crew check that can't
+    be performed fails closed (stats hidden) rather than failing
+    the whole read."""
     target = user["discord_id"] if discord_id == "me" else discord_id
-    if target != user["discord_id"]:
-        crew = await fetch_crew_status(user["discord_id"])
-        if crew is None:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Could not verify crew status — try again shortly.",
-            )
-        if not crew:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={"code": "not_crew"},
-            )
     card = await db.get_player_card(DB_PATH, GUILD_ID, target)
     if card is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "card_not_found"},
+        )
+    sees_stats = True
+    if target != user["discord_id"] and card.get("hide_stats"):
+        crew = await fetch_crew_status(user["discord_id"])
+        sees_stats = bool(crew)
+    return {"card": cards.public_card_view(card, sees_stats)}
+
+
+class CardPrivacyUpdate(BaseModel):
+    hide_stats: bool
+
+
+@app.post("/api/players/me/card/privacy")
+async def set_my_card_privacy(user: CurrentUser,
+                              body: CardPrivacyUpdate) -> dict:
+    """Hide (or show) the BACK of the caller's card from other
+    players. The front — avatar, wins, handicap, rarity, the card
+    itself — is always visible (Cayden, 2026-12-09)."""
+    card = await db.set_card_hide_stats(
+        DB_PATH, GUILD_ID, user["discord_id"], body.hide_stats)
+    if card is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "card_not_found",
+                    "message": "No trading card yet — mint one first."},
         )
     return {"card": card}
 
@@ -6883,14 +7064,21 @@ async def set_card_featured_route(discord_id: str,
 @app.get("/api/cards/{serial}")
 async def get_card_by_serial_route(serial: str,
                                    user: CurrentUser) -> dict:
-    """Look a card up by serial (e.g. GGA-S1-0001)."""
+    """Look a card up by serial (e.g. GGA-S1-0001). Same hide-my-stats
+    rule as the per-player route: a hidden back stays hidden from
+    other players (not crew)."""
     card = await db.get_card_by_serial(DB_PATH, serial)
     if card is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "card_not_found"},
         )
-    return {"card": card}
+    sees_stats = True
+    if (card.get("discord_id") != user["discord_id"]
+            and card.get("hide_stats")):
+        crew = await fetch_crew_status(user["discord_id"])
+        sees_stats = bool(crew)
+    return {"card": cards.public_card_view(card, sees_stats)}
 
 
 # Card photos (Cayden, 2026-12-09): an optional photo a player takes

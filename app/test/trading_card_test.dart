@@ -65,7 +65,7 @@ Map<String, dynamic> _alumecCardJson() => {
     };
 
 Future<void> _pumpCard(WidgetTester tester, TradingCard card,
-    {double width = 360, Key? key}) async {
+    {double width = 360, Key? key, bool statsHidden = false}) async {
   await tester.pumpWidget(
     MaterialApp(
       home: Scaffold(
@@ -75,7 +75,8 @@ Future<void> _pumpCard(WidgetTester tester, TradingCard card,
           child: Center(
             child: SizedBox(
                 width: width,
-                child: TradingCardWidget(key: key, card: card)),
+                child: TradingCardWidget(
+                    key: key, card: card, statsHidden: statsHidden)),
           ),
         ),
       ),
@@ -213,6 +214,23 @@ void main() {
     expect(find.text('AL'), findsNothing);
   });
 
+  testWidgets('hidden stats show a message on the back, front stays visible',
+      (WidgetTester tester) async {
+    // Hide-my-stats (Cayden, 2026-12-09): the back hides, the front
+    // — avatar, wins, handicap, rarity — is always visible.
+    final card = TradingCard.fromJson(_alumecCardJson());
+    await _pumpCard(tester, card, statsHidden: true);
+
+    expect(find.text('ALUMEC'), findsNWidgets(2));
+    expect(find.text('+4.687'), findsOneWidget);
+    expect(find.text('RARE'), findsOneWidget);
+    await tester.tap(find.byType(TradingCardWidget));
+    await _tick(tester, 40);
+    expect(find.text('Stats hidden by this player'), findsOneWidget);
+    expect(find.text('PERSONAL BESTS'), findsNothing);
+    expect(find.text('SCORING TOTALS'), findsNothing);
+  });
+
   testWidgets('placeholder only when the card has no avatar asset',
       (WidgetTester tester) async {
     final card = TradingCard.fromJson(_alumecCardJson());
@@ -321,5 +339,44 @@ void main() {
       'avatar_source': '  ',
     });
     expect(blank.avatarSource, isNull);
+  });
+
+  test('stash avatar asset and hide-stats flags parse', () {
+    // Stash auto-assign (Cayden, 2026-12-09): the avatar asset is a
+    // stash path, parsed like any placed portrait.
+    final stash = TradingCard.fromJson({
+      'golfplus_username': 'Bob',
+      'discord_id': '999',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0009',
+      'rarity': 'common',
+      'avatar_asset': 'assets/avatars/stash/stash-07.webp',
+    });
+    expect(stash.avatarAsset, 'assets/avatars/stash/stash-07.webp');
+
+    // Hide-my-stats (Cayden, 2026-12-09): hide_stats is the owner's
+    // own flag; stats_hidden marks a response with the back omitted.
+    final hidden = TradingCard.fromJson({
+      'golfplus_username': 'Bob',
+      'discord_id': '999',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0009',
+      'rarity': 'common',
+      'hide_stats': true,
+      'stats_hidden': true,
+    });
+    expect(hidden.hideStats, isTrue);
+    expect(hidden.statsHidden, isTrue);
+
+    // Defaults: visible, never a crash on older payloads.
+    final plain = TradingCard.fromJson({
+      'golfplus_username': 'Bob',
+      'discord_id': '999',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0010',
+      'rarity': 'common',
+    });
+    expect(plain.hideStats, isFalse);
+    expect(plain.statsHidden, isFalse);
   });
 }

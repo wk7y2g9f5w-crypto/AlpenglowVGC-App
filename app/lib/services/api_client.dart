@@ -62,6 +62,14 @@ String friendlyApiMessage(ApiException e) {
       return e.message;
     case 'active_season_exists':
       return 'A season is already active — end it before starting a new one.';
+    case 'not_guild_member':
+      return 'You need to be a member of the Alpenglow Discord server to get a card.';
+    case 'golfplus_user_not_found':
+      return 'No Golf+ player has that exact username — check the spelling.';
+    case 'golfplus_username_taken':
+      return 'That Golf+ username is already linked to another Discord account.';
+    case 'guild_check_unavailable':
+      return 'Couldn\'t check Discord membership — try again shortly.';
     default:
       return e.message;
   }
@@ -709,6 +717,23 @@ class ApiClient {
     return TradingCard.fromJson(card);
   }
 
+  /// Mint the caller's card from a Golf+ username typed in the app
+  /// (POST /api/players/me/card/mint-by-username). Cayden
+  /// (2026-12-09): being in the Discord server plus a Golf+ username
+  /// is enough for a card — Discord verification is not required.
+  /// Throws ApiException with code "not_guild_member" (not in the
+  /// server), "golfplus_user_not_found" (no exact Golf+ match) or
+  /// "golfplus_username_taken" (linked to another Discord account).
+  Future<TradingCard> mintByUsername(String golfplusUsername) async {
+    final body = await _post('/api/players/me/card/mint-by-username',
+        {'golfplus_username': golfplusUsername});
+    final card = (body as Map<String, dynamic>?)?['card'];
+    if (card is! Map<String, dynamic>) {
+      throw ApiException('Card mint returned no card', statusCode: 200);
+    }
+    return TradingCard.fromJson(card);
+  }
+
   /// Upload the caller's card photo (POST /api/players/me/card/photo).
   ///
   /// Opt-in only: the photo is a likeness reference for generating
@@ -757,6 +782,39 @@ class ApiClient {
   /// that is what is on file — an uploaded photo is left untouched.
   Future<void> removeGolfplusAvatar() async {
     await _delete('/api/players/me/card/golfplus-avatar');
+  }
+
+  /// Another player's trading card (GET
+  /// /api/players/{discord_id}/card). Public to any authenticated
+  /// member (Cayden, 2026-12-09) — long-press a name anywhere to
+  /// see their profile. Returns null on 404 (no card yet). When
+  /// the owner hid their stats, the back-stats fields come back
+  /// null and `statsHidden` is true; the front is always present.
+  Future<TradingCard?> getPlayerCard(String discordId) async {
+    try {
+      final body = await _get('/api/players/$discordId/card');
+      final card = (body as Map<String, dynamic>?)?['card'];
+      if (card is! Map<String, dynamic>) return null;
+      return TradingCard.fromJson(card);
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) return null;
+      rethrow;
+    }
+  }
+
+  /// Hide (or show) the BACK of the caller's card from other
+  /// players (POST /api/players/me/card/privacy). The front —
+  /// avatar, wins, handicap, rarity, the card itself — is always
+  /// visible (Cayden, 2026-12-09).
+  Future<TradingCard> setCardPrivacy(bool hideStats) async {
+    final body = await _post('/api/players/me/card/privacy',
+        {'hide_stats': hideStats});
+    final card = (body as Map<String, dynamic>?)?['card'];
+    if (card is! Map<String, dynamic>) {
+      throw ApiException('Privacy update returned no card',
+          statusCode: 200);
+    }
+    return TradingCard.fromJson(card);
   }
 
   /// Multipart variant of [_send]: same 401-renew-once behaviour,

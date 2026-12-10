@@ -233,6 +233,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 32),
           const Divider(),
           const SizedBox(height: 8),
+          Text(
+            'Trading card',
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          const SizedBox(height: 4),
+          _CardPrivacyToggle(api: _api),
+          const SizedBox(height: 32),
+          const Divider(),
+          const SizedBox(height: 8),
           ListTile(
             contentPadding: EdgeInsets.zero,
             leading: const Icon(Icons.privacy_tip),
@@ -400,6 +409,79 @@ class _NotificationPrefsState extends State<_NotificationPrefs> {
             onChanged: (v) => _toggle(key, v),
           ),
       ],
+    );
+  }
+}
+
+/// Hide-my-stats toggle for the trading card (Cayden, 2026-12-09):
+/// hides the BACK of your card (the stats) from other players. The
+/// front — avatar, wins, handicap, rarity, the card itself — is
+/// always visible, and you and crew always see the full card. Shown
+/// only when you have a card; there is nothing to hide without one.
+class _CardPrivacyToggle extends StatefulWidget {
+  final ApiClient api;
+
+  const _CardPrivacyToggle({required this.api});
+
+  @override
+  State<_CardPrivacyToggle> createState() => _CardPrivacyToggleState();
+}
+
+class _CardPrivacyToggleState extends State<_CardPrivacyToggle> {
+  bool? _hideStats;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final card = await widget.api.getMyTradingCard();
+      if (mounted && card != null) {
+        setState(() => _hideStats = card.hideStats);
+      }
+    } catch (_) {
+      // No card or unreachable — the toggle stays hidden.
+    }
+  }
+
+  Future<void> _toggle(bool value) async {
+    final previous = _hideStats ?? false;
+    setState(() => _hideStats = value);
+    try {
+      final card = await widget.api.setCardPrivacy(value);
+      if (mounted) {
+        setState(() => _hideStats = card.hideStats);
+        showSnack(
+            context,
+            value
+                ? 'Your card stats are now hidden from other players — '
+                    'the front of your card is still visible to everyone.'
+                : 'Your card stats are now visible to other players.');
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _hideStats = previous);
+        showSnack(context, 'Could not save — try again.');
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hideStats = _hideStats;
+    if (hideStats == null) return const SizedBox.shrink();
+    return SwitchListTile(
+      contentPadding: EdgeInsets.zero,
+      title: const Text('Hide my stats'),
+      subtitle: const Text(
+          'Only you (and crew) can see the back of your trading card. '
+          'Your avatar, wins, handicap, rarity and the card itself '
+          'stay visible to everyone.'),
+      value: hideStats,
+      onChanged: _toggle,
     );
   }
 }

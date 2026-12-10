@@ -281,12 +281,110 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
             "assets/avatars/636300639814549513.webp")
         plain, _ = await db.mint_player_card(
             self.db_path, GUILD, "111", "Alice")
-        self.assertIsNone(plain["avatar_asset"])
+        # No placed portrait -> the next stash avatar (stash-01:
+        # Alumec's mint took no claim).
+        self.assertEqual(
+            plain["avatar_asset"],
+            "assets/avatars/stash/stash-01.webp")
         fetched = await db.get_player_card(
             self.db_path, GUILD, "636300639814549513")
         self.assertEqual(
             fetched["avatar_asset"],
             "assets/avatars/636300639814549513.webp")
+
+    async def test_mint_claims_stash_avatar_in_order(self):
+        # Stash auto-assign (Cayden, 2026-12-09): everyone gets a
+        # random avatar at mint — lowest-numbered unclaimed id first.
+        card1, _ = await db.mint_player_card(
+            self.db_path, GUILD, "111", "Alice")
+        self.assertEqual(card1["avatar_asset"],
+                         "assets/avatars/stash/stash-01.webp")
+        card2, _ = await db.mint_player_card(
+            self.db_path, GUILD, "222", "Bob")
+        self.assertEqual(card2["avatar_asset"],
+                         "assets/avatars/stash/stash-02.webp")
+        self.assertEqual(await db.get_stash_claim(
+            self.db_path, GUILD, "111"), "stash-01")
+        self.assertEqual(await db.get_stash_claim(
+            self.db_path, GUILD, "222"), "stash-02")
+        # Re-minting keeps the same claim — never re-rolled.
+        again, created = await db.mint_player_card(
+            self.db_path, GUILD, "111", "Alice")
+        self.assertFalse(created)
+        self.assertEqual(again["avatar_asset"],
+                         "assets/avatars/stash/stash-01.webp")
+
+    async def test_placed_portrait_never_gets_stash_claim(self):
+        card, _ = await db.mint_player_card(
+            self.db_path, GUILD, "636300639814549513", "Alumec")
+        self.assertEqual(
+            card["avatar_asset"],
+            "assets/avatars/636300639814549513.webp")
+        self.assertIsNone(await db.get_stash_claim(
+            self.db_path, GUILD, "636300639814549513"))
+
+    async def test_empty_stash_mint_still_succeeds(self):
+        # Claim all 45, then mint one more: placeholder, no failure.
+        for i in range(45):
+            sid = await db.claim_stash_avatar(
+                self.db_path, GUILD, f"player-{i}")
+            self.assertIsNotNone(sid)
+        card, created = await db.mint_player_card(
+            self.db_path, GUILD, "999", "Zed")
+        self.assertTrue(created)
+        self.assertIsNone(card["avatar_asset"])
+
+    async def test_record_stash_claim_refuses_taken_id(self):
+        self.assertTrue(await db.record_stash_claim(
+            self.db_path, GUILD, "111", "stash-07"))
+        # Another player can't take stash-07; the same player can
+        # re-record it (idempotent); an unknown id is refused.
+        self.assertFalse(await db.record_stash_claim(
+            self.db_path, GUILD, "222", "stash-07"))
+        self.assertTrue(await db.record_stash_claim(
+            self.db_path, GUILD, "111", "stash-07"))
+        self.assertFalse(await db.record_stash_claim(
+            self.db_path, GUILD, "222", "stash-99"))
+
+    async def test_gate_profile_by_golfplus_username(self):
+        await db.save_gate_profile(
+            self.db_path, GUILD, "111", "Alice", 1, -5.9, ["protour"])
+        got = await db.get_gate_profile_by_golfplus_username(
+            self.db_path, GUILD, "alice")
+        self.assertIsNotNone(got)
+        self.assertEqual(got["discord_id"], "111")
+        self.assertIsNone(
+            await db.get_gate_profile_by_golfplus_username(
+                self.db_path, GUILD, "Bob"))
+
+    async def test_hide_stats_flag_and_public_view(self):
+        # Hide-my-stats (Cayden, 2026-12-09): the back hides, the
+        # front stays visible, and the stored card is untouched.
+        card, _ = await db.mint_player_card(
+            self.db_path, GUILD, "111", "Alice",
+            stats=cards.parse_pro_stats(RANKS_PAYLOAD))
+        self.assertFalse(card["hide_stats"])
+        hidden = await db.set_card_hide_stats(
+            self.db_path, GUILD, "111", True)
+        self.assertTrue(hidden["hide_stats"])
+        view = cards.public_card_view(hidden, False)
+        self.assertTrue(view["stats_hidden"])
+        self.assertEqual(view["stats"]["pro_handicap_display"],
+                         "+4.687")
+        self.assertEqual(view["stats"]["strokes_gained"], 8.26)
+        self.assertIsNone(view["stats"]["best_round"])
+        self.assertIsNone(view["stats"]["birdies"])
+        self.assertIsNone(view["stats"]["strokes_gained_putting"])
+        # The stored card still has the stats (no mutation).
+        stored = await db.get_player_card(self.db_path, GUILD, "111")
+        self.assertEqual(stored["stats"]["best_round"],
+                         {"score": 57, "course": "Wolf Creek"})
+        shown = cards.public_card_view(hidden, True)
+        self.assertFalse(shown["stats_hidden"])
+        self.assertEqual(shown["stats"]["best_round"],
+                         {"score": 57, "course": "Wolf Creek"})
+        self.assertIsNone(await db.set_card_hide_stats(
+            self.db_path, GUILD, "no-such-player", True))
 
     async def test_mint_stores_random_features_stably(self):
         # Random at mint, stored, never re-rolled on a later mint call.

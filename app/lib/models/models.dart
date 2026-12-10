@@ -892,6 +892,18 @@ class LeaderboardEntry {
         .toString();
   }
 
+  /// Discord id for a solo entry, or null for team entries (the
+  /// name is a team name, not a player) and for entries without one
+  /// — long-press profiles only open for real players.
+  String? get discordId {
+    final teamName = (raw['team_name']?.toString() ?? '').trim();
+    if (teamName.isNotEmpty) return null;
+    final id = (raw['discord_id'] ?? raw['player_discord_id'] ?? '')
+        .toString()
+        .trim();
+    return id.isEmpty ? null : id;
+  }
+
   /// Team members for team-format entries (handles), empty otherwise.
   List<String> get teamMembers {
     final members = raw['members'];
@@ -1846,6 +1858,17 @@ class TradingCard {
   /// (`avatar_asset` on the card JSON, see bot/src/cards.py).
   final String? avatarAsset;
 
+  /// Hide-my-stats (Cayden, 2026-12-09): true when the owner hid
+  /// the BACK of their card from other players. The front — avatar,
+  /// wins, handicap, rarity, the card itself — is always visible.
+  /// This is the owner's own flag (only meaningful on your own card).
+  final bool hideStats;
+
+  /// True when THIS response had the back-stats omitted — i.e. you
+  /// are viewing someone else's card and they hid their stats.
+  /// The front is always present; the back shows a hidden message.
+  final bool statsHidden;
+
   const TradingCard({
     this.id,
     required this.guildId,
@@ -1864,6 +1887,8 @@ class TradingCard {
     this.avatarFeatures,
     this.hasCardPhoto = false,
     this.avatarSource,
+    this.hideStats = false,
+    this.statsHidden = false,
   });
 
   factory TradingCard.fromJson(Map<String, dynamic> j) {
@@ -1902,6 +1927,8 @@ class TradingCard {
           (j['avatar_source'] as String?)?.trim().isNotEmpty == true
               ? (j['avatar_source'] as String).trim()
               : null,
+      hideStats: j['hide_stats'] == true,
+      statsHidden: j['stats_hidden'] == true,
     );
   }
 
