@@ -59,6 +59,11 @@ COURSES = [
     "Royal Birkdale",
     "Dynasty",
     "Grass Clippings",
+    # Added 2026-12-10 for the GGA Teams schedule (Cayden).
+    # Names + pars straight from Golf+ (golfplusvr.com Courses data).
+    "Te Arai North",
+    "Alpine",
+    "Bethpage Black",
 ]
 
 
@@ -253,6 +258,15 @@ COURSE_PARS = {
     "Dynasty": [4, 4, 3, 4, 5, 4, 3, 5, 4, 4, 4, 4, 3, 5, 4, 4, 3, 5],
     # Grass Clippings (night golf, Tempe AZ), total par 60.
     "Grass Clippings": [4, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 3, 3, 4, 3, 3, 4],
+
+    # Added 2026-12-10 for the GGA Teams schedule.
+    # Source for all three: Golf+ website Courses data (golfplusvr.com) — Golf+ pars.
+    # Te Arai North (New Zealand), total par 71.
+    "Te Arai North": [4, 3, 4, 4, 4, 4, 4, 5, 3, 4, 5, 3, 4, 5, 3, 4, 3, 5],
+    # Alpine (Golf+ Original, Switzerland), total par 71.
+    "Alpine": [4, 3, 4, 5, 3, 4, 4, 4, 4, 5, 4, 3, 4, 3, 4, 5, 4, 4],
+    # Bethpage Black (Farmingdale NY), total par 70.
+    "Bethpage Black": [4, 4, 3, 5, 4, 4, 4, 3, 4, 4, 4, 4, 5, 3, 4, 4, 3, 4],
 }
 
 
