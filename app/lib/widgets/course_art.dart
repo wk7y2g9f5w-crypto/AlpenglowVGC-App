@@ -40,6 +40,15 @@ const _courseArt = {
   'ozarks-national': 'Ozarks National',
   'royal-birkdale': 'Royal Birkdale',
   'dynasty': 'Dynasty',
+  'pinehurst-no-10': 'Pinehurst No. 10',
+  'fazio-canyon': 'Fazio Canyon',
+  'tobacco-road': 'Tobacco Road',
+  'tpc-river-highlands': 'TPC River Highlands',
+  'bellerive-country-club': 'Bellerive Country Club',
+  'royal-dornoch': 'Royal Dornoch',
+  'te-arai-north': 'Te Arai North',
+  'alpine': 'Alpine',
+  'bethpage-black': 'Bethpage Black',
 };
 
 /// Asset path for a course's background art, or null when the course has
