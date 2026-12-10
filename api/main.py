@@ -7067,29 +7067,16 @@ async def set_my_card_privacy(user: CurrentUser,
     return {"card": card}
 
 
-@app.post("/api/players/{discord_id}/card/refresh-rarity")
-async def refresh_card_rarity_route(discord_id: str,
-                                    user: CrewUser) -> dict:
-    """Crew: recompute one card's rarity from current season points,
-    in place (same serial)."""
-    card = await db.refresh_card_rarity(DB_PATH, GUILD_ID, discord_id)
-    if card is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "card_not_found"},
-        )
-    return {"card": card}
-
-
 @app.post("/api/players/{discord_id}/card/refresh")
 async def refresh_player_card(discord_id: str, user: CrewUser) -> dict:
     """Crew: refresh one member's card in place (same serial) — the
     crew-side twin of the member's own Refresh card (Cayden,
-    2026-12-10): re-pull full Golf+ stats when the snapshot is
-    partial, recompute rarity from current season points, and start
-    a pending portrait generation when eligible (same auto-queue
-    rules as mint). 404 when the player has no gate profile or no
-    card; portrait logic never fails the refresh."""
+    2026-12-10). A minted card is LOCKED: refresh never re-pulls a
+    complete stats snapshot and never recomputes rarity — it only
+    heals a partial (faulty) snapshot and starts a pending portrait
+    generation when eligible (same auto-queue rules as mint). 404
+    when the player has no gate profile or no card; portrait logic
+    never fails the refresh."""
     pid = str(discord_id)
     profile = await db.get_gate_profile(DB_PATH, GUILD_ID, pid)
     if profile is None:
@@ -7112,16 +7099,13 @@ async def refresh_player_card(discord_id: str, user: CrewUser) -> dict:
         if stats is not None:
             existing, _ = await db.fill_card_stats(
                 DB_PATH, GUILD_ID, pid, stats)
-    card = await db.refresh_card_rarity(DB_PATH, GUILD_ID, pid)
-    if card is None:
-        card = existing
     # Portrait steps never fail a refresh (same rule as mint).
     try:
         await _ensure_golfplus_likeness(pid, profile["golf_username"])
         await _trigger_portrait_generation(pid)
     except Exception:
         pass
-    return {"card": card, "created": False}
+    return {"card": existing, "created": False}
 
 
 @app.post("/api/players/{discord_id}/card/featured")

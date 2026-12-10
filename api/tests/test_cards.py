@@ -583,38 +583,19 @@ class CardsApiTestCase(ApiTestCase):
                          {"score": 57, "course": "Wolf Creek"})
 
     # -- rarity refresh -------------------------------------------------
-    def test_refresh_rarity_crew_only_and_upgrades(self):
-        self._seed_profile()
-        self._fake_stats(RANKS_PAYLOAD)
-        self._mint("123")
-        sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
-                                   "123"))
-        run(db.record_season_points(self.db_path, sid, self.t_open,
-                                    [("123", 1, 20)]))
-        r = self.client.post(
-            "/api/players/123/card/refresh-rarity",
-            headers=self.h("456"))
-        self.assertEqual(r.status_code, 403, r.text)
-        self._crew(True)
-        r = self.client.post(
-            "/api/players/123/card/refresh-rarity",
-            headers=self.h("456"))
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json()["card"]["rarity"], "rare")
-        self.assertEqual(r.json()["card"]["serial"], "GGA-S1-0001")
-
     # -- crew refresh ----------------------------------------------------
     def _refresh(self, uid="123", caller="456"):
         return self.client.post(
             f"/api/players/{uid}/card/refresh", headers=self.h(caller))
 
-    def test_crew_refresh_fills_partial_and_recomputes_rarity(self):
+    def test_crew_refresh_fills_partial_but_never_recomputes_rarity(self):
         self._seed_profile()
         self._fake_stats(None)  # Golf+ unreachable at mint time.
         card = self._mint("123").json()["card"]
         self.assertTrue(card["stats"]["partial"])
         self.assertEqual(card["rarity"], "common")
-        # A win lands after mint: rarity should recompute on refresh.
+        # A win lands after mint: rarity must NOT recompute on
+        # refresh — a minted card is locked (Cayden, 2026-12-10).
         sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
                                    "123"))
         run(db.record_season_points(self.db_path, sid, self.t_open,
@@ -628,7 +609,7 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(refreshed["serial"], "GGA-S1-0001")
         self.assertFalse(refreshed["stats"]["partial"])
         self.assertEqual(refreshed["stats"]["strokes_gained"], 8.26)
-        self.assertEqual(refreshed["rarity"], "rare")
+        self.assertEqual(refreshed["rarity"], "common")
 
     def test_crew_refresh_is_idempotent(self):
         self._seed_profile()
