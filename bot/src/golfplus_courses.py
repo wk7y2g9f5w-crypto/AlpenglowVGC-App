@@ -70,10 +70,13 @@ def course_choices(current: str, limit: int = 25) -> list[tuple[str, str]]:
     return [(c, c) for c in matches[:limit]]
 
 
-# Official hole-by-hole pars, researched 2026-09-25 from official /
-# authoritative scorecards (primary source per course in comments),
-# extended 2026-12-08 for the ProTour Season 2 courses.
-# Each entry was verified: 18 holes, pars 3-6, sum == official total par.
+# Hole-by-hole pars. AUTHORITATIVE SOURCE (ruling 2026-12-10, Cayden):
+# Golf+ itself — the pars Golf+ publishes on its own website Courses page
+# (golfplusvr.com Courses chunk). Pars must match Golf+ because scores are
+# entered from Golf+ rounds; the real course's official card is NOT the
+# source when Golf+ differs (e.g. Medinah, TPC Southwind, East Lake,
+# Lofoten Links were all corrected to Golf+ pars 2026-12-10).
+# Each entry was verified: 18 holes, pars 3-6, sum == Golf+ total par.
 # Keys must match COURSES entries exactly. Courses without an entry
 # simply don't auto-fill — pars stay manual.
 COURSE_PARS = {
@@ -105,9 +108,9 @@ COURSE_PARS = {
     # Source: https://en.wikipedia.org/wiki/TPC_Scottsdale (total par 71, Stadium Course championship/Black tees; identical par row on all tee sets)
     "TPC Scottsdale": [4, 4, 5, 3, 4, 4, 3, 4, 4, 4, 4, 3, 5, 4, 5, 3, 4, 4],
 
-    # Source: https://www.pgatour.com/article/news/latest/2026/08/11/fedex-st-jude-championship-tpc-southwind-course-overview-memphis-tennessee (total par 70, PGA Tour championship tees / FedEx St. Jude setup; corroborated by PGA Tour official scorecard PDF and tpc.com)
-    # Ambiguity: some member tee rows play holes 5 and 10 as par 5 (course par 71). Championship-tee par 70 used here per preference for tournament framing.
-    "TPC Southwind": [4, 4, 5, 3, 4, 4, 4, 3, 4, 4, 3, 4, 4, 3, 4, 5, 4, 4],
+    # Source: Golf+ website Courses data (golfplusvr.com, Courses chunk, 2026-12-10) — Golf+ pars, total par 71.
+    # Corrected 2026-12-10: Golf+ plays hole 5 as par 5 (par 71). The PGA Tour championship card is par 70 (hole 5 par 4) — NOT what Golf+ uses.
+    "TPC Southwind": [4, 4, 5, 3, 5, 4, 4, 3, 4, 4, 3, 4, 4, 3, 4, 5, 4, 4],
 
     # Source: https://en.wikipedia.org/wiki/Riviera_Country_Club (total par 71, men's par row covering championship/back tees; corroborated by USGA 2026 U.S. Women's Open fact sheet)
     "The Riviera Country Club": [5, 4, 4, 3, 4, 3, 4, 4, 4, 4, 5, 4, 4, 3, 4, 3, 5, 4],
@@ -116,9 +119,9 @@ COURSE_PARS = {
     # Note: hole 7 is par 4 on the men's championship row (some sites list it as par 5 for forward/ladies' tees, total 74).
     "Kapalua Plantation Course": [4, 3, 4, 4, 5, 4, 4, 3, 5, 4, 3, 4, 4, 4, 5, 4, 4, 5],
 
-    # Source: https://pgatour-uat.pgatour.com/tournaments/2025/tour-championship/R2025060/course-stats (total par 70, TOUR Championship setup)
-    # Par history: par 71 in 2024 (post-restoration), reverted to par 70 for 2025+ (hole 14 back to par 4). The club's own site still shows an older par-72 member card — tournament setup used here.
-    "East Lake Golf Club": [4, 3, 4, 4, 4, 5, 4, 4, 3, 4, 3, 4, 4, 4, 3, 4, 4, 5],
+    # Source: Golf+ website Courses data (golfplusvr.com, Courses chunk, 2026-12-10) — Golf+ pars, total par 71.
+    # Corrected 2026-12-10: Golf+ plays hole 14 as par 5 (par 71). The 2025 TOUR Championship setup is par 70 (hole 14 par 4) — NOT what Golf+ uses.
+    "East Lake Golf Club": [4, 3, 4, 4, 4, 5, 4, 4, 3, 4, 3, 4, 4, 5, 3, 4, 4, 5],
 
     # Source: https://www.pgatour.com/article/news/needtoknow/2023/08/11/five-things-to-know-about-olympia-fields-north-course-bmw-championship-fedexcup-playoffs-chicago (total par 70, North Course championship/BMW Championship tees)
     # Note: some member tee rows list hole 18 as par 4/5 (total 70/71); championship row used here.
@@ -137,12 +140,13 @@ COURSE_PARS = {
     # Note: verified this is Castle Pines Golf Club itself, NOT "The Country Club at Castle Pines" (a different course with different pars).
     "Castle Pines Golf Club": [5, 4, 4, 3, 4, 4, 3, 5, 4, 4, 3, 4, 4, 5, 4, 3, 5, 4],
 
-    # Source: https://www.hole19golf.com/courses/lofoten-links (total par 71; par row identical on all four tee sets; official site lofotenlinks.no states Par 71 but publishes hole detail only as images)
-    # Note: hole-by-hole numbers corroborated by three agreeing scorecard databases (Hole19, allsquaregolf, golftraxx); a garbled golfify.io par column was disregarded.
-    "Lofoten Links": [4, 3, 4, 4, 4, 3, 5, 5, 4, 4, 4, 3, 5, 4, 4, 4, 3, 4],
+    # Source: Golf+ website Courses data (golfplusvr.com, Courses chunk, 2026-12-10) — Golf+ pars, total par 71.
+    # Corrected 2026-12-10: Golf+ holes 5/6/7 are 5/4/3. Third-party scorecard databases had 4/3/5 — wrong for Golf+.
+    "Lofoten Links": [4, 3, 4, 4, 5, 4, 3, 5, 4, 4, 4, 3, 5, 4, 4, 4, 3, 4],
 
-    # Source: Golf+ in-game GPS screenshots (total par 72), verified hole-by-hole 2026-10-08.
-    "Medinah Country Club": [4, 3, 4, 4, 5, 4, 5, 4, 4, 5, 3, 4, 3, 4, 4, 4, 3, 5],
+    # Source: Golf+ website Courses data (golfplusvr.com, Courses chunk, 2026-12-10) — Golf+ pars, total par 72.
+    # Corrected 2026-12-10: Golf+'s Medinah No. 3 pars differ from the real course card on 13 holes (e.g. H1 par 5, H3 par 5, H7 par 3). The real-course card was wrong for Golf+.
+    "Medinah Country Club": [5, 4, 5, 4, 4, 5, 3, 4, 3, 4, 4, 4, 3, 5, 4, 3, 4, 4],
 
     # Source: Golf+ in-game GPS screenshots (total par 72), verified hole-by-hole 2026-10-17 — matches the real-world Hole19 card (Blue tees).
     # Note: the bonus 19th hole ("The Big Rock", par 3) doesn't count toward the course par.
