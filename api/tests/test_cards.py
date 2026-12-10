@@ -603,6 +603,107 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(r.json()["card"]["rarity"], "rare")
         self.assertEqual(r.json()["card"]["serial"], "GGA-S1-0001")
 
+    # -- crew refresh ----------------------------------------------------
+    def _refresh(self, uid="123", caller="456"):
+        return self.client.post(
+            f"/api/players/{uid}/card/refresh", headers=self.h(caller))
+
+    def test_crew_refresh_fills_partial_and_recomputes_rarity(self):
+        self._seed_profile()
+        self._fake_stats(None)  # Golf+ unreachable at mint time.
+        card = self._mint("123").json()["card"]
+        self.assertTrue(card["stats"]["partial"])
+        self.assertEqual(card["rarity"], "common")
+        # A win lands after mint: rarity should recompute on refresh.
+        sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
+                                   "123"))
+        run(db.record_season_points(self.db_path, sid, self.t_open,
+                                    [("123", 1, 20)]))
+        self._fake_stats(RANKS_PAYLOAD)
+        self._crew(True)
+        r = self._refresh("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse(r.json()["created"])
+        refreshed = r.json()["card"]
+        self.assertEqual(refreshed["serial"], "GGA-S1-0001")
+        self.assertFalse(refreshed["stats"]["partial"])
+        self.assertEqual(refreshed["stats"]["strokes_gained"], 8.26)
+        self.assertEqual(refreshed["rarity"], "rare")
+
+    def test_crew_refresh_is_idempotent(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._crew(True)
+        r1 = self._refresh("123")
+        r2 = self._refresh("123")
+        self.assertEqual(r1.status_code, 200, r1.text)
+        self.assertEqual(r2.status_code, 200, r2.text)
+        self.assertEqual(r1.json()["card"]["id"],
+                         r2.json()["card"]["id"])
+        self.assertEqual(r2.json()["card"]["serial"], "GGA-S1-0001")
+
+    def test_crew_refresh_non_crew_403(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        r = self._refresh("123")
+        self.assertEqual(r.status_code, 403, r.text)
+
+    def test_crew_refresh_404_no_card_or_profile(self):
+        self._crew(True)
+        r = self._refresh("999")
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "no_gate_profile")
+        # Gate profile but no card yet: nothing to refresh.
+        self._seed_profile(uid="789", username="NoCard",
+                           golf_user_id=999999)
+        r = self._refresh("789")
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "card_not_found")
+
+    def test_crew_refresh_triggers_pending_portrait(self):
+        # A likeness on file + eligible: refresh starts the
+        # generation (same auto-queue rules as mint) — the scheduler
+        # is captured, not run, so no OpenAI call happens here.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        run(db.save_card_photo(self.db_path, GUILD, "123",
+                               b"fake-png-bytes", "image/png",
+                               source="upload"))
+        scheduled = []
+        orig_schedule = main._schedule_portrait_generation
+
+        def fake_schedule(discord_id, *, force=False):
+            scheduled.append((str(discord_id), force))
+            return True
+
+        main._schedule_portrait_generation = fake_schedule
+        self.addCleanup(setattr, main, "_schedule_portrait_generation",
+                        orig_schedule)
+        self._crew(True)
+        r = self._refresh("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(scheduled, [("123", False)])
+
+    def test_crew_refresh_portrait_failure_never_fails_refresh(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        orig_trigger = main._trigger_portrait_generation
+
+        async def boom(discord_id):
+            raise RuntimeError("portrait exploded")
+
+        main._trigger_portrait_generation = boom
+        self.addCleanup(setattr, main, "_trigger_portrait_generation",
+                        orig_trigger)
+        self._crew(True)
+        r = self._refresh("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["card"]["serial"], "GGA-S1-0001")
+
     # -- featured round --------------------------------------------------
     def test_featured_set_clear_crew_only(self):
         self._seed_profile()

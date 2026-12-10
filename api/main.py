@@ -7081,6 +7081,49 @@ async def refresh_card_rarity_route(discord_id: str,
     return {"card": card}
 
 
+@app.post("/api/players/{discord_id}/card/refresh")
+async def refresh_player_card(discord_id: str, user: CrewUser) -> dict:
+    """Crew: refresh one member's card in place (same serial) — the
+    crew-side twin of the member's own Refresh card (Cayden,
+    2026-12-10): re-pull full Golf+ stats when the snapshot is
+    partial, recompute rarity from current season points, and start
+    a pending portrait generation when eligible (same auto-queue
+    rules as mint). 404 when the player has no gate profile or no
+    card; portrait logic never fails the refresh."""
+    pid = str(discord_id)
+    profile = await db.get_gate_profile(DB_PATH, GUILD_ID, pid)
+    if profile is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "no_gate_profile",
+                    "message": "This player has not verified a Golf+ "
+                               "account."},
+        )
+    existing = await db.get_player_card(DB_PATH, GUILD_ID, pid)
+    if existing is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "card_not_found"},
+        )
+    if cards.is_partial(existing.get("stats")):
+        payload = await fetch_golfplus_pro_stats(profile["golf_user_id"])
+        stats = (cards.parse_pro_stats(payload)
+                 if payload is not None else None)
+        if stats is not None:
+            existing, _ = await db.fill_card_stats(
+                DB_PATH, GUILD_ID, pid, stats)
+    card = await db.refresh_card_rarity(DB_PATH, GUILD_ID, pid)
+    if card is None:
+        card = existing
+    # Portrait steps never fail a refresh (same rule as mint).
+    try:
+        await _ensure_golfplus_likeness(pid, profile["golf_username"])
+        await _trigger_portrait_generation(pid)
+    except Exception:
+        pass
+    return {"card": card, "created": False}
+
+
 @app.post("/api/players/{discord_id}/card/featured")
 async def set_card_featured_route(discord_id: str,
                                   body: FeaturedRoundUpdate,

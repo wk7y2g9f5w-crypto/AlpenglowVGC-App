@@ -142,6 +142,31 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
     }
   }
 
+  /// Crew refresh (Cayden, 2026-12-10): re-pull the member's Golf+
+  /// stats, recompute rarity, and start a pending portrait
+  /// generation — exactly what the member's own Refresh card does.
+  Future<void> _refreshCard() async {
+    setState(() => _actionBusy = true);
+    try {
+      await widget.api.refreshTradingCard(widget.discordId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Card refreshed.')),
+      );
+      await _load();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+            content: Text(e is ApiException
+                ? friendlyApiMessage(e)
+                : 'Could not refresh the card — try again.')),
+      );
+    } finally {
+      if (mounted) setState(() => _actionBusy = false);
+    }
+  }
+
   Future<void> _voidPortrait() async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -229,9 +254,26 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
                 ),
               )
             else ...[
-              const Text('Trading card',
-                  style:
-                      TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+              Row(
+                children: [
+                  const Text('Trading card',
+                      style: TextStyle(
+                          fontSize: 16, fontWeight: FontWeight.bold)),
+                  const Spacer(),
+                  if (_isCrewViewingOther)
+                    IconButton(
+                      icon: _actionBusy
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                  strokeWidth: 2))
+                          : const Icon(Icons.refresh),
+                      tooltip: 'Refresh card',
+                      onPressed: _actionBusy ? null : _refreshCard,
+                    ),
+                ],
+              ),
               const SizedBox(height: 8),
               TradingCardWidget(
                 card: _card!,

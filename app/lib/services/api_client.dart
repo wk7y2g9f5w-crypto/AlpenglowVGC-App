@@ -732,6 +732,22 @@ class ApiClient {
     return TradingCard.fromJson(card);
   }
 
+  /// Crew: refresh one member's card in place (POST
+  /// /api/players/{discordId}/card/refresh) — the crew-side twin of
+  /// the member's own Refresh card (Cayden, 2026-12-10): fills a
+  /// partial stats snapshot, recomputes rarity, and starts a pending
+  /// portrait generation when eligible. Throws ApiException with
+  /// code "card_not_found" when the member has no card yet.
+  Future<TradingCard> refreshTradingCard(String discordId) async {
+    final body = await _post('/api/players/$discordId/card/refresh');
+    final card = (body as Map<String, dynamic>?)?['card'];
+    if (card is! Map<String, dynamic>) {
+      throw ApiException('Card refresh returned no card',
+          statusCode: 200);
+    }
+    return TradingCard.fromJson(card);
+  }
+
   /// Mint the caller's card from a Golf+ username typed in the app
   /// (POST /api/players/me/card/mint-by-username). Cayden
   /// (2026-12-09): being in the Discord server plus a Golf+ username
