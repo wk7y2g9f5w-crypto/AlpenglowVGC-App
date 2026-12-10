@@ -1,0 +1,622 @@
+"""API tests for server-side portrait automation (Cayden, 2026-12-09).
+
+When a player uploads a card photo or sets their Golf+ avatar, the API
+generates their dimpled golf-ball-head portrait in the background
+(OpenAI image edit, likeness as input) and stores it in
+db.generated_portraits; the card JSON gains avatar_url + portrait_status.
+
+- Uses a FRESH temporary SQLite DB (db.init_db) — never the live bot file.
+- Monkeypatches Discord helpers (via ApiTestCase) and the OpenAI call:
+  no network, no Discord calls, no real key. OPENAI_API_KEY is removed
+  from the environment in setUp unless a test sets a fake one.
+- unittest only; run with: python -m pytest tests/ -q
+"""
+import os
+import sys
+import time
+from pathlib import Path
+
+TESTS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(TESTS_DIR))
+
+from test_api import ApiTestCase, run, GUILD  # noqa: E402
+
+import main  # noqa: E402
+from src import cards, db  # noqa: E402
+
+# Trimmed round-stats payload (real shape, Alumec, live 2026-12-09).
+RANKS_PAYLOAD = {
+    "userId": 1341525, "difficulty": "pro", "handicap": -4.687,
+    "numBirdies": 3496, "numEagles": 280, "numAlbatrosses": 3,
+    "numCondors": 0, "numHoleInOnes": 6, "numFairwaysHit": 4843,
+    "numHolesWithFairwaysPlayed": 12824, "numGreensInRegulation": 9994,
+    "numHolesPlayed": 17066, "strokesGained": 8.263,
+    "strokesGainedOffTheTee": 0.396,
+    "strokesGainedApproachTheGreen": 2.69,
+    "strokesGainedAroundTheGreen": 0.287,
+    "strokesGainedPutting": 4.891, "bestRoundScore": 57,
+    "bestRoundCourse": "wolf creek", "longestDriveCourse": "canyons",
+    "longestDriveHole": 17, "longestDriveDistance": 465.75048828125,
+    "longestHoleOutCourse": "wolf creek", "longestHoleOutHole": 1,
+    "longestHoleOutDistance": 206.41037768554696,
+    "strokesGainedRanking": "1257th",
+}
+
+
+class PortraitsApiTestCase(ApiTestCase):
+    """Server-generated trading-card portraits."""
+
+    # 1x1 PNG bytes (also the fake "generated portrait").
+    PHOTO_PNG = bytes.fromhex(
+        "89504e470d0a1a0a0000000d494844520000000100000001080200"
+        "0000907753de0000000c4944415478da6360000000020001e221"
+        "bc330000000049454e44ae426082")
+
+    def setUp(self):
+        super().setUp()
+        # No real key anywhere near these tests (this VM has none).
+        self._orig_key = os.environ.pop("OPENAI_API_KEY", None)
+        self.addCleanup(self._restore_key)
+        # By default the background scheduler is captured, not run:
+        # tests assert scheduling happened, then drive the worker
+        # directly so nothing depends on event-loop timing.
+        self.scheduled = []
+        self._orig_schedule = main._schedule_portrait_generation
+
+        def fake_schedule(discord_id, *, force=False):
+            self.scheduled.append((str(discord_id), force))
+            return True
+
+        main._schedule_portrait_generation = fake_schedule
+        self.addCleanup(setattr, main, "_schedule_portrait_generation",
+                        self._orig_schedule)
+        self.generate_calls = []
+
+    def _restore_key(self):
+        if self._orig_key is None:
+            os.environ.pop("OPENAI_API_KEY", None)
+        else:
+            os.environ["OPENAI_API_KEY"] = self._orig_key
+
+    def _restore_real_scheduler(self):
+        main._schedule_portrait_generation = self._orig_schedule
+
+    def _set_fake_key(self, value="sk-test-fake"):
+        os.environ["OPENAI_API_KEY"] = value
+        self.addCleanup(os.environ.pop, "OPENAI_API_KEY", None)
+
+    def _fake_generate(self, image=None, error=None):
+        orig = main.generate_portrait_image
+
+        async def fake(likeness, content_type, prompt, *,
+                       api_key=None, model=None):
+            self.generate_calls.append({
+                "likeness": likeness, "content_type": content_type,
+                "prompt": prompt, "api_key": api_key, "model": model})
+            if error is not None:
+                raise error
+            return (image if image is not None else self.PHOTO_PNG,
+                    "image/png")
+
+        main.generate_portrait_image = fake
+        self.addCleanup(setattr, main, "generate_portrait_image", orig)
+
+    def _seed_profile(self, uid="123", username="Alumec",
+                      golf_user_id=1341525, handicap=-5.9):
+        run(db.save_gate_profile(
+            self.db_path, GUILD, uid, username, golf_user_id, handicap,
+            ["protour"]))
+
+    def _fake_stats(self, payload):
+        orig = main.fetch_golfplus_pro_stats
+
+        async def fake(user_id):
+            return payload
+
+        main.fetch_golfplus_pro_stats = fake
+        self.addCleanup(setattr, main, "fetch_golfplus_pro_stats", orig)
+
+    def _mint(self, uid="123"):
+        return self.client.post("/api/players/me/card/mint",
+                                headers=self.h(uid))
+
+    def _minted(self, uid="123"):
+        self._seed_profile(uid)
+        self._fake_stats(RANKS_PAYLOAD)
+        r = self._mint(uid)
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()["card"]
+
+    def _photo(self, uid="123", data=None, filename="photo.png",
+               ctype="image/png"):
+        return self.client.post(
+            "/api/players/me/card/photo", headers=self.h(uid),
+            files={"photo": (filename, data if data is not None
+                             else self.PHOTO_PNG, ctype)})
+
+    def _card(self, uid="123", viewer=None):
+        r = self.client.get("/api/players/me/card",
+                            headers=self.h(viewer or uid))
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()["card"]
+
+    def _portrait_status(self, uid="123"):
+        return run(db.get_portrait_status(self.db_path, GUILD, uid))
+
+    def _run_worker(self, uid="123", force=False):
+        return run(main._generate_portrait_for_player(
+            GUILD, uid, force=force))
+
+    # -- upload triggers background generation, without blocking ----
+    def test_upload_schedules_generation_and_reports_pending(self):
+        self._minted("123")
+        r = self._photo()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["stored"])
+        self.assertEqual(r.json()["portrait_status"], "pending")
+        # Generation was scheduled exactly once, in the background —
+        # the upload response did not wait for it (the fake scheduler
+        # never runs the worker, so nothing is ready yet).
+        self.assertEqual(self.scheduled, [("123", False)])
+        self.assertEqual(self._portrait_status("123"), "pending")
+        card = self._card("123")
+        self.assertEqual(card["portrait_status"], "pending")
+        self.assertIsNone(card["avatar_url"])
+
+    def test_golfplus_avatar_schedules_generation(self):
+        self._minted("123")
+        orig_url = main.fetch_golfplus_profile_image_url
+        orig_dl = main.download_golfplus_avatar
+
+        async def fake_url(username):
+            return "https://example.invalid/avatar.png"
+
+        async def fake_dl(u):
+            return (self.PHOTO_PNG, "image/png")
+
+        main.fetch_golfplus_profile_image_url = fake_url
+        main.download_golfplus_avatar = fake_dl
+        self.addCleanup(setattr, main,
+                        "fetch_golfplus_profile_image_url", orig_url)
+        self.addCleanup(setattr, main,
+                        "download_golfplus_avatar", orig_dl)
+        r = self.client.post("/api/players/me/card/golfplus-avatar",
+                             headers=self.h("123"))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["avatar_source"], "golfplus")
+        self.assertEqual(r.json()["portrait_status"], "pending")
+        self.assertEqual(self.scheduled, [("123", False)])
+        self.assertEqual(self._portrait_status("123"), "pending")
+
+    def test_upload_before_mint_then_mint_triggers_generation(self):
+        # A likeness uploaded before the card exists (photo upload
+        # only needs a gate profile): the upload schedules, the
+        # worker waits for a card, and mint triggers it again once
+        # the card — and its stored features — exist.
+        self._seed_profile("123")
+        self.assertEqual(self._photo().status_code, 200)
+        self.assertEqual(self.scheduled, [("123", False)])
+        self.assertEqual(self._run_worker("123"), "no_card")
+        self.scheduled.clear()
+        self._fake_stats(RANKS_PAYLOAD)
+        self.assertEqual(self._mint("123").status_code, 200)
+        self.assertEqual(self.scheduled, [("123", False)])
+        self._set_fake_key()
+        self._fake_generate()
+        self.assertEqual(self._run_worker("123"), "ready")
+        card = self._card("123")
+        self.assertEqual(card["portrait_status"], "ready")
+        self.assertEqual(card["avatar_url"],
+                         "/api/players/123/card/portrait")
+
+    # -- key-missing path: upload still succeeds, status failed -----
+    def test_key_missing_upload_succeeds_status_failed(self):
+        self._minted("123")
+        self.assertEqual(self._photo().status_code, 200)
+        # No OPENAI_API_KEY in this environment (setUp removed it):
+        # the worker records the failure instead of raising.
+        self.assertEqual(self._run_worker("123"), "failed_no_key")
+        self.assertEqual(self._portrait_status("123"), "failed")
+        row = run(db.get_generated_portrait(
+            self.db_path, GUILD, "123"))
+        self.assertEqual(row["failure_reason"],
+                         "openai_api_key_missing")
+        # The failure reason never contains a key.
+        self.assertNotIn("sk-", row["failure_reason"])
+        # The card still shows the stash/placeholder — nothing broke.
+        card = self._card("123")
+        self.assertEqual(card["portrait_status"], "failed")
+        self.assertIsNone(card["avatar_url"])
+        self.assertEqual(card["avatar_asset"],
+                         "assets/avatars/stash/stash-01.webp")
+        # No portrait to serve yet.
+        r = self.client.get("/api/players/123/card/portrait",
+                            headers=self.h("123"))
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "portrait_not_ready")
+
+    # -- generated portrait served + card JSON -----------------------
+    def test_generated_portrait_served_and_card_json(self):
+        card = self._minted("123")
+        self.assertEqual(self._photo().status_code, 200)
+        self._set_fake_key()
+        self._fake_generate()
+        self.assertEqual(self._run_worker("123"), "ready")
+        self.assertEqual(len(self.generate_calls), 1)
+        call = self.generate_calls[0]
+        # The likeness bytes went in as the image input, and the
+        # prompt was built from the card's stored random features
+        # for the non-likeness parts (cap, jersey, background, pose)
+        # — hair / facial hair / expression come from the photo
+        # itself when a likeness is attached (see portrait_prompt).
+        self.assertEqual(call["likeness"], self.PHOTO_PNG)
+        self.assertEqual(call["api_key"], "sk-test-fake")
+        self.assertEqual(call["model"], None)  # worker leaves the
+        # default (gpt-image-2.6-sunburst) to generate_portrait_image.
+        self.assertIn("attached card photo", call["prompt"])
+        feats = card["avatar_features"]
+        if feats["cap_style"] == "none":
+            # "No cap — bare head": the cap colour is (correctly)
+            # never named when there is no cap.
+            self.assertIn("No cap", call["prompt"])
+        else:
+            self.assertIn(str(feats["cap_colour"]), call["prompt"])
+            self.assertIn(str(feats["cap_style"]), call["prompt"])
+        for key in ("jersey_colour", "background", "pose"):
+            self.assertIn(str(feats[key]), call["prompt"], key)
+        # Any authenticated member may view it (front-art visibility).
+        r = self.client.get("/api/players/123/card/portrait",
+                            headers=self.h("456"))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.content, self.PHOTO_PNG)
+        self.assertEqual(r.headers["content-type"], "image/png")
+        r = self.client.get("/api/players/me/card/portrait",
+                            headers=self.h("123"))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.content, self.PHOTO_PNG)
+        # Card JSON: avatar_url set, status ready, and the generated
+        # portrait outranks the stash avatar (no stash asset shown).
+        card = self._card("123")
+        self.assertEqual(card["portrait_status"], "ready")
+        self.assertEqual(card["avatar_url"],
+                         "/api/players/123/card/portrait")
+        self.assertIsNone(card["avatar_asset"])
+        # A second run does not regenerate (likeness unchanged).
+        self.assertEqual(self._run_worker("123"), "already_ready")
+        self.assertEqual(len(self.generate_calls), 1)
+
+    def test_reupload_after_ready_requeues(self):
+        self._minted("123")
+        self.assertEqual(self._photo().status_code, 200)
+        self._set_fake_key()
+        self._fake_generate()
+        self.assertEqual(self._run_worker("123"), "ready")
+        # A new likeness flips the portrait back to pending and the
+        # old portrait is no longer served.
+        self.assertEqual(self._photo().status_code, 200)
+        self.assertEqual(self._portrait_status("123"), "pending")
+        r = self.client.get("/api/players/123/card/portrait",
+                            headers=self.h("123"))
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(self._run_worker("123"), "ready")
+
+    # -- transient failure: one retry, then failed -------------------
+    def test_transient_failure_retries_once_then_failed(self):
+        self._minted("123")
+        self.assertEqual(self._photo().status_code, 200)
+        self._set_fake_key()
+        self._fake_generate(error=main.PortraitGenerationError(
+            "openai_http_500", transient=True))
+        self.assertEqual(self._run_worker("123"), "failed")
+        self.assertEqual(len(self.generate_calls), 2)  # try + 1 retry
+        self.assertEqual(self._portrait_status("123"), "failed")
+        row = run(db.get_generated_portrait(
+            self.db_path, GUILD, "123"))
+        self.assertEqual(row["failure_reason"], "openai_http_500")
+
+    def test_non_transient_failure_no_retry(self):
+        self._minted("123")
+        self.assertEqual(self._photo().status_code, 200)
+        self._set_fake_key()
+        self._fake_generate(error=main.PortraitGenerationError(
+            "openai_http_400", transient=False))
+        self.assertEqual(self._run_worker("123"), "failed")
+        self.assertEqual(len(self.generate_calls), 1)
+        self.assertEqual(self._portrait_status("123"), "failed")
+
+    # -- placed portraits always win, never generate -----------------
+    def test_placed_portrait_wins_no_generation(self):
+        # Alumec's avatar is Josh (placed portrait, 2026-12-09) —
+        # and HASKE23's is placed too. Neither is ever regenerated.
+        for uid in ("636300639814549513", "634406291439091743"):
+            self._seed_profile(uid, "Player" + uid[-2:])
+            self._fake_stats(RANKS_PAYLOAD)
+            self.assertEqual(self._mint(uid).status_code, 200)
+            self.assertEqual(self._photo(uid).status_code, 200)
+            self.assertEqual(self._photo(uid).json()["portrait_status"],
+                             "none")
+            self.assertNotIn((uid, False), self.scheduled)
+            self.assertEqual(self._run_worker(uid), "skipped_placed")
+            self.assertEqual(self._portrait_status(uid), "none")
+            card = self._card(uid)
+            self.assertEqual(card["portrait_status"], "none")
+            self.assertIsNone(card["avatar_url"])
+            self.assertEqual(
+                card["avatar_asset"], f"assets/avatars/{uid}.webp")
+            self.assertEqual(len(self.generate_calls), 0)
+
+    # -- queue endpoint: crew-only, lists pending players -----------
+    def test_portrait_queue_lists_pending_and_is_crew_only(self):
+        self._minted("123")
+        self._seed_profile("456", "Bob", golf_user_id=999, handicap=2.0)
+        self._fake_stats(RANKS_PAYLOAD)
+        self.assertEqual(self._mint("456").status_code, 200)
+        self._seed_profile("789", "Carol", golf_user_id=1000,
+                           handicap=0.0)
+        self._fake_stats(RANKS_PAYLOAD)
+        self.assertEqual(self._mint("789").status_code, 200)
+        self.assertEqual(self._photo("123").status_code, 200)
+        self.assertEqual(self._photo("456").status_code, 200)
+        # 789 has no likeness: not in the queue.
+        r = self.client.get("/api/cards/portrait-queue",
+                            headers=self.h("456"))
+        self.assertEqual(r.status_code, 403, r.text)
+        self._crew(True)
+        r = self.client.get("/api/cards/portrait-queue",
+                            headers=self.h("456"))
+        self.assertEqual(r.status_code, 200, r.text)
+        queue = r.json()["queue"]
+        self.assertEqual([q["discord_id"] for q in queue],
+                         ["123", "456"])
+        self.assertEqual(queue[0]["golfplus_username"], "Alumec")
+        self.assertEqual(queue[0]["source"], "upload")
+        self.assertEqual(queue[0]["portrait_status"], "pending")
+        self.assertIsNotNone(queue[0]["likeness_uploaded_at"])
+        # A ready portrait drops out of the queue.
+        self._set_fake_key()
+        self._fake_generate()
+        self.assertEqual(self._run_worker("123"), "ready")
+        r = self.client.get("/api/cards/portrait-queue",
+                            headers=self.h("456"))
+        self.assertEqual([q["discord_id"] for q in r.json()["queue"]],
+                         ["456"])
+        # A placed-portrait player with a likeness never queues.
+        self._seed_profile("636300639814549513", "Alumec")
+        self.assertEqual(
+            self._photo("636300639814549513").status_code, 200)
+        r = self.client.get("/api/cards/portrait-queue",
+                            headers=self.h("456"))
+        self.assertNotIn("636300639814549513",
+                         [q["discord_id"] for q in r.json()["queue"]])
+
+    # -- regenerate endpoint -----------------------------------------
+    def test_regenerate_404_without_likeness_and_retries_failed(self):
+        self._minted("123")
+        r = self.client.post(
+            "/api/players/123/card/portrait/regenerate",
+            headers=self.h("456"))
+        self.assertEqual(r.status_code, 403, r.text)  # crew-only first
+        self._crew(True)
+        r = self.client.post(
+            "/api/players/123/card/portrait/regenerate",
+            headers=self.h("456"))
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "no_likeness_on_file")
+        # Upload, fail (no key), then regenerate retries it.
+        self.assertEqual(self._photo("123").status_code, 200)
+        self.assertEqual(self._run_worker("123"), "failed_no_key")
+        self.assertEqual(self._portrait_status("123"), "failed")
+        r = self.client.post(
+            "/api/players/123/card/portrait/regenerate",
+            headers=self.h("456"))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["scheduled"])
+        self.assertEqual(r.json()["portrait_status"], "pending")
+        self.assertEqual(self.scheduled, [("123", False), ("123", True)])
+        self.assertEqual(self._portrait_status("123"), "pending")
+        self._set_fake_key()
+        self._fake_generate()
+        self.assertEqual(self._run_worker("123", force=True), "ready")
+
+    def test_regenerate_409_for_placed_portrait(self):
+        self._seed_profile("636300639814549513", "Alumec")
+        self._fake_stats(RANKS_PAYLOAD)
+        self.assertEqual(self._mint("636300639814549513").status_code,
+                         200)
+        self.assertEqual(
+            self._photo("636300639814549513").status_code, 200)
+        self._crew(True)
+        r = self.client.post(
+            "/api/players/636300639814549513/card/portrait/regenerate",
+            headers=self.h("456"))
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.json()["code"], "placed_portrait_exists")
+
+    # -- likeness photo is NEVER served -------------------------------
+    def test_likeness_photo_never_served_by_any_get(self):
+        self._minted("123")
+        self.assertEqual(self._photo().status_code, 200)
+        # Before a portrait is ready, the portrait route 404s — it
+        # never falls back to the likeness bytes.
+        r = self.client.get("/api/players/123/card/portrait",
+                            headers=self.h("123"))
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertNotEqual(r.content, self.PHOTO_PNG)
+        # There is no GET route for the photo at all.
+        r = self.client.get("/api/players/me/card/photo",
+                            headers=self.h("123"))
+        self.assertIn(r.status_code, (404, 405), r.text)
+        # And the card JSON never carries photo bytes.
+        card = self._card("123")
+        self.assertNotIn("photo", card)
+        self.assertTrue(card["has_card_photo"])
+
+    # -- prompt reads the stored set, never Josh's face --------------
+    def test_prompt_uses_stored_features_not_josh(self):
+        features = {
+            "hair": "curly", "hair_colour": "ginger",
+            "eyes": "wide", "eye_colour": "green",
+            "eyebrows": "bushy", "ears": "sticking out",
+            "nose": "round", "cap_colour": "red",
+            "cap_style": "forwards", "jersey_colour": "teal",
+            "facial_hair": "clean shaven", "expression": "focused",
+            "background": "golf course", "pose": "arms crossed"}
+        prompt = cards.portrait_prompt(features, False)
+        # The whole stored set is read into the prompt — and the
+        # prompt's own "do NOT copy" disclaimer is the ONLY place
+        # Josh's features (swept-up dark hair, goatee, mustache)
+        # appear: never as the features themselves.
+        self.assertIn(
+            "ginger curly hair, wide green eyes, bushy eyebrows, "
+            "sticking out ears, round nose, clean shaven, focused "
+            "expression", prompt)
+        self.assertIn("do NOT copy the reference mascot's swept-up "
+                      "dark hair, goatee or mustache unless the "
+                      "features say so", prompt)
+        self.assertIn("DIMPLED GOLF-BALL HEAD", prompt)
+        self.assertIn("NO number", prompt)
+        # With a likeness, the prompt names the attached photo.
+        prompt2 = cards.portrait_prompt(features, True,
+                                        likeness_kind="golfplus")
+        self.assertIn("attached Golf+ avatar image", prompt2)
+
+    # -- OpenAI call shape (stubbed httpx, no network) --------------
+    def test_generate_portrait_image_openai_call_shape(self):
+        import base64
+        import httpx
+
+        posts = []
+
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {"data": [{"b64_json": base64.b64encode(
+                    self.__class__.png).decode()}]}
+
+        FakeResp.png = self.PHOTO_PNG
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, headers=None, files=None,
+                           data=None):
+                posts.append({"url": url, "headers": headers,
+                              "files": files, "data": data})
+                return FakeResp()
+
+        orig_client = httpx.AsyncClient
+        httpx.AsyncClient = FakeClient
+        self.addCleanup(setattr, httpx, "AsyncClient", orig_client)
+        self._set_fake_key()
+        image, mime = run(main.generate_portrait_image(
+            self.PHOTO_PNG, "image/png", "a test prompt"))
+        self.assertEqual(image, self.PHOTO_PNG)
+        self.assertEqual(mime, "image/png")
+        self.assertEqual(len(posts), 1)
+        post = posts[0]
+        # Image edits (not generations): generations is text-only
+        # and cannot take a likeness input.
+        self.assertEqual(post["url"],
+                         "https://api.openai.com/v1/images/edits")
+        self.assertEqual(post["headers"]["Authorization"],
+                         "Bearer sk-test-fake")
+        self.assertEqual(post["data"]["model"], "gpt-image-2.6-sunburst")
+        self.assertEqual(post["data"]["size"], "1024x1024")
+        self.assertEqual(post["data"]["quality"], "medium")
+        self.assertEqual(post["data"]["output_format"], "png")
+        name, content, ctype = post["files"]["image"]
+        self.assertEqual(name, "likeness.png")
+        self.assertEqual(content, self.PHOTO_PNG)
+        self.assertEqual(ctype, "image/png")
+
+    def test_generate_portrait_image_500_is_transient(self):
+        import httpx
+
+        class FakeResp:
+            status_code = 500
+
+            def json(self):
+                return {}
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, *args, **kwargs):
+                return FakeResp()
+
+        orig_client = httpx.AsyncClient
+        httpx.AsyncClient = FakeClient
+        self.addCleanup(setattr, httpx, "AsyncClient", orig_client)
+        self._set_fake_key()
+        with self.assertRaises(main.PortraitGenerationError) as cm:
+            run(main.generate_portrait_image(
+                self.PHOTO_PNG, "image/png", "a test prompt"))
+        self.assertTrue(cm.exception.transient)
+        self.assertEqual(str(cm.exception), "openai_http_500")
+
+    def test_generate_portrait_image_no_key_never_calls_http(self):
+        import httpx
+
+        called = []
+
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                called.append(True)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        orig_client = httpx.AsyncClient
+        httpx.AsyncClient = FakeClient
+        self.addCleanup(setattr, httpx, "AsyncClient", orig_client)
+        # setUp removed OPENAI_API_KEY: no HTTP call is even attempted.
+        with self.assertRaises(main.PortraitGenerationError) as cm:
+            run(main.generate_portrait_image(
+                self.PHOTO_PNG, "image/png", "a test prompt"))
+        self.assertEqual(str(cm.exception), "openai_api_key_missing")
+        self.assertEqual(called, [])
+
+    # -- real background path: upload returns, worker finishes -------
+    def test_real_scheduler_upload_returns_then_portrait_ready(self):
+        self._restore_real_scheduler()
+        self._minted("123")
+        self._set_fake_key()
+        self._fake_generate()
+        r = self._photo()
+        self.assertEqual(r.status_code, 200, r.text)
+        # The background task finishes on its own — poll for it.
+        deadline = time.time() + 10
+        status = self._portrait_status("123")
+        while status != "ready" and time.time() < deadline:
+            time.sleep(0.05)
+            status = self._portrait_status("123")
+        self.assertEqual(status, "ready")
+        r = self.client.get("/api/players/123/card/portrait",
+                            headers=self.h("456"))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.content, self.PHOTO_PNG)
+
+
+# Unbind the imported base class so pytest does not collect ApiTestCase's whole
+# suite a second time under this module. Each duplicate suite burns another
+# ~50MB of temp DBs in /tmp's 512MB tmpfs and breaks full runs with
+# "database or disk is full".
+del ApiTestCase

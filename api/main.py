@@ -21,6 +21,8 @@ a Discord user OAuth token (validated per-request against Discord's
 local email+password login (``local:`` accounts, HS256, ``JWT_SECRET``).
 """
 
+import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -6874,6 +6876,10 @@ async def mint_my_card(user: CurrentUser) -> dict:
             if stats is not None:
                 existing, _ = await db.fill_card_stats(
                     DB_PATH, GUILD_ID, pid, stats)
+        # Defensive: a likeness uploaded before the card existed
+        # (photo upload only needs a gate profile) gets its portrait
+        # generated now that the card — and its stored features — exist.
+        await _trigger_portrait_generation(pid)
         return {"card": existing, "created": False}
     payload = await fetch_golfplus_pro_stats(profile["golf_user_id"])
     stats = (cards.parse_pro_stats(payload)
@@ -6882,6 +6888,7 @@ async def mint_my_card(user: CurrentUser) -> dict:
         stats = cards.partial_stats(profile.get("pro_handicap"))
     card, created = await db.mint_player_card(
         DB_PATH, GUILD_ID, pid, profile["golf_username"], stats=stats)
+    await _trigger_portrait_generation(pid)
     return {"card": card, "created": created}
 
 
@@ -6970,11 +6977,13 @@ async def mint_my_card_by_username(user: CurrentUser,
         if cards.is_partial(existing.get("stats")) and stats is not None:
             existing, _ = await db.fill_card_stats(
                 DB_PATH, GUILD_ID, pid, stats)
+        await _trigger_portrait_generation(pid)
         return {"card": existing, "created": False}
     if stats is None:
         stats = cards.partial_stats(handicap)
     card, created = await db.mint_player_card(
         DB_PATH, GUILD_ID, pid, golf_user["username"], stats=stats)
+    await _trigger_portrait_generation(pid)
     return {"card": card, "created": created}
 
 
@@ -7059,6 +7068,19 @@ async def set_card_featured_route(discord_id: str,
             detail={"code": "card_not_found"},
         )
     return {"card": card}
+
+
+@app.get("/api/cards/portrait-queue")
+async def list_portrait_queue(user: CrewUser) -> dict:
+    """Crew: players with a likeness on file but no generated
+    portrait yet, oldest first — the portrait work queue. Placed-
+    portrait players never appear (nothing to generate for them).
+
+    Defined BEFORE /api/cards/{serial} below: Starlette matches
+    routes in registration order, and {serial} would otherwise
+    swallow "portrait-queue" as a serial."""
+    queue = await db.list_portrait_queue(DB_PATH, GUILD_ID)
+    return {"queue": queue}
 
 
 @app.get("/api/cards/{serial}")
@@ -7161,8 +7183,21 @@ async def upload_my_card_photo(user: CurrentUser,
         )
     await db.save_card_photo(DB_PATH, GUILD_ID, user["discord_id"],
                              data, content_type)
+    # Background portrait generation (2026-12-09): never blocks this
+    # response — the upload returns now and the portrait appears on
+    # the card once it is ready. The row is marked 'pending' HERE
+    # (synchronously) so the card JSON reads 'pending' from the
+    # moment the upload lands, even before the worker picks it up.
+    # Placed-portrait players never generate (their portrait_status
+    # stays 'none').
+    placed = cards.avatar_asset_path(user["discord_id"]) is not None
+    if not placed:
+        await db.mark_portrait_pending(DB_PATH, GUILD_ID,
+                                       user["discord_id"])
+        _schedule_portrait_generation(user["discord_id"])
     return {"stored": True, "has_card_photo": True,
-            "content_type": content_type, "bytes": len(data)}
+            "content_type": content_type, "bytes": len(data),
+            "portrait_status": "none" if placed else "pending"}
 
 
 @app.delete("/api/players/me/card/photo")
@@ -7215,9 +7250,18 @@ async def use_my_golfplus_avatar(user: CurrentUser) -> dict:
     data, content_type = downloaded
     await db.save_card_photo(DB_PATH, GUILD_ID, user["discord_id"],
                              data, content_type, source="golfplus")
+    # Background portrait generation (2026-12-09) — see the photo
+    # upload endpoint: never blocks this response; the row is marked
+    # 'pending' synchronously.
+    placed = cards.avatar_asset_path(user["discord_id"]) is not None
+    if not placed:
+        await db.mark_portrait_pending(DB_PATH, GUILD_ID,
+                                       user["discord_id"])
+        _schedule_portrait_generation(user["discord_id"])
     return {"stored": True, "has_card_photo": True,
             "avatar_source": "golfplus",
-            "content_type": content_type, "bytes": len(data)}
+            "content_type": content_type, "bytes": len(data),
+            "portrait_status": "none" if placed else "pending"}
 
 
 @app.delete("/api/players/me/card/golfplus-avatar")
@@ -7234,6 +7278,288 @@ async def remove_my_golfplus_avatar(user: CurrentUser) -> dict:
                     "message": "No Golf+ avatar on file."},
         )
     return {"deleted": True, "has_card_photo": False}
+
+
+# --------------------------------------------------------------------------
+# Server-generated portraits (Cayden, 2026-12-09 — portrait automation):
+# when a player uploads a card photo or sets their Golf+ avatar, the
+# API generates their dimpled golf-ball-head portrait in the
+# BACKGROUND and stores it in db.generated_portraits (blob in SQLite,
+# same pattern as card_photos, so it survives restarts). The upload
+# response never waits for generation — it returns as today, and the
+# card flips to the generated portrait (avatar_url) once it is ready.
+# Precedence: placed portrait (cards.AVATAR_PORTRAITS) > generated
+# portrait > stash avatar > trait-drawn placeholder. Generation is
+# skipped entirely for placed-portrait players (Alumec, HASKE23) —
+# their portraits are never regenerated or replaced.
+#
+# OpenAI call (verified against the OpenAI API docs, 2026-12-09):
+# POST https://api.openai.com/v1/images/edits, multipart/form-data,
+# the likeness image as the `image` part + the shared prompt from
+# cards.portrait_prompt (same builder the bot script uses — one
+# prompt, one place). /v1/images/generations is text-to-image ONLY,
+# so it cannot take a likeness input; the edits endpoint is the one
+# that accepts an image. Model: gpt-image-1 was SHUT DOWN on
+# 2026-10-23 and gpt-image-1.5 followed on 2026-12-01 (OpenAI
+# deprecations page, checked 2026-12-09), so the default is
+# gpt-image-2.6-sunburst — OpenAI's current image model, which
+# supports /v1/images/edits; override with PORTRAIT_IMAGE_MODEL.
+# 1024x1024, medium quality (~$0.044 per portrait at 2.6 rates:
+# 1,449 output tokens x $30/1M, plus a small input charge).
+# Plain httpx — no new dependency (the openai SDK is not installed).
+# The key comes from OPENAI_API_KEY in the environment ONLY, is read
+# at call time, and is NEVER logged, printed, stored, or sent
+# anywhere except the Authorization header of this one call.
+# --------------------------------------------------------------------------
+PORTRAIT_IMAGE_MODEL_DEFAULT = "gpt-image-2.6-sunburst"
+PORTRAIT_IMAGE_URL = "https://api.openai.com/v1/images/edits"
+PORTRAIT_GENERATION_TIMEOUT_S = 180.0
+PORTRAIT_MAX_ATTEMPTS = 2  # initial try + one retry on transient failure
+PORTRAIT_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+
+
+class PortraitGenerationError(Exception):
+    """A portrait generation failure. `transient` marks failures
+    worth one retry (network errors, 429s, 5xxs); anything else
+    (bad request, bad image back) fails at once."""
+
+    def __init__(self, message: str, transient: bool = False):
+        super().__init__(message)
+        self.transient = transient
+
+
+async def generate_portrait_image(likeness: bytes, content_type: str,
+                                  prompt: str, *,
+                                  api_key: str | None = None,
+                                  model: str | None = None
+                                  ) -> tuple[bytes, str]:
+    """Call OpenAI's image-edits endpoint with a likeness image.
+
+    Returns (image bytes, mime type). Raises PortraitGenerationError
+    on any failure — the message is a safe diagnostic, never a key
+    and never a response body. Monkeypatchable in tests
+    (main.generate_portrait_image) so the suite never hits OpenAI.
+    """
+    key = (api_key if api_key is not None
+           else os.environ.get("OPENAI_API_KEY") or "")
+    if not key:
+        raise PortraitGenerationError("openai_api_key_missing")
+    model = model or os.environ.get(
+        "PORTRAIT_IMAGE_MODEL", PORTRAIT_IMAGE_MODEL_DEFAULT)
+    ext = {"image/jpeg": "jpg", "image/png": "png",
+           "image/webp": "webp"}.get(content_type or "", "png")
+    files = {"image": (f"likeness.{ext}", likeness, content_type)}
+    data = {"model": model, "prompt": prompt, "size": "1024x1024",
+            "quality": "medium", "output_format": "png", "n": "1"}
+    try:
+        async with httpx.AsyncClient(
+                timeout=PORTRAIT_GENERATION_TIMEOUT_S) as client:
+            resp = await client.post(
+                PORTRAIT_IMAGE_URL,
+                headers={"Authorization": f"Bearer {key}"},
+                files=files, data=data)
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
+        raise PortraitGenerationError(
+            f"openai_request_failed:{type(e).__name__}",
+            transient=True) from e
+    if resp.status_code == 429 or resp.status_code >= 500:
+        raise PortraitGenerationError(
+            f"openai_http_{resp.status_code}", transient=True)
+    if resp.status_code >= 400:
+        raise PortraitGenerationError(
+            f"openai_http_{resp.status_code}", transient=False)
+    try:
+        payload = resp.json()
+    except ValueError:
+        raise PortraitGenerationError("openai_bad_response") from None
+    items = payload.get("data") if isinstance(payload, dict) else None
+    if not items:
+        raise PortraitGenerationError("openai_empty_response")
+    first = items[0] or {}
+    if first.get("b64_json"):
+        try:
+            image = base64.b64decode(first["b64_json"], validate=True)
+        except (ValueError, TypeError):
+            raise PortraitGenerationError("openai_bad_image") from None
+    elif first.get("url"):
+        # gpt-image models return b64_json; a URL is only a fallback.
+        try:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                dl = await client.get(first["url"])
+            dl.raise_for_status()
+            image = dl.content
+        except httpx.HTTPError:
+            raise PortraitGenerationError(
+                "openai_url_download_failed", transient=True) from None
+    else:
+        raise PortraitGenerationError("openai_empty_response")
+    kind = _sniff_card_photo_bytes(image)
+    if kind is None:
+        raise PortraitGenerationError("openai_bad_image")
+    if len(image) > PORTRAIT_MAX_IMAGE_BYTES:
+        raise PortraitGenerationError("openai_image_too_large")
+    return image, kind
+
+
+async def _generate_portrait_for_player(guild_id, discord_id: str, *,
+                                        force: bool = False) -> str:
+    """Generate one player's portrait from their likeness on file.
+
+    Returns a short outcome ('ready' | 'failed' | 'failed_no_key' |
+    'skipped_placed' | 'no_likeness' | 'no_card' | 'already_ready').
+    Never raises for a generation failure — the failure is recorded
+    in generated_portraits (status 'failed' + reason) so the crew
+    regenerate endpoint can pick it up. A player with no card yet
+    stays pending: the mint path triggers generation once the card
+    exists (a portrait's features come from the card's stored
+    random set, so generating before mint would use the wrong face).
+    One retry on transient failure, then 'failed'.
+    """
+    did = str(discord_id)
+    if cards.avatar_asset_path(did) is not None:
+        return "skipped_placed"
+    photo = await db.get_card_photo(DB_PATH, guild_id, did)
+    if photo is None:
+        return "no_likeness"
+    card = await db.get_player_card(DB_PATH, guild_id, did)
+    if card is None:
+        return "no_card"
+    if not force:
+        status = await db.get_portrait_status(DB_PATH, guild_id, did)
+        if status == "ready":
+            portrait = await db.get_generated_portrait(
+                DB_PATH, guild_id, did)
+            if (portrait and portrait.get("image")
+                    and portrait.get("updated_at")
+                    and photo.get("uploaded_at")
+                    and portrait["updated_at"] >= photo["uploaded_at"]):
+                return "already_ready"
+    features = card.get("avatar_features") or {}
+    if not cards.is_valid_avatar_features(features):
+        # Old / partial stored set: keep the keys it already has and
+        # randomly fill only the missing ones — never re-roll the
+        # whole look (same rule as the bot portrait script).
+        features = cards.fill_avatar_features(features)
+    prompt = cards.portrait_prompt(
+        features, True, likeness_kind=photo.get("source") or "upload")
+    await db.mark_portrait_pending(DB_PATH, guild_id, did)
+    api_key = os.environ.get("OPENAI_API_KEY") or ""
+    if not api_key:
+        await db.mark_portrait_failed(
+            DB_PATH, guild_id, did, "openai_api_key_missing")
+        return "failed_no_key"
+    last_error = "unknown"
+    for attempt in range(PORTRAIT_MAX_ATTEMPTS):
+        try:
+            image, mime = await generate_portrait_image(
+                photo["photo"], photo.get("content_type") or "image/png",
+                prompt, api_key=api_key)
+            await db.save_generated_portrait(
+                DB_PATH, guild_id, did, image, mime)
+            return "ready"
+        except PortraitGenerationError as e:
+            last_error = str(e)[:200]
+            if not e.transient or attempt == PORTRAIT_MAX_ATTEMPTS - 1:
+                break
+        except Exception as e:  # never let a worker crash the loop
+            last_error = type(e).__name__
+            break
+    await db.mark_portrait_failed(DB_PATH, guild_id, did, last_error)
+    return "failed"
+
+
+# In-flight generations, by Discord id — one generation per likeness
+# change: a second trigger while one is running is a no-op.
+_portrait_generation_inflight: set[str] = set()
+
+
+def _schedule_portrait_generation(discord_id: str, *,
+                                  force: bool = False) -> bool:
+    """Kick off background generation for one player (never blocks
+    the caller). Returns False when one is already running for them.
+    The task runs on the server's event loop via asyncio.create_task
+    — no await in the request handler, so the upload response is
+    never held up by OpenAI."""
+    did = str(discord_id)
+
+    async def _run():
+        try:
+            await _generate_portrait_for_player(GUILD_ID, did,
+                                                force=force)
+        except Exception:
+            pass  # the worker records failures; never crash the loop
+        finally:
+            _portrait_generation_inflight.discard(did)
+
+    if did in _portrait_generation_inflight:
+        return False
+    _portrait_generation_inflight.add(did)
+    asyncio.create_task(_run())
+    return True
+
+
+async def _trigger_portrait_generation(discord_id: str) -> bool:
+    """Schedule generation when the player has a likeness on file
+    (defensive trigger for the mint paths — normally a likeness only
+    exists after an upload, which already scheduled one)."""
+    if await db.has_card_photo(DB_PATH, GUILD_ID, discord_id):
+        return _schedule_portrait_generation(discord_id)
+    return False
+
+
+@app.get("/api/players/{discord_id}/card/portrait")
+async def get_player_card_portrait(discord_id: str,
+                                   user: CurrentUser) -> Response:
+    """Serve one player's server-generated portrait.
+
+    Same visibility as the card front: any authenticated member may
+    view it (hide_stats only ever hides the card BACK). 404 when no
+    generated portrait is ready — a placed portrait lives in the app
+    bundle instead, and the likeness photo itself is NEVER served by
+    any endpoint."""
+    target = user["discord_id"] if discord_id == "me" else discord_id
+    portrait = await db.get_generated_portrait(DB_PATH, GUILD_ID, target)
+    if (portrait is None or portrait.get("status") != "ready"
+            or not portrait.get("image")):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "portrait_not_ready",
+                    "message": "No generated portrait is ready for "
+                               "this player yet."},
+        )
+    return Response(content=portrait["image"],
+                    media_type=portrait.get("content_type")
+                    or "image/png")
+
+
+@app.post("/api/players/{discord_id}/card/portrait/regenerate")
+async def regenerate_player_card_portrait(discord_id: str,
+                                          user: CrewUser) -> dict:
+    """Crew: (re)generate one player's portrait — also the retry for
+    a failed generation. 404 when no likeness is on file; 409 when
+    the player already has a placed portrait (those are never
+    regenerated). Queues immediately (status reads 'pending') and
+    generates in the background."""
+    photo = await db.get_card_photo(DB_PATH, GUILD_ID, discord_id)
+    if photo is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "no_likeness_on_file",
+                    "message": "No card photo or Golf+ avatar is on "
+                               "file for this player."},
+        )
+    if cards.avatar_asset_path(discord_id) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "placed_portrait_exists",
+                    "message": "This player already has a placed "
+                               "portrait — generated portraits never "
+                               "replace one."},
+        )
+    await db.mark_portrait_pending(DB_PATH, GUILD_ID, discord_id)
+    _schedule_portrait_generation(discord_id, force=True)
+    return {"scheduled": True, "discord_id": str(discord_id),
+            "portrait_status": "pending"}
 
 
 def _pct(num: int, den: int) -> float | None:

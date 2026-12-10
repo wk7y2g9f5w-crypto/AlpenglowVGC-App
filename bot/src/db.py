@@ -679,6 +679,34 @@ CREATE TABLE IF NOT EXISTS card_photos(
   PRIMARY KEY (guild_id, discord_id)
 );
 
+-- Server-generated portraits (Cayden, 2026-12-09 — portrait
+-- automation): when a player uploads a card photo or sets their
+-- Golf+ avatar, the API generates their dimpled golf-ball-head
+-- portrait in the background (OpenAI image edit, likeness as input)
+-- and stores the result HERE, in the DB, so it survives restarts —
+-- same blob-in-SQLite pattern as card_photos. One row per player
+-- per guild. `status` is 'pending' (likeness on file, generation
+-- not finished), 'ready' (image holds the portrait), 'failed'
+-- (generation failed; failure_reason says why — never a key), or no
+-- row at all ('none': no likeness, nothing to generate). A new
+-- likeness re-upload flips the row back to 'pending' (image cleared)
+-- so the card never shows a stale portrait. A placed portrait in
+-- cards.AVATAR_PORTRAITS always wins over this table and generation
+-- is skipped entirely for those players — Alumec's and HASKE23's
+-- placed portraits are never regenerated or replaced.
+CREATE TABLE IF NOT EXISTS generated_portraits(
+  guild_id TEXT NOT NULL,
+  discord_id TEXT NOT NULL,
+  image BLOB,
+  content_type TEXT,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK(status IN ('pending','ready','failed')),
+  failure_reason TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (guild_id, discord_id)
+);
+
 -- Stash avatar claims (Cayden, 2026-12-09): the 45 pre-generated
 -- stash portraits are auto-assigned at mint — one stash id per
 -- player per guild, lowest-numbered unclaimed id first. stash_id is
@@ -828,6 +856,8 @@ async def _migrate(db_path: str) -> None:
       (trading cards, Cayden 2026-12-09); avatar_features_json is
       added by ALTER TABLE when missing (random features, 2026-12-09).
       card_photos is a new table, also created by the SCHEMA script.
+      generated_portraits is likewise created by the SCHEMA script
+      (server-generated portraits, 2026-12-09) — no ALTER needed.
     New tables (join_requests, side_quests) are handled by the idempotent
     CREATE TABLE IF NOT EXISTS in SCHEMA.
     """
@@ -1980,20 +2010,53 @@ def card_to_json(row: dict | None) -> dict | None:
     # (cards.AVATAR_PORTRAITS). None -> the app shows the trait-drawn
     # placeholder. Alumec's portrait is Josh (see cards.py).
     row["avatar_asset"] = cards.avatar_asset_path(row.get("discord_id"))
+    # Server-generated portrait (2026-12-09): defaults for card
+    # dicts built without a DB lookup (e.g. the mint conflict path);
+    # get_player_card / get_card_by_serial overwrite these from
+    # generated_portraits. 'none' = no generation ever queued.
+    row.setdefault("portrait_status", "none")
+    row.setdefault("avatar_url", None)
     return row
 
 
 async def _apply_stash_asset(db_path, guild_id, card: dict | None
                              ) -> dict | None:
     """Fill in avatar_asset from a stash claim when the player has no
-    placed portrait. Precedence: placed portrait > stash avatar >
-    trait-drawn placeholder (Cayden, 2026-12-09)."""
+    placed portrait and no ready generated portrait. Precedence:
+    placed portrait > generated portrait > stash avatar >
+    trait-drawn placeholder (Cayden, 2026-12-09). A ready generated
+    portrait suppresses the stash asset so the card JSON points at
+    the generated portrait (avatar_url) instead of the stash file."""
     if card is None or card.get("avatar_asset"):
+        return card
+    if await get_portrait_status(db_path, guild_id,
+                                 card.get("discord_id")) == "ready":
         return card
     claim = await get_stash_claim(db_path, guild_id,
                                   card.get("discord_id"))
     if claim:
         card["avatar_asset"] = cards.stash_avatar_asset_path(claim)
+    return card
+
+
+async def _attach_generated_portrait(db_path, guild_id,
+                                     card: dict | None) -> dict | None:
+    """Add the server-generated portrait fields to a card dict.
+
+    portrait_status: 'pending' | 'ready' | 'failed' | 'none'.
+    avatar_url: the authenticated route serving the portrait, only
+    when one is ready — otherwise None. Placed portraits are
+    untouched (avatar_asset still carries them); a ready generated
+    portrait is the card's avatar when there is no placed one.
+    """
+    if card is None:
+        return None
+    status = await get_portrait_status(db_path, guild_id,
+                                       card.get("discord_id"))
+    card["portrait_status"] = status
+    card["avatar_url"] = (
+        cards.generated_portrait_url(card.get("discord_id"))
+        if status == "ready" else None)
     return card
 
 
@@ -2033,8 +2096,8 @@ async def save_card_photo(db_path, guild_id, discord_id: str,
 
 async def get_card_photo(db_path, guild_id,
                          discord_id: str) -> dict | None:
-    """One player's stored card photo (bytes + content_type + source),
-    or None.
+    """One player's stored card photo (bytes + content_type + source
+    + uploaded_at), or None.
 
     Internal only — for the portrait-generation script, which exports
     the photo as the likeness reference. There is NO API GET endpoint
@@ -2042,7 +2105,7 @@ async def get_card_photo(db_path, guild_id,
     """
     return await _fetchone(
         db_path,
-        "SELECT photo, content_type, source FROM card_photos"
+        "SELECT photo, content_type, source, uploaded_at FROM card_photos"
         " WHERE guild_id = ? AND discord_id = ?",
         (str(guild_id), discord_id),
     )
@@ -2088,6 +2151,153 @@ async def delete_card_photo(db_path, guild_id,
     return rowcount > 0
 
 
+async def get_portrait_status(db_path, guild_id,
+                              discord_id: str) -> str:
+    """'pending' | 'ready' | 'failed' for a player's server-generated
+    portrait, or 'none' when no generation has ever been queued
+    (no likeness on file, or a placed portrait — generation is
+    skipped entirely for placed-portrait players)."""
+    row = await _fetchone(
+        db_path,
+        "SELECT status FROM generated_portraits"
+        " WHERE guild_id = ? AND discord_id = ?",
+        (str(guild_id), discord_id),
+    )
+    if row is None:
+        return "none"
+    status = row.get("status")
+    return status if status in ("pending", "ready", "failed") else "none"
+
+
+async def get_generated_portrait(db_path, guild_id,
+                                 discord_id: str) -> dict | None:
+    """A player's generated portrait row (image bytes + content_type
+    + status + failure_reason + updated_at), or None.
+
+    Only 'ready' rows carry an image. Served ONLY by the
+    authenticated GET /api/players/{discord_id}/card/portrait route
+    — same visibility as the card front.
+    """
+    return await _fetchone(
+        db_path,
+        "SELECT image, content_type, status, failure_reason,"
+        " updated_at FROM generated_portraits"
+        " WHERE guild_id = ? AND discord_id = ?",
+        (str(guild_id), discord_id),
+    )
+
+
+async def mark_portrait_pending(db_path, guild_id,
+                                discord_id: str) -> None:
+    """Queue (or re-queue) portrait generation for a player.
+
+    A new likeness flips a 'ready' row back to 'pending' and clears
+    the old image, so the card never shows a portrait generated
+    from a superseded likeness. Idempotent — re-queueing a pending
+    row just refreshes its timestamp."""
+    await _execute(
+        db_path,
+        "INSERT INTO generated_portraits"
+        " (guild_id, discord_id, image, content_type, status,"
+        " failure_reason, created_at, updated_at)"
+        " VALUES (?,?,NULL,NULL,'pending',NULL,?,?)"
+        " ON CONFLICT(guild_id, discord_id) DO UPDATE SET"
+        " image=NULL, content_type=NULL, status='pending',"
+        " failure_reason=NULL, updated_at=excluded.updated_at",
+        (str(guild_id), discord_id, utcnow_iso(), utcnow_iso()),
+    )
+
+
+async def save_generated_portrait(db_path, guild_id, discord_id: str,
+                                  image: bytes, content_type: str
+                                  ) -> None:
+    """Store a finished generated portrait ('ready')."""
+    await _execute(
+        db_path,
+        "INSERT INTO generated_portraits"
+        " (guild_id, discord_id, image, content_type, status,"
+        " failure_reason, created_at, updated_at)"
+        " VALUES (?,?,?,?, 'ready', NULL,?,?)"
+        " ON CONFLICT(guild_id, discord_id) DO UPDATE SET"
+        " image=excluded.image, content_type=excluded.content_type,"
+        " status='ready', failure_reason=NULL,"
+        " updated_at=excluded.updated_at",
+        (str(guild_id), discord_id, image, content_type,
+         utcnow_iso(), utcnow_iso()),
+    )
+
+
+async def mark_portrait_failed(db_path, guild_id, discord_id: str,
+                               reason: str) -> None:
+    """Record a failed generation ('failed' + reason, max 500 chars).
+
+    The reason is a safe diagnostic (e.g. 'openai_api_key_missing',
+    'openai_http_500') — never an API key, never a response body.
+    A failed row stays retryable via the crew regenerate endpoint.
+    """
+    await _execute(
+        db_path,
+        "INSERT INTO generated_portraits"
+        " (guild_id, discord_id, image, content_type, status,"
+        " failure_reason, created_at, updated_at)"
+        " VALUES (?,?,NULL,NULL,'failed',?,?,?)"
+        " ON CONFLICT(guild_id, discord_id) DO UPDATE SET"
+        " image=NULL, content_type=NULL, status='failed',"
+        " failure_reason=excluded.failure_reason,"
+        " updated_at=excluded.updated_at",
+        (str(guild_id), discord_id, str(reason or "unknown")[:500],
+         utcnow_iso(), utcnow_iso()),
+    )
+
+
+async def list_portrait_queue(db_path, guild_id) -> list[dict]:
+    """Players with a likeness on file but no ready generated
+    portrait — the crew portrait queue (2026-12-09).
+
+    One row per player: discord_id, golfplus_username (from the
+    card when minted, else the gate profile), source ('upload' |
+    'golfplus'), portrait_status ('pending' | 'failed' | 'none'),
+    likeness_uploaded_at. Oldest likeness first. Players with a
+    placed portrait never appear: generation is skipped for them,
+    so they are not "waiting" for anything.
+    """
+    rows = await _fetchall(
+        db_path,
+        "SELECT cp.discord_id AS discord_id,"
+        " COALESCE(pc.golfplus_username, gp.golf_username)"
+        "   AS golfplus_username,"
+        " cp.source AS source, cp.uploaded_at AS uploaded_at,"
+        " gen.status AS portrait_status"
+        " FROM card_photos cp"
+        " LEFT JOIN player_cards pc"
+        "   ON pc.guild_id = cp.guild_id"
+        "  AND pc.discord_id = cp.discord_id"
+        " LEFT JOIN gate_profiles gp"
+        "   ON gp.guild_id = cp.guild_id"
+        "  AND gp.discord_id = cp.discord_id"
+        " LEFT JOIN generated_portraits gen"
+        "   ON gen.guild_id = cp.guild_id"
+        "  AND gen.discord_id = cp.discord_id"
+        " WHERE cp.guild_id = ?"
+        "   AND (gen.status IS NULL OR gen.status != 'ready')"
+        " ORDER BY cp.uploaded_at ASC",
+        (str(guild_id),),
+    )
+    out = []
+    for row in rows:
+        did = str(row.get("discord_id"))
+        if cards.avatar_asset_path(did) is not None:
+            continue  # placed portrait — never in the queue
+        out.append({
+            "discord_id": did,
+            "golfplus_username": row.get("golfplus_username"),
+            "source": row.get("source"),
+            "portrait_status": row.get("portrait_status") or "none",
+            "likeness_uploaded_at": row.get("uploaded_at"),
+        })
+    return out
+
+
 async def get_player_card(db_path, guild_id, discord_id: str,
                           card_season: str = cards.CARD_SEASON
                           ) -> dict | None:
@@ -2103,6 +2313,7 @@ async def get_player_card(db_path, guild_id, discord_id: str,
             db_path, guild_id, discord_id)
         card["avatar_source"] = await get_card_photo_source(
             db_path, guild_id, discord_id)
+        await _attach_generated_portrait(db_path, guild_id, card)
     return await _apply_stash_asset(db_path, guild_id, card)
 
 
@@ -2122,6 +2333,7 @@ async def get_player_cards(db_path, guild_id,
     for card in cards_out:
         card["has_card_photo"] = has_photo
         card["avatar_source"] = source
+        await _attach_generated_portrait(db_path, guild_id, card)
         await _apply_stash_asset(db_path, guild_id, card)
     return cards_out
 
@@ -2148,6 +2360,8 @@ async def get_card_by_serial(db_path, serial: str) -> dict | None:
             db_path, card["guild_id"], card["discord_id"])
         card["avatar_source"] = await get_card_photo_source(
             db_path, card["guild_id"], card["discord_id"])
+        await _attach_generated_portrait(
+            db_path, card["guild_id"], card)
     return await _apply_stash_asset(
         db_path, card["guild_id"] if card else None, card)
 

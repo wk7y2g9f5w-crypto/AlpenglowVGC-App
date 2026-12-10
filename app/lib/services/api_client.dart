@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
@@ -112,9 +113,12 @@ class ApiClient {
         'Accept': 'application/json',
       };
 
-  /// Runs one request; on a definitive 401, renews the session once and
-  /// retries with the fresh token before decoding the response.
-  Future<dynamic> _send(
+  /// Runs one request and returns the raw response; on a definitive
+  /// 401, renews the session once and retries with the fresh token
+  /// before returning. [_send] decodes the response; byte endpoints
+  /// (portraits) use this directly so image bytes are never run
+  /// through the JSON decoder.
+  Future<http.Response> _sendRaw(
       Future<http.Response> Function(String tok) make) async {
     var tok = token;
     final live = liveToken?.call();
@@ -135,7 +139,14 @@ class ApiClient {
         // the session is left alone and this request's error surfaces.
       }
     }
-    return _decode(res);
+    return res;
+  }
+
+  /// Runs one request; on a definitive 401, renews the session once and
+  /// retries with the fresh token before decoding the response.
+  Future<dynamic> _send(
+      Future<http.Response> Function(String tok) make) async {
+    return _decode(await _sendRaw(make));
   }
 
   dynamic _decode(http.Response res) {
@@ -800,6 +811,42 @@ class ApiClient {
       if (e.statusCode == 404) return null;
       rethrow;
     }
+  }
+
+  /// Fetch the generated card portrait bytes (GET the card JSON's
+  /// `avatar_url`, e.g. `/api/players/<discord_id>/card/portrait`).
+  ///
+  /// The portrait endpoint is authenticated like any other card read,
+  /// so this goes through [_sendRaw] for the 401-renew-once behaviour.
+  /// The portrait is front art — visible under the same rules as the
+  /// card front (always visible; hide_stats only hides the back).
+  /// [version] is an optional cache-buster (the card's `updated_at`):
+  /// appended as `?v=...` so a regenerated portrait is never served
+  /// stale from an HTTP cache, without busting on every build. The
+  /// caller caches the bytes per URL + status + version and only
+  /// re-fetches when one of those changes. Returns null on 404 (no
+  /// portrait yet) so the caller falls back to the stash avatar /
+  /// placeholder; other errors throw ApiException.
+  Future<Uint8List?> fetchCardPortrait(String avatarUrl,
+      {String? version}) async {
+    final url = avatarUrl.trim();
+    if (url.isEmpty) return null;
+    var uri = url.startsWith('http://') || url.startsWith('https://')
+        ? Uri.parse(url)
+        : _uri(url);
+    final v = version?.trim();
+    if (v != null && v.isNotEmpty) {
+      uri = uri.replace(
+          queryParameters: {...uri.queryParameters, 'v': v});
+    }
+    final res = await _sendRaw(
+        (tok) => http.get(uri, headers: _headersFor(tok)));
+    if (res.statusCode == 404) return null;
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      // Throws the mapped ApiException for the status.
+      _decode(res);
+    }
+    return res.bodyBytes;
   }
 
   /// Hide (or show) the BACK of the caller's card from other

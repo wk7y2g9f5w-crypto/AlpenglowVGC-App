@@ -109,6 +109,10 @@ from src import cards  # noqa: E402  (db is imported lazily in
 # _card_source — the --place path never touches the database, so it
 # runs with plain python3; step 1 needs the project venv for aiosqlite)
 
+# The prompt builder lives in src/cards.py (shared with the API's
+# background portrait generator, 2026-12-09) — one prompt, one place.
+portrait_prompt = cards.portrait_prompt
+
 REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 APP_ROOT = os.path.join(REPO_ROOT, "..", "app")
 DEFAULT_ASSETS_DIR = os.path.normpath(
@@ -130,73 +134,6 @@ PHOTO_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 DEFAULT_STASH_DIR = os.path.expanduser(
     "~/workspace/goals/alpenglow-vgc-mobile-companion-app/files/"
     "avatar-stash")
-
-
-def portrait_prompt(features, has_photo, likeness_kind="photo"):
-    """Exact image-generation prompt for one player's portrait.
-
-    ``features`` is the stored random set (or the photo-derived
-    likeness, described the same way); ``has_photo`` says a likeness
-    reference is attached. ``likeness_kind`` is 'photo' (an uploaded
-    card photo) or 'golfplus' (the player's own Golf+ avatar photo) —
-    the prompt names the source so the generator reads the right
-    likeness. Defaults to 'photo': existing callers are unchanged.
-    """
-    hair_desc = (
-        "bald head, no hair"
-        if features["hair"] == "bald"
-        else f"{features['hair_colour']} {features['hair']} hair"
-    )
-    if has_photo and likeness_kind == "golfplus":
-        likeness = (
-            "Likeness: the attached Golf+ avatar image — use the "
-            "avatar's hair, facial hair and expression from the "
-            "image as the likeness. (This is the player's own Golf+ "
-            "avatar, pulled from their verified Golf+ account.) "
-        )
-    elif has_photo:
-        likeness = (
-            "Likeness: the attached card photo — use the person's "
-            "hair, facial hair and expression from the photo as the "
-            "likeness. "
-        )
-    else:
-        likeness = (
-            f"Features (chosen at random at mint time — this is a "
-            f"DIFFERENT person from the reference mascot, not a "
-            f"copy of him): "
-            f"{hair_desc}, "
-            f"{features['eyes']} {features['eye_colour']} eyes, "
-            f"{features['eyebrows']} eyebrows, {features['ears']} "
-            f"ears, {features['nose']} nose, "
-            f"{features['facial_hair']}, "
-            f"{features['expression']} expression. "
-        )
-    cap = (
-        "No cap — bare head, hair fully visible. "
-        if features["cap_style"] == "none"
-        else f"Cap: {features['cap_colour']} baseball cap, worn "
-        f"{features['cap_style']}. "
-    )
-    return (
-        "Josh-style GGA trading-card portrait, square head-and-shoulders "
-        "shot of a MALE golfer. THE HEAD IS ALWAYS A DIMPLED GOLF-BALL HEAD, Josh style: "
-        "chunky, dimpled white golf-ball head, no neck. Never a normal "
-        "human head. The hair, eyes, eyebrows, ears, nose and facial "
-        "hair come ONLY from the features above (or the photo) — do NOT "
-        "copy the reference mascot's swept-up dark hair, goatee or "
-        "mustache unless the features say so; this portrait must look "
-        "like a visibly different person from the reference. "
-        f"{likeness}"
-        f"{cap}"
-        f"Jersey: plain {features['jersey_colour']} jersey with NO "
-        f"number, NO text, NO logo. "
-        f"Background: {features['background']}. "
-        f"Pose: {features['pose']}. "
-        "Same painterly stadium-light style and quality as the "
-        "reference portrait. No text, no letters, no numbers, no "
-        "logos anywhere."
-    )
 
 
 def _registry_edit(path, discord_id):

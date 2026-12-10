@@ -104,6 +104,7 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
               TradingCardWidget(
                 card: _card!,
                 statsHidden: _card!.statsHidden,
+                portraitFetcher: widget.api.fetchCardPortrait,
               ),
             ],
           ],

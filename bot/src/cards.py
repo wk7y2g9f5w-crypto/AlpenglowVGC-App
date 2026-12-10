@@ -384,9 +384,100 @@ def avatar_asset_path(discord_id) -> str | None:
 # recorded in db.stash_avatar_claims — the DB is the live source of
 # truth for who holds what; registry.json is the generation record.
 # Precedence on the card: placed portrait (AVATAR_PORTRAITS) >
-# stash avatar > trait-drawn placeholder.
+# server-generated portrait (db.generated_portraits, served at
+# generated_portrait_url) > stash avatar > trait-drawn placeholder.
+# A generated portrait never replaces a placed portrait — generation
+# is skipped entirely for players who already have one.
 STASH_AVATAR_IDS = tuple(f"stash-{i:02d}" for i in range(1, 46))
 STASH_AVATAR_DIR = "assets/avatars/stash"
+
+
+def generated_portrait_url(discord_id) -> str:
+    """API route serving one player's server-generated portrait.
+
+    The portrait is stored server-side (db.generated_portraits) and
+    served authenticated — same visibility as the card front. Only
+    returned on the card JSON when a generated portrait is ready.
+    """
+    return f"/api/players/{str(discord_id).strip()}/card/portrait"
+
+
+def portrait_prompt(features, has_photo, likeness_kind="photo"):
+    """Exact image-generation prompt for one player's portrait.
+
+    Moved here from bot/generate_avatar_portrait.py (2026-12-09, server
+    portrait automation) so the bot script and the API's background
+    generator use the same prompt builder — one prompt, one place.
+
+    ``features`` is the stored random set (or the photo-derived
+    likeness, described the same way); ``has_photo`` says a likeness
+    reference is attached. ``likeness_kind`` is 'photo' (an uploaded
+    card photo) or 'golfplus' (the player's own Golf+ avatar photo) —
+    the prompt names the source so the generator reads the right
+    likeness. Defaults to 'photo': existing callers are unchanged.
+
+    Rules the prompt enforces (do not soften these): the head is
+    ALWAYS a dimpled golf-ball head, Josh style — never a human head;
+    the hair, eyes, eyebrows, ears, nose and facial hair come ONLY
+    from the stored random set (or the card photo) — never Josh's own
+    swept-up dark hair, goatee or mustache unless the set says so;
+    NO number / text / logo on the jersey.
+    """
+    hair_desc = (
+        "bald head, no hair"
+        if features["hair"] == "bald"
+        else f"{features['hair_colour']} {features['hair']} hair"
+    )
+    if has_photo and likeness_kind == "golfplus":
+        likeness = (
+            "Likeness: the attached Golf+ avatar image — use the "
+            "avatar's hair, facial hair and expression from the "
+            "image as the likeness. (This is the player's own Golf+ "
+            "avatar, pulled from their verified Golf+ account.) "
+        )
+    elif has_photo:
+        likeness = (
+            "Likeness: the attached card photo — use the person's "
+            "hair, facial hair and expression from the photo as the "
+            "likeness. "
+        )
+    else:
+        likeness = (
+            f"Features (chosen at random at mint time — this is a "
+            f"DIFFERENT person from the reference mascot, not a "
+            f"copy of him): "
+            f"{hair_desc}, "
+            f"{features['eyes']} {features['eye_colour']} eyes, "
+            f"{features['eyebrows']} eyebrows, {features['ears']} "
+            f"ears, {features['nose']} nose, "
+            f"{features['facial_hair']}, "
+            f"{features['expression']} expression. "
+        )
+    cap = (
+        "No cap — bare head, hair fully visible. "
+        if features["cap_style"] == "none"
+        else f"Cap: {features['cap_colour']} baseball cap, worn "
+        f"{features['cap_style']}. "
+    )
+    return (
+        "Josh-style GGA trading-card portrait, square head-and-shoulders "
+        "shot of a MALE golfer. THE HEAD IS ALWAYS A DIMPLED GOLF-BALL HEAD, Josh style: "
+        "chunky, dimpled white golf-ball head, no neck. Never a normal "
+        "human head. The hair, eyes, eyebrows, ears, nose and facial "
+        "hair come ONLY from the features above (or the photo) — do NOT "
+        "copy the reference mascot's swept-up dark hair, goatee or "
+        "mustache unless the features say so; this portrait must look "
+        "like a visibly different person from the reference. "
+        f"{likeness}"
+        f"{cap}"
+        f"Jersey: plain {features['jersey_colour']} jersey with NO "
+        f"number, NO text, NO logo. "
+        f"Background: {features['background']}. "
+        f"Pose: {features['pose']}. "
+        "Same painterly stadium-light style and quality as the "
+        "reference portrait. No text, no letters, no numbers, no "
+        "logos anywhere."
+    )
 
 
 def stash_avatar_asset_path(stash_id) -> str | None:

@@ -5,10 +5,24 @@
 // with explicit durations instead of pumpAndSettle (which never
 // settles while the timer is alive).
 
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:alpenglow_vgc/models/models.dart';
 import 'package:alpenglow_vgc/widgets/trading_card.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+/// A 1x1 transparent PNG, for stubbing a generated portrait fetch.
+final Uint8List _pngBytes = base64Decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==');
+
+/// True when the widget tree holds an [Image] backed by [T].
+bool _hasImageOf<T extends ImageProvider>(WidgetTester tester) =>
+    find
+        .byWidgetPredicate((w) => w is Image && w.image is T)
+        .evaluate()
+        .isNotEmpty;
 
 Map<String, dynamic> _alumecCardJson() => {
       'id': 1,
@@ -65,7 +79,10 @@ Map<String, dynamic> _alumecCardJson() => {
     };
 
 Future<void> _pumpCard(WidgetTester tester, TradingCard card,
-    {double width = 360, Key? key, bool statsHidden = false}) async {
+    {double width = 360,
+    Key? key,
+    bool statsHidden = false,
+    PortraitFetcher? portraitFetcher}) async {
   await tester.pumpWidget(
     MaterialApp(
       home: Scaffold(
@@ -76,13 +93,24 @@ Future<void> _pumpCard(WidgetTester tester, TradingCard card,
             child: SizedBox(
                 width: width,
                 child: TradingCardWidget(
-                    key: key, card: card, statsHidden: statsHidden)),
+                    key: key,
+                    card: card,
+                    statsHidden: statsHidden,
+                    portraitFetcher: portraitFetcher)),
           ),
         ),
       ),
     ),
   );
   await tester.pump();
+}
+
+/// Pump enough frames for a portrait fetch future + image decode to
+/// land (the fetch resolves on a microtask, the decode is async).
+Future<void> _settlePortrait(WidgetTester tester) async {
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 100));
+  await tester.pump(const Duration(milliseconds: 100));
 }
 
 /// Advance the auto-spin/flip timer by [ticks] 16ms steps.
@@ -378,5 +406,220 @@ void main() {
     });
     expect(plain.hideStats, isFalse);
     expect(plain.statsHidden, isFalse);
+  });
+
+  test('generated portrait fields parse, missing tolerated', () {
+    // Portrait automation (2026-12-09): card JSON gains avatar_url +
+    // portrait_status. Older payloads without them parse to null.
+    final ready = TradingCard.fromJson({
+      'golfplus_username': 'Bob',
+      'discord_id': '999',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0009',
+      'rarity': 'common',
+      'avatar_url': '/api/players/999/card/portrait',
+      'portrait_status': 'ready',
+    });
+    expect(ready.avatarUrl, '/api/players/999/card/portrait');
+    expect(ready.portraitStatus, 'ready');
+    expect(ready.portraitReady, isTrue);
+    expect(ready.portraitPending, isFalse);
+
+    final pending = TradingCard.fromJson({
+      'golfplus_username': 'Bob',
+      'discord_id': '999',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0009',
+      'rarity': 'common',
+      'avatar_url': '/api/players/999/card/portrait',
+      'portrait_status': 'pending',
+    });
+    expect(pending.portraitReady, isFalse);
+    expect(pending.portraitPending, isTrue);
+
+    // Ready without a URL is not showable; failed is not ready.
+    final noUrl = TradingCard.fromJson({
+      'golfplus_username': 'Bob',
+      'discord_id': '999',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0009',
+      'rarity': 'common',
+      'portrait_status': 'ready',
+    });
+    expect(noUrl.avatarUrl, isNull);
+    expect(noUrl.portraitReady, isFalse);
+    final failed = TradingCard.fromJson({
+      'golfplus_username': 'Bob',
+      'discord_id': '999',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0009',
+      'rarity': 'common',
+      'avatar_url': '/api/players/999/card/portrait',
+      'portrait_status': 'failed',
+    });
+    expect(failed.portraitReady, isFalse);
+    expect(failed.portraitPending, isFalse);
+
+    // Blank URL / status and older payloads: null, never a crash.
+    final blank = TradingCard.fromJson({
+      'golfplus_username': 'Bob',
+      'discord_id': '999',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0009',
+      'rarity': 'common',
+      'avatar_url': '   ',
+      'portrait_status': '  ',
+    });
+    expect(blank.avatarUrl, isNull);
+    expect(blank.portraitStatus, isNull);
+    expect(blank.portraitReady, isFalse);
+    final old = TradingCard.fromJson({
+      'golfplus_username': 'Bob',
+      'discord_id': '999',
+      'card_season': 'S1',
+      'serial': 'GGA-S1-0009',
+      'rarity': 'common',
+    });
+    expect(old.avatarUrl, isNull);
+    expect(old.portraitStatus, isNull);
+    expect(old.portraitReady, isFalse);
+    expect(old.portraitPending, isFalse);
+  });
+
+  testWidgets('generated portrait shown when avatar_url + ready',
+      (WidgetTester tester) async {
+    final json = _alumecCardJson()
+      ..['avatar_url'] = '/api/players/636300639814549513/card/portrait'
+      ..['portrait_status'] = 'ready';
+    final card = TradingCard.fromJson(json);
+    expect(card.portraitReady, isTrue);
+    await _pumpCard(tester, card,
+        portraitFetcher: (url, {version}) async => _pngBytes);
+    await _settlePortrait(tester);
+
+    // The fetched bytes are the art — a memory image, not the
+    // placeholder's initials.
+    expect(_hasImageOf<MemoryImage>(tester), isTrue);
+    expect(find.text('AL'), findsNothing);
+  });
+
+  testWidgets('placed portrait still wins over avatar_url',
+      (WidgetTester tester) async {
+    final json = _alumecCardJson()
+      ..['avatar_asset'] = 'assets/avatars/636300639814549513.webp'
+      ..['avatar_url'] = '/api/players/636300639814549513/card/portrait'
+      ..['portrait_status'] = 'ready';
+    final card = TradingCard.fromJson(json);
+    var calls = 0;
+    await _pumpCard(tester, card, portraitFetcher: (url, {version}) async {
+      calls++;
+      return _pngBytes;
+    });
+    await _settlePortrait(tester);
+    await _tick(tester, 10);
+
+    // The bundled portrait is the art and the generated one is never
+    // even fetched.
+    expect(calls, 0);
+    expect(_hasImageOf<AssetImage>(tester), isTrue);
+    expect(_hasImageOf<MemoryImage>(tester), isFalse);
+  });
+
+  testWidgets('pending portrait falls back to placeholder, no fetch',
+      (WidgetTester tester) async {
+    final json = _alumecCardJson()
+      ..['avatar_url'] = '/api/players/636300639814549513/card/portrait'
+      ..['portrait_status'] = 'pending';
+    final card = TradingCard.fromJson(json);
+    var calls = 0;
+    await _pumpCard(tester, card, portraitFetcher: (url, {version}) async {
+      calls++;
+      return _pngBytes;
+    });
+    await _settlePortrait(tester);
+
+    // Still generating: stash/placeholder art, no fetch, no spinner
+    // over the art — just the quiet note under the card.
+    expect(calls, 0);
+    expect(_hasImageOf<MemoryImage>(tester), isFalse);
+    expect(find.text('AL'), findsOneWidget);
+    expect(find.text('Portrait generating…'), findsOneWidget);
+  });
+
+  testWidgets('failed portrait falls back silently, no note',
+      (WidgetTester tester) async {
+    final json = _alumecCardJson()
+      ..['avatar_url'] = '/api/players/636300639814549513/card/portrait'
+      ..['portrait_status'] = 'failed';
+    final card = TradingCard.fromJson(json);
+    var calls = 0;
+    await _pumpCard(tester, card, portraitFetcher: (url, {version}) async {
+      calls++;
+      return _pngBytes;
+    });
+    await _settlePortrait(tester);
+
+    expect(calls, 0);
+    expect(_hasImageOf<MemoryImage>(tester), isFalse);
+    expect(find.text('AL'), findsOneWidget);
+    // No error banner on the card for a failed generation.
+    expect(find.text('Portrait generating…'), findsNothing);
+  });
+
+  testWidgets('portrait fetch error or 404 falls back to placeholder',
+      (WidgetTester tester) async {
+    final json = _alumecCardJson()
+      ..['avatar_url'] = '/api/players/636300639814549513/card/portrait'
+      ..['portrait_status'] = 'ready';
+    final card = TradingCard.fromJson(json);
+
+    // Network/auth error while fetching.
+    await _pumpCard(tester, card, portraitFetcher: (url, {version}) async {
+      throw StateError('boom');
+    });
+    await _settlePortrait(tester);
+    expect(_hasImageOf<MemoryImage>(tester), isFalse);
+    expect(find.text('AL'), findsOneWidget);
+
+    // 404 (fetcher returns null): same fallback, no crash.
+    await _pumpCard(tester, card,
+        key: const ValueKey('null-fetch'),
+        portraitFetcher: (url, {version}) async => null);
+    await _settlePortrait(tester);
+    expect(_hasImageOf<MemoryImage>(tester), isFalse);
+    expect(find.text('AL'), findsOneWidget);
+  });
+
+  testWidgets('portrait fetched once per version, refetched on change',
+      (WidgetTester tester) async {
+    var calls = 0;
+    String? lastVersion;
+    Future<Uint8List?> countingFetch(String url, {String? version}) async {
+      calls++;
+      lastVersion = version;
+      return _pngBytes;
+    }
+
+    final json = _alumecCardJson()
+      ..['avatar_url'] = '/api/players/636300639814549513/card/portrait'
+      ..['portrait_status'] = 'ready';
+    final card = TradingCard.fromJson(json);
+    await _pumpCard(tester, card, portraitFetcher: countingFetch);
+    await _settlePortrait(tester);
+    // The spin timer rebuilds every 16ms — none of those rebuilds
+    // re-fetches.
+    await _tick(tester, 20);
+    expect(calls, 1);
+    expect(lastVersion, '2026-12-09T08:20:00+00:00');
+    expect(_hasImageOf<MemoryImage>(tester), isTrue);
+
+    // Same URL, new updated_at (portrait regenerated): one refetch.
+    final refreshed = TradingCard.fromJson(json
+      ..['updated_at'] = '2026-12-09T19:00:00+00:00');
+    await _pumpCard(tester, refreshed, portraitFetcher: countingFetch);
+    await _settlePortrait(tester);
+    expect(calls, 2);
+    expect(lastVersion, '2026-12-09T19:00:00+00:00');
+    expect(_hasImageOf<MemoryImage>(tester), isTrue);
   });
 }

@@ -243,7 +243,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
               ],
             ),
             const SizedBox(height: 8),
-            TradingCardWidget(card: card),
+            TradingCardWidget(
+                card: card, portraitFetcher: _api.fetchCardPortrait),
             const SizedBox(height: 12),
             _buildCardPhotoSection(card),
           ],

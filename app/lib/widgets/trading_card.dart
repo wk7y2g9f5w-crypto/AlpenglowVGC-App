@@ -1,10 +1,19 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
 import '../models/models.dart';
+
+/// Fetches generated portrait bytes for a card's `avatar_url`
+/// (authenticated GET — see ApiClient.fetchCardPortrait). [version]
+/// is the cache-buster (the card's `updated_at`). Injected so the
+/// widget stays testable without a network and so both card screens
+/// (own + public profile) supply the same fetch.
+typedef PortraitFetcher = Future<Uint8List?> Function(String avatarUrl,
+    {String? version});
 
 /// GGA trading card, top of the Profile tab.
 ///
@@ -28,8 +37,17 @@ class TradingCardWidget extends StatefulWidget {
   /// a "Stats hidden by this player" message instead of the stats.
   final bool statsHidden;
 
+  /// Fetches the generated portrait bytes for the card's `avatar_url`
+  /// (see [PortraitFetcher]). Null when the caller can't fetch — the
+  /// card then shows the stash avatar / placeholder for generated
+  /// portraits, exactly as before this feature existed.
+  final PortraitFetcher? portraitFetcher;
+
   const TradingCardWidget(
-      {super.key, required this.card, this.statsHidden = false});
+      {super.key,
+      required this.card,
+      this.statsHidden = false,
+      this.portraitFetcher});
 
   @override
   State<TradingCardWidget> createState() => _TradingCardWidgetState();
@@ -154,6 +172,7 @@ class _TradingCardWidgetState extends State<TradingCardWidget> {
                         front: true,
                         width: width,
                         height: height,
+                        portraitFetcher: widget.portraitFetcher,
                       ),
                     ),
                     // Back face, rotated 180 so it reads correctly after
@@ -200,6 +219,17 @@ class _TradingCardWidgetState extends State<TradingCardWidget> {
           'Drag to spin • Tap card to flip',
           style: TextStyle(color: Colors.grey, fontSize: 12),
         ),
+        // The portrait is still being generated server-side: the card
+        // keeps showing the stash avatar / placeholder meanwhile —
+        // no spinner over the art, just this quiet note.
+        if (widget.card.portraitPending)
+          const Padding(
+            padding: EdgeInsets.only(top: 2),
+            child: Text(
+              'Portrait generating…',
+              style: TextStyle(color: Colors.grey, fontSize: 12),
+            ),
+          ),
       ],
     );
   }
@@ -308,12 +338,17 @@ class _CardFace extends StatelessWidget {
   /// TradingCardWidget.statsHidden).
   final bool statsHidden;
 
+  /// Fetches the generated portrait bytes (see [PortraitFetcher]) —
+  /// only the front face uses it.
+  final PortraitFetcher? portraitFetcher;
+
   const _CardFace({
     required this.card,
     required this.front,
     required this.width,
     required this.height,
     this.statsHidden = false,
+    this.portraitFetcher,
   });
 
   /// Scale factor for every size on the face: 1.0 at the 360px design
@@ -604,6 +639,13 @@ class _CardFace extends StatelessWidget {
             traits: card.avatarFeatures ?? card.avatarTraits,
             initials: _initials(card.golfplusUsername),
             avatarAsset: card.avatarAsset,
+            // Generated portrait (portrait automation, 2026-12-09):
+            // shown only when the card carries no placed portrait —
+            // placed portraits (incl. stash avatars) always win.
+            avatarUrl: card.avatarUrl,
+            portraitStatus: card.portraitStatus,
+            portraitVersion: card.updatedAt,
+            portraitFetcher: portraitFetcher,
           ),
         ),
         SizedBox(height: _d(10)),
@@ -835,27 +877,118 @@ String _initials(String name) {
 
 /// Avatar art on the front face.
 ///
-/// When the card carries a generated portrait ([avatarAsset], e.g.
-/// Alumec's Josh portrait at `assets/avatars/636300639814549513.webp`)
-/// the portrait is the art — that is the quality bar Cayden wants for
-/// every avatar in the app (2026-12-09). The trait-drawn golf-ball
-/// head below is ONLY the fallback for players with no portrait yet,
-/// and a portrait that fails to load falls back to it too instead of
-/// showing a broken image.
-class _AvatarArt extends StatelessWidget {
+/// Precedence (portrait automation, 2026-12-09): a placed portrait
+/// ([avatarAsset] — a bundled generated portrait or a stash avatar)
+/// wins, then the server-generated portrait at [avatarUrl] when the
+/// card says it is ready, then the trait-drawn golf-ball head below
+/// (only for players with no portrait yet). A generated portrait
+/// that fails to load — fetch error, 404, bad bytes — falls back to
+/// the placeholder too, never a broken image. While the portrait is
+/// still generating ("pending") the placeholder shows and no fetch
+/// is attempted; the "Portrait generating…" note under the card says
+/// so (see TradingCardWidget).
+class _AvatarArt extends StatefulWidget {
   final AvatarTraits traits;
   final String initials;
   final String? avatarAsset;
+
+  /// Generated portrait URL from the card JSON (`avatar_url`).
+  final String? avatarUrl;
+
+  /// Portrait generation state (`portrait_status`):
+  /// "pending" | "ready" | "failed" | "none" | null.
+  final String? portraitStatus;
+
+  /// Cache-buster for the generated portrait (the card's
+  /// `updated_at`).
+  final String? portraitVersion;
+
+  /// Fetches the portrait bytes (see [PortraitFetcher]).
+  final PortraitFetcher? portraitFetcher;
 
   const _AvatarArt({
     required this.traits,
     required this.initials,
     this.avatarAsset,
+    this.avatarUrl,
+    this.portraitStatus,
+    this.portraitVersion,
+    this.portraitFetcher,
   });
 
   @override
+  State<_AvatarArt> createState() => _AvatarArtState();
+}
+
+class _AvatarArtState extends State<_AvatarArt> {
+  /// Fetched portrait bytes, or null while loading / on failure /
+  /// when no generated portrait applies (the placeholder shows).
+  Uint8List? _bytes;
+
+  /// Cache key of the portrait the current [_bytes] belong to (or
+  /// null when no fetch is in flight / applies).
+  String? _loadedKey;
+
+  /// Cache key for the generated portrait: URL + status + version.
+  /// The fetch re-runs only when one of those changes — never on
+  /// every build (the card's 16ms spin timer rebuilds constantly).
+  /// A regenerated portrait is picked up via the pending → ready
+  /// transition or the `updated_at` bump on the card.
+  String? get _cacheKey {
+    final url = widget.avatarUrl;
+    if (url == null || url.isEmpty) return null;
+    return '$url|${widget.portraitStatus}|${widget.portraitVersion}';
+  }
+
+  /// True when the generated portrait is the face to show: no placed
+  /// portrait (placed portraits and stash avatars always win) and the
+  /// server says a portrait is ready at this URL.
+  bool get _generatedApplies =>
+      (widget.avatarAsset == null || widget.avatarAsset!.isEmpty) &&
+      widget.portraitStatus == 'ready' &&
+      widget.avatarUrl != null &&
+      widget.avatarUrl!.isNotEmpty;
+
+  @override
+  void initState() {
+    super.initState();
+    _maybeLoad();
+  }
+
+  @override
+  void didUpdateWidget(covariant _AvatarArt oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _maybeLoad();
+  }
+
+  void _maybeLoad() {
+    final key = _generatedApplies ? _cacheKey : null;
+    if (key == _loadedKey) return;
+    // New key (or no portrait any more): drop the old bytes — the
+    // placeholder shows until the new fetch lands. Direct assignment
+    // (no setState): initState / didUpdateWidget already build after
+    // this, and the fetch completion below calls setState.
+    _loadedKey = key;
+    _bytes = null;
+    final fetcher = widget.portraitFetcher;
+    final url = widget.avatarUrl;
+    if (key == null || fetcher == null || url == null) return;
+    fetcher(url, version: widget.portraitVersion).then((bytes) {
+      if (!mounted || _loadedKey != key) return;
+      setState(() {
+        // Null / empty = 404 or no portrait yet: fall back silently.
+        _bytes = (bytes != null && bytes.isNotEmpty) ? bytes : null;
+      });
+    }).catchError((_) {
+      if (!mounted || _loadedKey != key) return;
+      // Fetch failed: stay on the placeholder, never a broken image.
+      setState(() => _bytes = null);
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final asset = avatarAsset;
+    final asset = widget.avatarAsset;
     if (asset != null && asset.isNotEmpty) {
       return ClipRRect(
         borderRadius: BorderRadius.circular(12),
@@ -867,6 +1000,25 @@ class _AvatarArt extends StatelessWidget {
           alignment: Alignment.topCenter,
           width: double.infinity,
           height: double.infinity,
+          errorBuilder: (context, error, stackTrace) =>
+              _buildPlaceholder(),
+        ),
+      );
+    }
+    final bytes = _bytes;
+    if (bytes != null) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: Image.memory(
+          bytes,
+          fit: BoxFit.cover,
+          // Same framing as the placed portrait.
+          alignment: Alignment.topCenter,
+          width: double.infinity,
+          height: double.infinity,
+          // The spin timer rebuilds every 16ms; don't flash the
+          // placeholder on rebuilds while the bytes are in hand.
+          gaplessPlayback: true,
           errorBuilder: (context, error, stackTrace) =>
               _buildPlaceholder(),
         ),
@@ -884,21 +1036,21 @@ class _AvatarArt extends StatelessWidget {
         final headR = headD / 2;
         // Shoulders sit at the bottom; the head overlaps them.
         final shoulderH = h * 0.30;
-        final jersey = _traitColor(traits.jerseyColour, _fallbackJersey);
-        final cap = _traitColor(traits.capColour, _fallbackCap);
+        final jersey = _traitColor(widget.traits.jerseyColour, _fallbackJersey);
+        final cap = _traitColor(widget.traits.capColour, _fallbackCap);
         final initialsColor = jersey.computeLuminance() > 0.6
             ? Colors.black87
             : Colors.white;
         return Container(
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(12),
-            gradient: _backgroundGradient(traits.background),
+            gradient: _backgroundGradient(widget.traits.background),
           ),
           clipBehavior: Clip.antiAlias,
           child: Stack(
             clipBehavior: Clip.none,
             children: [
-              ..._backgroundLights(traits.background, w, h),
+              ..._backgroundLights(widget.traits.background, w, h),
               // Shoulders / jersey.
               Positioned(
                 left: w * 0.08,
@@ -914,7 +1066,7 @@ class _AvatarArt extends StatelessWidget {
                   ),
                   alignment: Alignment.center,
                   child: Text(
-                    initials,
+                    widget.initials,
                     style: TextStyle(
                       color: initialsColor,
                       fontSize: 18,
@@ -926,16 +1078,16 @@ class _AvatarArt extends StatelessWidget {
               ),
               // Club over the shoulder / in hand (trait poses that
               // carry one); arms-crossed / pointing carry none.
-              if (traits.pose == 'club over shoulder' ||
-                  traits.pose == 'club in hand')
+              if (widget.traits.pose == 'club over shoulder' ||
+                  widget.traits.pose == 'club in hand')
                 Positioned(
                   right: w * 0.06,
-                  top: traits.pose == 'club over shoulder'
+                  top: widget.traits.pose == 'club over shoulder'
                       ? h * 0.08
                       : h * 0.30,
                   child: Transform.rotate(
                     angle:
-                        traits.pose == 'club over shoulder' ? -0.5 : 0.12,
+                        widget.traits.pose == 'club over shoulder' ? -0.5 : 0.12,
                     child: _ClubMark(height: h * 0.52),
                   ),
                 ),
@@ -947,8 +1099,8 @@ class _AvatarArt extends StatelessWidget {
                 height: headD,
                 child: CustomPaint(
                   painter: _BallFacePainter(
-                    facialHair: traits.facialHair,
-                    expression: traits.expression,
+                    facialHair: widget.traits.facialHair,
+                    expression: widget.traits.expression,
                   ),
                 ),
               ),
@@ -960,7 +1112,7 @@ class _AvatarArt extends StatelessWidget {
                 height: headR * 0.92,
                 child: _CapMark(
                     color: cap,
-                    backwards: traits.capStyle == 'backwards'),
+                    backwards: widget.traits.capStyle == 'backwards'),
               ),
             ],
           ),

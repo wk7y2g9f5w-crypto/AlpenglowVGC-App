@@ -1856,7 +1856,20 @@ class TradingCard {
   /// player has no portrait yet — then the card shows the
   /// trait-drawn placeholder instead. Set by the API
   /// (`avatar_asset` on the card JSON, see bot/src/cards.py).
+  /// A placed portrait ALWAYS wins over a generated one (below).
   final String? avatarAsset;
+
+  /// URL path to the server-generated portrait (e.g.
+  /// `/api/players/<discord_id>/card/portrait`), or null when no
+  /// generated portrait exists. Fetched with auth (see
+  /// ApiClient.fetchCardPortrait) — never hotlinked raw, and never
+  /// shown when a placed portrait ([avatarAsset]) exists.
+  final String? avatarUrl;
+
+  /// Portrait generation state from the card JSON
+  /// (`portrait_status`): "pending" | "ready" | "failed" | "none".
+  /// Null on older API responses that predate portrait automation.
+  final String? portraitStatus;
 
   /// Hide-my-stats (Cayden, 2026-12-09): true when the owner hid
   /// the BACK of their card from other players. The front — avatar,
@@ -1884,6 +1897,8 @@ class TradingCard {
     this.featured,
     required this.avatarTraits,
     this.avatarAsset,
+    this.avatarUrl,
+    this.portraitStatus,
     this.avatarFeatures,
     this.hasCardPhoto = false,
     this.avatarSource,
@@ -1919,6 +1934,13 @@ class TradingCard {
       avatarAsset: (j['avatar_asset'] as String?)?.trim().isNotEmpty == true
           ? (j['avatar_asset'] as String).trim()
           : null,
+      avatarUrl: (j['avatar_url'] as String?)?.trim().isNotEmpty == true
+          ? (j['avatar_url'] as String).trim()
+          : null,
+      portraitStatus:
+          (j['portrait_status'] as String?)?.trim().isNotEmpty == true
+              ? (j['portrait_status'] as String).trim().toLowerCase()
+              : null,
       avatarFeatures: featuresRaw is Map<String, dynamic>
           ? AvatarTraits.fromJson(featuresRaw)
           : null,
@@ -1943,6 +1965,17 @@ class TradingCard {
   String get rarityLabel => rarity.toUpperCase();
 
   bool get isPartial => stats?.partial ?? true;
+
+  /// True when a generated portrait is ready to show: the server has
+  /// a portrait at [avatarUrl] and says it is ready. A placed
+  /// portrait ([avatarAsset]) still wins — the widget checks that
+  /// first, so this getter alone never overrides one.
+  bool get portraitReady =>
+      avatarUrl != null && portraitStatus == 'ready';
+
+  /// True while the server is still generating the portrait — the
+  /// card keeps showing the stash avatar / placeholder meanwhile.
+  bool get portraitPending => portraitStatus == 'pending';
 }
 
 /// Frozen Golf+ stats snapshot on a card. Rounds / holes / shots are
