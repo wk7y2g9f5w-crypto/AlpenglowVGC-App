@@ -8,7 +8,7 @@ class ScorecardGridCard {
   final String title;
 
   /// Header in place of the plain [title] text — a real player's
-  /// mini trading card + name. Team columns leave this null and keep
+  /// avatar head + name. Team columns leave this null and keep
   /// the plain team name.
   final Widget? titleWidget;
   final List<int?> scores;

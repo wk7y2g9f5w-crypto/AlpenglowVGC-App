@@ -20,10 +20,13 @@ import 'dart:typed_data';
 
 import 'package:alpenglow_vgc/models/models.dart';
 import 'package:alpenglow_vgc/screens/player_profile_screen.dart';
+import 'package:alpenglow_vgc/screens/profile_screen.dart';
+import 'package:alpenglow_vgc/services/auth.dart';
 import 'package:alpenglow_vgc/services/api_client.dart';
 import 'package:alpenglow_vgc/widgets/repull_card_dialog.dart';
 import 'package:alpenglow_vgc/widgets/trading_card.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -32,14 +35,20 @@ final Uint8List _pngBytes = base64Decode(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==');
 
 Map<String, dynamic> _cardJson(
-        {int freeRepulls = 1, int cost = 0, String discordId = '123'}) => {
+        {int freeRepulls = 1,
+        int cost = 0,
+        String discordId = '123',
+        int foilTier = 0,
+        String rarity = 'common',
+        String? artworkKind,
+        String? artworkScene}) => {
       'id': 1,
       'guild_id': '1552784688576466994',
       'discord_id': discordId,
       'golfplus_username': 'Alumec',
       'card_season': 'S1',
       'serial': 'GGA-S1-0001',
-      'rarity': 'common',
+      'rarity': rarity,
       'edition': '1/1',
       'minted_at': '2026-12-10T08:20:00+00:00',
       'updated_at': '2026-12-10T08:20:00+00:00',
@@ -52,6 +61,9 @@ Map<String, dynamic> _cardJson(
       'portrait_status': 'none',
       'repull_cost_credits': cost,
       'free_repulls_available': freeRepulls,
+      'foil_tier': foilTier,
+      'artwork_kind': artworkKind,
+      'artwork_scene': artworkScene,
     };
 
 const _allPacks = <PackTier>[
@@ -95,6 +107,7 @@ class _FakeApiClient extends ApiClient {
 
   int cardCalls = 0;
   int repullCalls = 0;
+  int tierCalls = 0;
 
   /// The pack tier the last re-pull was rolled with.
   String? repulledTier;
@@ -130,7 +143,30 @@ class _FakeApiClient extends ApiClient {
   Future<PlayerMe> getMe() async => me;
 
   @override
-  Future<List<PackTier>> getPackTiers() async => servedTiers;
+  Future<List<PackTier>> getPackTiers() async {
+    tierCalls++;
+    return servedTiers;
+  }
+
+  // Profile-screen loads (the foil two-step runs there too).
+  @override
+  Future<TradingCard?> getMyTradingCard() async =>
+      TradingCard.fromJson(servedCard);
+
+  @override
+  Future<Map<String, dynamic>> getMyStats() async => {};
+
+  @override
+  Future<PlayerShotStats> getPlayerStats(String key) async =>
+      throw ApiException('none', statusCode: 404);
+
+  @override
+  Future<List<Tournament>> getTournaments({String? league}) async => [];
+
+  @override
+  Future<Map<String, PlayerCardAvatar>> getCardAvatars(
+          List<String> discordIds) async =>
+      {for (final id in discordIds) id: PlayerCardAvatar(discordId: id)};
 
   @override
   Future<CardRepullResult> repullMyTradingCard(
@@ -239,12 +275,13 @@ void main() {
           findsOneWidget);
       expect(find.textContaining('complete stats stay locked'),
           findsOneWidget);
-      expect(find.textContaining('118 combinations'), findsOneWidget);
-      expect(find.textContaining('first copy of a combination'),
-          findsOneWidget);
-      expect(find.textContaining('Repeats are not added automatically'),
-          findsOneWidget);
-      expect(find.textContaining('unlimited extras'), findsOneWidget);
+      // The Vault is rolled back (2026-12-11): no 118, no first
+      // copy, no manual extras — and history is not a way back.
+      expect(find.textContaining('118'), findsNothing);
+      expect(find.textContaining('Vault'), findsNothing);
+      expect(find.textContaining('first copy'), findsNothing);
+      expect(find.textContaining('unlimited extras'), findsNothing);
+      expect(find.textContaining('no switching back'), findsOneWidget);
       expect(find.textContaining('1-in-5 chance of championship'),
           findsOneWidget);
       expect(find.textContaining('assigned full-art scene'),
@@ -485,6 +522,141 @@ void main() {
           findsOneWidget);
     });
 
+
+    // Foil two-step (Cayden, 2026-12-11): "I want to make it a 2
+    // step to re roll a foiled card. I don't want people
+    // accidentally re rolling a foiled card."
+    Map<String, dynamic> foilCard() => _cardJson(
+        foilTier: 3,
+        rarity: 'epic',
+        artworkKind: 'full_art',
+        artworkScene: 'mountain ranges');
+
+    Future<void> toWarning(WidgetTester tester) async {
+      final button = find.text('Re-pull my card');
+      if (button.evaluate().isEmpty) {
+        await tester.scrollUntilVisible(button, 200);
+      } else {
+        await tester.ensureVisible(button.first);
+      }
+      await tester.pump();
+      await tester.tap(find.text('Re-pull my card').first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text('Re-pull your card?'), findsOneWidget);
+      await tester.tap(find.widgetWithText(FilledButton, 'Re-pull card'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      // Step two, before any pack: exactly what is being given up.
+      expect(find.byKey(const Key('foil-reroll-warning')), findsOneWidget);
+      expect(find.text('Re-roll your Tier 3 foil?'), findsOneWidget);
+      expect(find.textContaining('Tier 3 foil, Epic'), findsOneWidget);
+      expect(find.textContaining('Full art · mountain ranges'),
+          findsOneWidget);
+      expect(find.textContaining('lower foil tier or no foil at all'),
+          findsOneWidget);
+      expect(find.textContaining('no switching back'), findsOneWidget);
+      expect(find.text('Yes, re-roll my foil'), findsOneWidget);
+      expect(find.byKey(const Key('pack-option-0')), findsNothing);
+    }
+
+    testWidgets('foiled, own player profile: cancel step two, '
+        'nothing consumed', (tester) async {
+      final api = _FakeApiClient()..servedCard = foilCard();
+      await pumpScreen(tester, api);
+      await toWarning(tester);
+      await tester.tap(find.text('Cancel'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byKey(const Key('foil-reroll-warning')), findsNothing);
+      expect(find.byKey(const Key('pack-option-0')), findsNothing);
+      expect(api.repullCalls, 0);
+      expect(api.tierCalls, 0);
+    });
+
+    testWidgets('foiled, own player profile: exact button opens '
+        'the pack, roll still at the slice', (tester) async {
+      final api = _FakeApiClient()..servedCard = foilCard();
+      await pumpScreen(tester, api);
+      await toWarning(tester);
+      await tester.tap(
+          find.widgetWithText(FilledButton, 'Yes, re-roll my foil'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byKey(const Key('pack-option-0')), findsOneWidget);
+      expect(api.repullCalls, 0); // nothing before the slice
+      await closePack(tester);
+      expect(api.repullCalls, 1);
+    });
+
+    testWidgets('foiled, Profile: same two steps, no Vault UI, '
+        'backing out consumes nothing', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final api = _FakeApiClient()..servedCard = foilCard();
+      await tester.pumpWidget(MaterialApp(
+        home: ProfileScreen(
+          auth: AuthService(const FlutterSecureStorage()),
+          settings: SettingsService(prefs),
+          api: api,
+        ),
+      ));
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      // Vault screen, indicator, 118 copy and Use-current are gone.
+      expect(find.textContaining('Vault'), findsNothing);
+      expect(find.textContaining('118'), findsNothing);
+      expect(find.text('Use current card'), findsNothing);
+      expect(find.byKey(const Key('profile-card-vault')), findsNothing);
+      await toWarning(tester);
+      // Tap outside the warning: backed out, nothing consumed.
+      await tester.tapAt(const Offset(8, 8));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byKey(const Key('foil-reroll-warning')), findsNothing);
+      expect(find.byKey(const Key('pack-option-0')), findsNothing);
+      expect(api.repullCalls, 0);
+      expect(api.tierCalls, 0);
+      // And the exact button is the way through on Profile too.
+      await toWarning(tester);
+      await tester.tap(
+          find.widgetWithText(FilledButton, 'Yes, re-roll my foil'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byKey(const Key('pack-option-0')), findsOneWidget);
+      expect(api.repullCalls, 0);
+      await tester.ensureVisible(find.byKey(const Key('pack-skip')));
+      await tester.tap(find.byKey(const Key('pack-skip')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(api.repullCalls, 0);
+    });
+
+    testWidgets('non-foil stays one step straight to the pack',
+        (tester) async {
+      final api = _FakeApiClient();
+      await pumpScreen(tester, api);
+      await tester.scrollUntilVisible(find.text('Re-pull my card'), 200);
+      await tester.pump();
+      await tester.tap(find.text('Re-pull my card'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(find.widgetWithText(FilledButton, 'Re-pull card'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byKey(const Key('foil-reroll-warning')), findsNothing);
+      expect(find.byKey(const Key('pack-option-0')), findsOneWidget);
+      expect(api.repullCalls, 0);
+      await tester.ensureVisible(find.byKey(const Key('pack-skip')));
+      await tester.tap(find.byKey(const Key('pack-skip')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+    });
+
     testWidgets('shared Cayden regen dialog locks stats, own and player',
         (tester) async {
       for (final own in [true, false]) {
@@ -510,7 +682,7 @@ void main() {
         expect(find.textContaining('complete stats stay locked'),
             findsOneWidget);
         expect(find.textContaining('mint snapshot'), findsOneWidget);
-        expect(find.textContaining('saved to history'), findsOneWidget);
+        expect(find.textContaining('no switching back'), findsOneWidget);
         expect(find.textContaining('250 credits each'), findsOneWidget);
         expect(find.textContaining('fresh Golf+ stats'), findsNothing);
         await tester.tap(find.text('Cancel'));

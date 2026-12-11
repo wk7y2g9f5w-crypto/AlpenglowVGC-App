@@ -1566,7 +1566,7 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
   }
 
   /// The members under a team row: every real member with their
-  /// mini card, a member with no id (a placeholder) as plain text.
+  /// avatar head, a member with no id (a placeholder) as plain text.
   /// Reads the raw members because [LeaderboardEntry.teamMembers]
   /// keeps only the names.
   Widget _teamMemberNames(LeaderboardEntry e) {
@@ -1590,7 +1590,7 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
                 (m['display_name'] ?? '?').toString(),
                 m['golfplus_handle']?.toString()),
             style: const TextStyle(fontSize: 12, color: Colors.green),
-            cardWidth: 18,
+            headSize: 24,
           ),
       ],
     );
@@ -1736,7 +1736,7 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
                                                 fontSize: 12),
                                             overflow:
                                                 TextOverflow.ellipsis,
-                                            cardWidth: 18,
+                                            headSize: 24,
                                           ),
                                         ),
                                         Text(
@@ -2265,7 +2265,7 @@ class _TeamsTabState extends State<_TeamsTab> {
             child: Row(
               children: [
                 Flexible(
-                  // A real member carries their mini card; a
+                  // A real member carries their avatar head; a
                   // placeholder or typed partner stays plain text.
                   child: PlayerName(
                     api: _api,

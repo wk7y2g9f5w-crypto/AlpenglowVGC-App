@@ -250,7 +250,7 @@ class _AltShotDetailScreenState extends State<AltShotDetailScreen> {
                                 : '',
                             displayName: team.handleNames[i],
                             style: const TextStyle(fontSize: 12),
-                            cardWidth: 18,
+                            headSize: 24,
                           ),
                       ],
                     ),
@@ -698,7 +698,7 @@ class _AltShotDetailScreenState extends State<AltShotDetailScreen> {
                                 displayName: team.handleNames[i],
                                 style: const TextStyle(
                                     fontSize: 12, color: Colors.grey),
-                                cardWidth: 18,
+                                headSize: 24,
                               ),
                           ],
                         ),

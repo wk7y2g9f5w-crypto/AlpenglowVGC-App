@@ -826,7 +826,7 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
                       style: TextStyle(color: Colors.grey)),
                 ...tt.witnesses.map((w) => ListTile(
                       contentPadding: EdgeInsets.zero,
-                      // A real witness gets their mini card; Viewer
+                      // A real witness gets their avatar head; Viewer
                       // is a stand-in with no account, so plain text.
                       title: PlayerName(
                         api: _api,

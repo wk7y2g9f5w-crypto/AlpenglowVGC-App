@@ -213,7 +213,7 @@ class _MatchPlayDetailScreenState extends State<MatchPlayDetailScreen> {
               spacing: 6,
               runSpacing: 4,
               children: [
-                // Real members with their mini cards; a side with
+                // Real members with their avatar heads; a side with
                 // only stored names (older payload) stays plain.
                 if (side.members.isNotEmpty)
                   for (final m in side.members)
@@ -222,7 +222,7 @@ class _MatchPlayDetailScreenState extends State<MatchPlayDetailScreen> {
                       discordId: m.discordId ?? '',
                       displayName: m.handleName,
                       style: const TextStyle(fontSize: 12),
-                      cardWidth: 18,
+                      headSize: 24,
                     )
                 else
                   for (final label in side.memberNames)

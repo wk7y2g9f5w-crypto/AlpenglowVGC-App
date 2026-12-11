@@ -88,7 +88,7 @@ class _CasualScoreEntryScreenState extends State<CasualScoreEntryScreen> {
   String _cardTitle(_CardState card) => golferDisplayName(
       card.player.displayName, card.player.golfplusHandle);
 
-  /// The player's mini trading card + name, for the column header
+  /// The player's avatar head + name, for the column header
   /// and the submit confirmation.
   Widget _cardTitleWidget(_CardState card) => PlayerName(
         api: _api,
@@ -97,7 +97,7 @@ class _CasualScoreEntryScreenState extends State<CasualScoreEntryScreen> {
         style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        cardWidth: 18,
+        headSize: 24,
       );
 
   @override
@@ -431,7 +431,7 @@ class _SubmitAllDialog extends StatefulWidget {
   final List<_CardState> cards;
   final List<String> titles;
 
-  /// Mini card + name per card, null for a team card.
+  /// Avatar head + name per card, null for a team card.
   final List<Widget?> titleWidgets;
   final List<int?> totals;
   final List<String> toParLabels;

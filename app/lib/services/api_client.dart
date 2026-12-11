@@ -1019,43 +1019,23 @@ class ApiClient {
     return TradingCard.fromJson(card);
   }
 
-  /// The caller's Card Vault (GET /api/players/me/card/vault):
-  /// first copies of the season's 118 combinations, unlimited
-  /// manual extras, collection progress, the selected entry, and
-  /// the live current card. Repeats are never auto-duplicated.
-  Future<CardVaultData> getCardVault() async {
-    final body = await _get('/api/players/me/card/vault');
-    if (body is! Map<String, dynamic>) {
-      throw ApiException('Card Vault returned no data', statusCode: 200);
-    }
-    return CardVaultData.fromJson(body);
-  }
-
-  /// Manually save the live current card to the Vault (POST
-  /// /api/players/me/card/vault/save-current). Manual extras are
-  /// unlimited, including a repeat combination; created is false
-  /// only when this exact card already had an entry.
-  Future<CardVaultSaveResult> saveCurrentCardToVault() async {
-    final body = await _post('/api/players/me/card/vault/save-current');
-    if (body is! Map<String, dynamic> || body['entry'] is! Map) {
-      throw ApiException('Vault save returned no entry', statusCode: 200);
-    }
-    return CardVaultSaveResult.fromJson(body);
-  }
-
-  /// Choose what the caller's profile displays (POST
-  /// /api/players/me/card/vault/display): a Vault [vaultId], or null
-  /// to go back to the live current card. The live card keeps
-  /// changing underneath either way; hide-stats still applies to a
-  /// displayed Vault card. Returns the displayed card with live
-  /// controls overlaid.
-  Future<CardVaultDisplayResult> setDisplayedVaultCard(int? vaultId) async {
-    final body = await _post(
-        '/api/players/me/card/vault/display', {'vault_id': vaultId});
-    if (body is! Map<String, dynamic> || body['card'] is! Map) {
-      throw ApiException('Vault display returned no card', statusCode: 200);
-    }
-    return CardVaultDisplayResult.fromJson(body);
+  /// Avatar heads for many players at once (POST
+  /// /api/cards/avatars, Cayden 2026-12-11): one small answer per
+  /// id — bundled asset or portrait URL, version, artwork kind —
+  /// instead of a full card per row. Ids with no card come back
+  /// `has_card: false`. The caller (PlayerAvatarCache) dedupes,
+  /// coalesces a frame's rows and chunks to at most 100 ids.
+  Future<Map<String, PlayerCardAvatar>> getCardAvatars(
+      List<String> discordIds) async {
+    final body =
+        await _post('/api/cards/avatars', {'discord_ids': discordIds});
+    final raw = (body as Map<String, dynamic>?)?['avatars'];
+    if (raw is! Map<String, dynamic>) return const {};
+    return {
+      for (final e in raw.entries)
+        if (e.value is Map<String, dynamic>)
+          e.key: PlayerCardAvatar.fromJson(e.value as Map<String, dynamic>),
+    };
   }
 
   /// The portrait work queue (GET /api/cards/portrait-queue,

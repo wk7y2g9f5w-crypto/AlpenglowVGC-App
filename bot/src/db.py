@@ -686,17 +686,16 @@ CREATE TABLE IF NOT EXISTS player_cards(
   -- card (the stats) from other players; the front — avatar, wins,
   -- handicap, rarity, the card itself — is always visible.
   hide_stats INTEGER NOT NULL DEFAULT 0,
-  -- Vault (Cayden, 2026-12-11): state_version increments on every
-  -- genuine live-card state change (re-pull / regen / rarity-ladder
-  -- change; mint is 1), so each pull is its own Vault copy even
-  -- when two pulls land identical stats. display_vault_id is the
-  -- player_card_vault entry shown on the profile instead of the
-  -- live card, or NULL for the live card itself. The live row
-  -- stays authoritative underneath either way.
+  -- state_version increments on every genuine live-card state
+  -- change (re-pull / regen / rarity-ladder change; mint is 1),
+  -- so pull-specific special portraits key to the exact state.
+  -- display_vault_id is UNUSED legacy data from the rolled-back
+  -- Vault (Cayden, 2026-12-11): kept for schema compatibility,
+  -- never read -- everyone displays the live card.
   state_version INTEGER NOT NULL DEFAULT 1,
   display_vault_id INTEGER,
-  -- Artwork assigned when this exact state was obtained (118
-  -- combinations, Cayden 2026-12-11): 'normal' (scene NULL),
+  -- Artwork assigned when this exact state was obtained
+  -- (Cayden, 2026-12-11): 'normal' (scene NULL),
   -- 'full_art' (one of three scenes, T3/T4) or 'championship'
   -- (one of four venues, re-pull bonus / legitimate ladder carry).
   -- NULL only on pre-assignment legacy states, whose art is read
@@ -792,8 +791,8 @@ CREATE INDEX IF NOT EXISTS idx_portrait_generations_player
 -- player. generated_portraits above is the BASE headshot only and
 -- is never overwritten by a special, so the next re-pull/regen
 -- reverts to the base (or stash) unless it earns its own special.
--- A special that finishes late updates only its own state's Vault
--- entry, never the live card. One special per state: a championship
+-- A special that finishes late updates only its own state's row,
+-- never the live card. One special per state: a championship
 -- bonus replaces that state's full art and vice versa (the latest
 -- generation for the pull is the pull's art).
 CREATE TABLE IF NOT EXISTS player_card_special_portraits(
@@ -802,7 +801,7 @@ CREATE TABLE IF NOT EXISTS player_card_special_portraits(
   card_season TEXT NOT NULL,
   state_version INTEGER NOT NULL,
   kind TEXT NOT NULL CHECK(kind IN ('championship', 'full_art')),
-  -- Why this art exists (Vault, 2026-12-11):
+  -- Why this art exists (2026-12-11):
   -- 'pull_bonus' (the re-pull 1-in-5 championship bonus),
   -- 'pull_full_art' (T3/T4 art the obtained state itself starts),
   -- 'normal' (photo / Golf+ / crew generation, even T3/T4 full
@@ -880,10 +879,8 @@ CREATE TABLE IF NOT EXISTS player_card_versions(
   featured_json TEXT,
   portrait_version TEXT,
   avatar_asset TEXT,
-  -- The live card's state_version when snapshotted (Vault,
-  -- 2026-12-11); NULL on rows saved before the Vault existed.
-  -- Lets the Vault history import dedupe a pre-change snapshot
-  -- against the state entry that already froze that same pull.
+  -- The live card's state_version when snapshotted (2026-12-11);
+  -- NULL on older rows.
   state_version INTEGER,
   artwork_kind TEXT,
   artwork_scene TEXT,
@@ -893,29 +890,13 @@ CREATE TABLE IF NOT EXISTS player_card_versions(
 CREATE INDEX IF NOT EXISTS idx_player_card_versions_player
   ON player_card_versions(guild_id, discord_id, card_season, saved_at);
 
--- Card Vault (Cayden, 2026-12-11; 118 combinations, same day):
--- frozen copies of a player's card they can browse and put on their
--- profile. EVERY genuine card state is frozen here (mint / re-pull /
--- regen / rarity upgrade, plus an import of the current card and
--- history that predate the Vault), but this table is the archive,
--- not the visible Vault: visibility is COMPUTED per player/season
--- as the FIRST obtained copy of each of the 118 base x foil x
--- assigned-artwork combinations (repeats earn no automatic copy),
--- plus unlimited manual saves (is_manual). Rows outside that stay
--- hidden and are never pruned, so the collection can always be
--- recalculated from exact frozen evidence and no history/portrait
--- is destroyed. Complete season stats are one locked snapshot on
--- every copy; other display fields are frozen as pulled -- base
--- rarity + foil tier (the blend recomputes), assigned artwork,
--- featured round, traits/features, fallback avatar asset, and the
--- generated portrait BYTES (a copy, not a reference). Live controls
--- (hide_stats, photo / portrait eligibility, costs) are NOT stored:
--- the API overlays them from the live card at read time.
--- `source_key` is the dedupe key: 'state:<season>:<state_version>'
--- for a copy of a live state (reads, manual saves and the backfill
--- of the same pull all land on one row, while each new pull bumps
--- state_version and gets its own), 'history:<version id>' for a
--- pre-Vault history row with no state version recorded.
+-- UNUSED legacy Card Vault table: Cayden rolled the Vault back
+-- 2026-12-11 ("I take back the vault idea. It's really slowed
+-- down the app."). The table/columns/data are retained only for
+-- schema compatibility -- no runtime path reads or writes it, and
+-- there is no destructive migration. The live card is the only
+-- card; player_card_versions history snapshots still record
+-- pre-change states, but no UI recovers them.
 CREATE TABLE IF NOT EXISTS player_card_vault(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   guild_id TEXT NOT NULL,
@@ -942,7 +923,7 @@ CREATE TABLE IF NOT EXISTS player_card_vault(
   source_key TEXT NOT NULL,
   saved_at TEXT NOT NULL,
   -- Manual pin (2026-12-11): the player saved this exact state by
-  -- hand. Manual entries are unlimited, outside the 118 firsts;
+  -- hand (unused legacy);
   -- `source` still names how the state was pulled when the row
   -- already existed, so this flag, not source, is the pin.
   is_manual INTEGER NOT NULL DEFAULT 0,
@@ -954,7 +935,7 @@ CREATE TABLE IF NOT EXISTS player_card_vault(
   pull_artwork_at TEXT,
   -- When this state was pulled (the live card's updated_at at the
   -- pull; a history import's snapshot time, the best evidence a
-  -- pre-Vault row carries). Never moved by same-pull syncs, unlike
+  -- pre-Vault row carries). Unused legacy, unlike
   -- card_updated_at -- this is what sort/filter UI reads.
   pulled_at TEXT,
   -- Assigned artwork frozen with the state (see player_cards);
@@ -1301,14 +1282,12 @@ async def _migrate(db_path: str) -> None:
                 "ALTER TABLE player_card_versions ADD COLUMN"
                 " foil_tier INTEGER NOT NULL DEFAULT 0")
             await con.commit()
-        # Card Vault (Cayden, 2026-12-11): player_cards.state_version
-        # (existing cards start at 1 -- their pre-Vault history rows
-        # carry no state version and import under history keys, so
-        # nothing collides) + display_vault_id (NULL = show the live
-        # card), and player_card_versions.state_version so a
-        # pre-change snapshot dedupes against the Vault state entry
-        # for that same pull. player_card_vault itself is created by
-        # the SCHEMA executescript above.
+        # player_cards.state_version (existing cards start at 1) +
+        # the now-unused legacy display_vault_id column, and
+        # player_card_versions.state_version. player_card_vault
+        # itself is created by the SCHEMA executescript above and
+        # kept only for schema compatibility (Vault rolled back
+        # 2026-12-11; nothing reads or writes it at runtime).
         cur = await con.execute("PRAGMA table_info(player_cards)")
         pc_cols = [r[1] for r in await cur.fetchall()]
         if "state_version" not in pc_cols:
@@ -1329,14 +1308,10 @@ async def _migrate(db_path: str) -> None:
                 "ALTER TABLE player_card_versions ADD COLUMN"
                 " state_version INTEGER")
             await con.commit()
-        # Vault (Cayden, 2026-12-11): manual
-        # pins + legacy-history pull-artwork evidence on the frozen
-        # archive, and generation origin on specials. A pre-correction
-        # manual save is reliably source='manual' (only the manual
-        # endpoint wrote it), so it becomes a pin. Special origin
-        # stays NULL on old rows and is interpreted from kind + the
-        # state's source at read time (see _legacy_artwork) rather
-        # than guessed into the DB here.
+        # Legacy Vault columns (compatibility only; data unused)
+        # and generation origin on specials. Special origin stays
+        # NULL on old rows and is interpreted from kind at read
+        # time (see _legacy_artwork) rather than guessed here.
         cur = await con.execute(
             "PRAGMA table_info(player_card_vault)")
         vault_cols = [r[1] for r in await cur.fetchall()]
@@ -1349,14 +1324,6 @@ async def _migrate(db_path: str) -> None:
                     "ALTER TABLE player_card_vault ADD COLUMN"
                     f" {col} {ddl}")
                 await con.commit()
-        await con.execute(
-            "UPDATE player_card_vault SET is_manual = 1"
-            " WHERE source = 'manual' AND is_manual = 0")
-        await con.execute(
-            "UPDATE player_card_vault"
-            " SET pulled_at = COALESCE(card_updated_at, saved_at)"
-            " WHERE pulled_at IS NULL")
-        await con.commit()
         cur = await con.execute(
             "PRAGMA table_info(player_card_special_portraits)")
         if "origin" not in [r[1] for r in await cur.fetchall()]:
@@ -1364,9 +1331,10 @@ async def _migrate(db_path: str) -> None:
                 "ALTER TABLE player_card_special_portraits"
                 " ADD COLUMN origin TEXT")
             await con.commit()
-        # 118 combinations (Cayden, 2026-12-11): assigned artwork
-        # on the live state, its history snapshot and its frozen
-        # Vault copy. Legacy rows stay NULL -- read-time evidence
+        # Assigned artwork (Cayden, 2026-12-11) on the live
+        # state and its history snapshot (plus the unused legacy
+        # Vault table, for schema compatibility). Legacy rows stay
+        # NULL -- read-time evidence
         # (exact special scene, or T0/T1/T2 with no bonus = normal)
         # classifies what it can and guesses nothing.
         for table in ("player_cards", "player_card_versions",
@@ -2471,13 +2439,11 @@ async def clear_gate_board(db_path, guild_id) -> None:
 # wins / finishes. Minting is idempotent — minting twice returns the
 # same card, never a duplicate — and rarity can be refreshed in place
 # (same serial) when a player's results improve.
-def _artwork_fields(base_rarity, foil_tier, kind, scene) -> dict:
-    """Normalized assigned-artwork fields + collection key.
+def _artwork_fields(kind, scene) -> dict:
+    """Normalized assigned-artwork fields.
 
     An unknown kind is None/None; a scene that does not belong to
-    its kind is dropped rather than trusted. combination_key is
-    None for unknown or impossible (e.g. legacy Legendary no-foil)
-    states -- those can be manual pins, never automatic copies.
+    its kind is dropped rather than trusted.
     """
     if kind not in cards.ARTWORK_KINDS:
         kind, scene = None, None
@@ -2488,9 +2454,7 @@ def _artwork_fields(base_rarity, foil_tier, kind, scene) -> dict:
     elif (kind == "championship"
           and scene not in cards.CHAMPIONSHIP_VENUE_SCENES):
         scene = None
-    return {"artwork_kind": kind, "artwork_scene": scene,
-            "combination_key": cards.combination_key(
-                base_rarity, foil_tier, kind, scene)}
+    return {"artwork_kind": kind, "artwork_scene": scene}
 
 
 def _legacy_artwork(foil_tier, special=None, marker=None):
@@ -2502,7 +2466,7 @@ def _legacy_artwork(foil_tier, special=None, marker=None):
     Full art counts only with an exact scene recorded by a
     pull-triggered generation or a legitimate ladder carry: normal
     photo/Golf+/crew full art (and pre-origin full art, which was
-    always normal) never creates or reclassifies a combination, so
+    always normal) never reclassifies the assigned artwork, so
     its scene is not read here. T0/T1/T2 with no bonus was normal.
     T3/T4 with no such evidence is genuinely unknown (None) -- no
     scene is ever guessed.
@@ -2607,32 +2571,17 @@ def card_to_json(row: dict | None) -> dict | None:
     # no stacking. The API fills in the real count on own-card
     # reads (it needs a DB query); anything else reports 0.
     row.setdefault("free_repulls_available", 0)
-    # Vault (Cayden, 2026-12-11): a live card is never a Vault card;
-    # the API's display helper overwrites these when it overlays a
-    # frozen entry. displayed_vault_id is the entry selected for
-    # the profile (None = the live card shows), renamed from the
-    # display_vault_id column so the JSON carries one name.
-    # live_portrait_status always tracks the LIVE portrait, even
-    # when portrait_status describes a frozen Vault portrait.
+    # state_version keys pull-specific special portraits to the
+    # exact state. The legacy display_vault_id column is dropped
+    # here and never read (Vault rolled back 2026-12-11): the live
+    # card is always the displayed card, and no Vault fields are
+    # carried in the JSON.
     row["state_version"] = int(row.get("state_version") or 1)
-    row["displayed_vault_id"] = row.pop("display_vault_id", None)
-    row.setdefault("is_vault_card", False)
-    row.setdefault("vault_entry_id", None)
-    row.setdefault("vault_source", None)
-    row.setdefault("vault_pack_tier", None)
-    row.setdefault("vault_saved_at", None)
-    row.setdefault("vault_retention_reasons", [])
-    row.setdefault("vault_is_manual", False)
-    row.setdefault("vault_pull_art_kind", None)
-    row.setdefault("vault_pulled_at", None)
-    for _key in ("vault_artwork_kind", "vault_artwork_scene",
-                 "vault_combination_key"):
-        row.setdefault(_key, None)
-    # Assigned artwork (118 combinations): the stored assignment
+    row.pop("display_vault_id", None)
+    # Assigned artwork: the stored assignment
     # when the state has one. A legacy NULL is classified in
     # _attach_generated_portrait from exact special evidence.
-    row.update(_artwork_fields(row["base_rarity"], row["foil_tier"],
-                               row.get("artwork_kind"),
+    row.update(_artwork_fields(row.get("artwork_kind"),
                                row.get("artwork_scene")))
     row.setdefault("live_portrait_status", row.get("portrait_status"))
     return row
@@ -2713,7 +2662,6 @@ async def _attach_generated_portrait(db_path, guild_id,
     )
     if card.get("artwork_kind") is None:
         card.update(_artwork_fields(
-            card["base_rarity"], card["foil_tier"],
             *_legacy_artwork(card["foil_tier"], special)))
     if special is not None and special.get("status") in (
             "ready", "pending"):
@@ -2952,13 +2900,6 @@ async def save_generated_portrait(db_path, guild_id, discord_id: str,
         (str(guild_id), discord_id, image, content_type,
          utcnow_iso(), utcnow_iso()),
     )
-    # Vault (Cayden, 2026-12-11): the finished portrait -- a normal
-    # generation or a foil bonus -- is copied into the Vault entry
-    # for the CURRENT card state only. Older entries keep the bytes
-    # they froze; a state with no Vault copy syncs nothing.
-    card = await get_player_card(db_path, guild_id, discord_id)
-    if card is not None:
-        await _sync_current_vault_entry(db_path, guild_id, card)
     if not record_history:
         return 0
     photo = await get_card_photo(db_path, guild_id, discord_id)
@@ -3104,8 +3045,8 @@ async def void_generated_portrait(db_path, guild_id,
     # A ready special for the current state is what the card shows,
     # so it is what a crew void rejects: fail it (not delete, so a
     # profile read does not instantly re-spend on the rejected art;
-    # crew refresh/new likeness can retry), put the base
-    # (or stash) back on the live card and its Vault copy, and leave
+    # crew refresh/new likeness can retry), so the base
+    # (or stash) shows on the live card again, and leave
     # the base + generation history untouched.
     card = await get_player_card(db_path, guild_id, discord_id)
     if card is not None:
@@ -3123,21 +3064,6 @@ async def void_generated_portrait(db_path, guild_id,
                 (utcnow_iso(), str(guild_id), discord_id,
                  card["card_season"],
                  int(card.get("state_version") or 1)))
-            image, ctype, version = await _ready_portrait_copy(
-                db_path, guild_id, discord_id)
-            await _execute(
-                db_path,
-                "UPDATE player_card_vault SET portrait = ?,"
-                " portrait_content_type = ?, portrait_version = ?"
-                " WHERE guild_id = ? AND discord_id = ?"
-                " AND source_key = ?",
-                (image, ctype, version, str(guild_id), discord_id,
-                 _vault_state_key(card)))
-            # The assigned combination itself is NOT lost (the state
-            # was obtained; only its graphic was rejected), so this
-            # only re-checks a stale selection.
-            await _enforce_vault_selection(
-                db_path, guild_id, discord_id, card["card_season"])
             return True
     row = await get_generated_portrait(db_path, guild_id, discord_id)
     if row is None or row.get("status") != "ready" or not row.get("image"):
@@ -3155,22 +3081,6 @@ async def void_generated_portrait(db_path, guild_id,
     )
     await mark_portrait_failed(db_path, guild_id, discord_id,
                                "quality_rejected", count_attempt=False)
-    # Vault (Cayden, 2026-12-11): a quality-rejected portrait must
-    # not live on in the current state's Vault copy either -- clear
-    # exactly the voided version there (the entry falls back to its
-    # stash asset, and the remake syncs in when it finishes).
-    # Older entries are untouched: they froze earlier portraits.
-    card = await get_player_card(db_path, guild_id, discord_id)
-    if card is not None:
-        await _execute(
-            db_path,
-            "UPDATE player_card_vault SET portrait = NULL,"
-            " portrait_content_type = NULL, portrait_version = NULL"
-            " WHERE guild_id = ? AND discord_id = ?"
-            " AND source_key = ? AND portrait_version = ?",
-            (str(guild_id), discord_id, _vault_state_key(card),
-             row.get("updated_at")),
-        )
     return True
 
 
@@ -3215,7 +3125,7 @@ async def mark_special_portrait_pending(db_path, guild_id,
     """Queue a special for one exact state without touching the base
     portrait row at all. `origin` records why it is generating
     (pull bonus/full art vs normal photo/Golf+/crew). The stored
-    state assignment, not generation status, holds the combination."""
+    state assignment, not generation status, is authoritative."""
     await _execute(
         db_path,
         "INSERT INTO player_card_special_portraits"
@@ -3233,8 +3143,6 @@ async def mark_special_portrait_pending(db_path, guild_id,
          kind, _special_origin(kind, origin), scene, utcnow_iso(),
          utcnow_iso()),
     )
-    await _enforce_vault_selection(db_path, guild_id, discord_id,
-                                   card_season)
 
 
 async def mark_special_portrait_failed(db_path, guild_id,
@@ -3267,13 +3175,11 @@ async def save_special_portrait(db_path, guild_id, discord_id: str,
                                 content_type: str,
                                 scene: str | None = None,
                                 origin: str | None = None) -> None:
-    """Store a finished special for the state that earned it and
-    freeze it into THAT state's Vault entry -- even when generation
-    finished after a later re-pull changed the live state (then the
-    live card is never touched: it reads only its own state's row).
-    The base portrait, portrait budget and strikes are untouched.
-    The state's stored assignment holds its 118-combination copy
-    whether this art is pending, failed or ready; `origin` only
+    """Store a finished special for the exact state that earned
+    it -- even when generation finished after a later re-pull
+    changed the live state (then the live card is never touched:
+    it reads only its own state's row). The base portrait,
+    portrait budget and strikes are untouched; `origin` only
     records why the graphic exists (and classifies legacy rows)."""
     version = utcnow_iso()
     await _execute(
@@ -3293,19 +3199,6 @@ async def save_special_portrait(db_path, guild_id, discord_id: str,
          kind, _special_origin(kind, origin), scene, image,
          content_type, version, version),
     )
-    await _execute(
-        db_path,
-        "UPDATE player_card_vault SET portrait = ?,"
-        " portrait_content_type = ?, portrait_version = ?"
-        " WHERE guild_id = ? AND discord_id = ? AND source_key = ?",
-        (image, content_type, version, str(guild_id), discord_id,
-         f"state:{card_season}:{int(state_version)}"),
-    )
-    # Re-check the selection against the computed collection (a
-    # legacy state can classify when its exact art lands).
-    await _enforce_vault_selection(db_path, guild_id, discord_id,
-                                   card_season)
-
 
 async def get_live_card_portrait(db_path, guild_id, discord_id: str
                                  ) -> dict | None:
@@ -3690,6 +3583,98 @@ async def get_player_card(db_path, guild_id, discord_id: str,
     return await _apply_stash_asset(db_path, guild_id, card)
 
 
+async def get_card_avatars(db_path, guild_id, discord_ids,
+                           card_season: str = cards.CARD_SEASON
+                           ) -> dict[str, dict]:
+    """Lightweight live-card avatar heads for a batch of players
+    (Cayden, 2026-12-11 rollback: mini cards become avatar heads).
+
+    ONE SQL query for the whole batch -- the live card row joined to
+    its base portrait, the exact current state's special, and the
+    guild-preferred stash claim. No stats, eligibility, history,
+    photo, Discord, or legacy Vault reads, and no image bytes (only
+    whether a ready row has any). Every requested id is present in
+    the result; a player with no card reports has_card False.
+
+    Precedence matches the live card: placed portrait, then the
+    current state's READY special, then the ready base, then the
+    stash asset. One deliberate difference from the full card JSON:
+    a PENDING special does not hide a usable base/stash head here
+    (the profile card still reports pending for polling) -- the
+    portrait route already serves the base in that case.
+    artwork_kind is the stored assignment, classified from exact
+    special evidence for legacy rows, else None.
+    """
+    ids = list(dict.fromkeys(str(i) for i in discord_ids or [] if str(i)))
+    out = {i: {"discord_id": i, "has_card": False, "avatar_url": None,
+               "avatar_asset": None, "portrait_version": None,
+               "artwork_kind": None} for i in ids}
+    if not ids:
+        return out
+    marks = ",".join("?" * len(ids))
+    rows = await _fetchall(
+        db_path,
+        "SELECT pc.discord_id AS discord_id,"
+        " pc.foil_tier AS foil_tier,"
+        " pc.artwork_kind AS artwork_kind,"
+        " pc.artwork_scene AS artwork_scene,"
+        " gp.status AS base_status, gp.updated_at AS base_version,"
+        " (gp.image IS NOT NULL) AS base_has_image,"
+        " sp.status AS special_status,"
+        " sp.updated_at AS special_version,"
+        " (sp.image IS NOT NULL) AS special_has_image,"
+        " sp.kind AS special_kind, sp.origin AS special_origin,"
+        " sp.scene AS special_scene,"
+        " (SELECT stash_id FROM stash_avatar_claims"
+        "   WHERE discord_id = pc.discord_id"
+        "   ORDER BY CASE WHEN guild_id = ? THEN 0 ELSE 1 END"
+        "   LIMIT 1) AS stash_id"
+        " FROM player_cards pc"
+        " LEFT JOIN generated_portraits gp"
+        "   ON gp.guild_id = pc.guild_id"
+        "  AND gp.discord_id = pc.discord_id"
+        " LEFT JOIN player_card_special_portraits sp"
+        "   ON sp.guild_id = pc.guild_id"
+        "  AND sp.discord_id = pc.discord_id"
+        "  AND sp.card_season = pc.card_season"
+        "  AND sp.state_version = pc.state_version"
+        f" WHERE pc.guild_id = ? AND pc.card_season = ?"
+        f" AND pc.discord_id IN ({marks})",
+        (str(guild_id), str(guild_id), card_season, *ids),
+    )
+    for row in rows:
+        did = str(row["discord_id"])
+        special = None
+        if row.get("special_kind") is not None:
+            special = {"kind": row["special_kind"],
+                       "origin": row.get("special_origin"),
+                       "scene": row.get("special_scene"),
+                       "status": row.get("special_status")}
+        art = _artwork_fields(row.get("artwork_kind"),
+                              row.get("artwork_scene"))
+        if art["artwork_kind"] is None:
+            art = _artwork_fields(*_legacy_artwork(
+                int(row.get("foil_tier") or 0), special))
+        entry = out[did]
+        entry["has_card"] = True
+        entry["artwork_kind"] = art["artwork_kind"]
+        placed = cards.avatar_asset_path(did)
+        if placed:
+            entry["avatar_asset"] = placed
+        elif (row.get("special_status") == "ready"
+              and row.get("special_has_image")):
+            entry["avatar_url"] = cards.generated_portrait_url(did)
+            entry["portrait_version"] = row.get("special_version")
+        elif (row.get("base_status") == "ready"
+              and row.get("base_has_image")):
+            entry["avatar_url"] = cards.generated_portrait_url(did)
+            entry["portrait_version"] = row.get("base_version")
+        else:
+            entry["avatar_asset"] = cards.stash_avatar_asset_path(
+                row.get("stash_id"))
+    return out
+
+
 async def get_player_cards(db_path, guild_id,
                            discord_id: str) -> list[dict]:
     """All of one player's cards in a guild, oldest season first."""
@@ -3974,11 +3959,6 @@ async def mint_player_card(db_path, guild_id, discord_id: str,
                     db_path, guild_id, discord_id, card_season)
                 if existing is None:
                     return card_to_json(dict(row)), False
-                # Vault (Cayden, 2026-12-11): a re-mint / refresh of
-                # a pre-Vault card imports its current card + history
-                # and recalculates the collection, same as a profile read.
-                await ensure_card_vault(db_path, guild_id, discord_id,
-                                        card_season)
                 return existing, False
             async with con.execute(
                 "SELECT serial FROM player_cards WHERE card_season = ?",
@@ -4023,16 +4003,6 @@ async def mint_player_card(db_path, guild_id, discord_id: str,
             raise
     card = await get_player_card(db_path, guild_id, discord_id,
                                  card_season)
-    # Vault (Cayden, 2026-12-11): every mint state is frozen into
-    # the archive here in the central mint, so the API and the bot
-    # gate path assign/classify identically. A new member opens a
-    # Bunker pack; the mint is the first copy of its combination.
-    if card is not None:
-        await save_current_card_to_vault(
-            db_path, guild_id, discord_id, "mint",
-            pack_tier=cards.FREE_PACK_TIER_ID, card_season=card_season)
-        card = await get_player_card(db_path, guild_id, discord_id,
-                                     card_season) or card
     return card, True
 
 
@@ -4051,11 +4021,6 @@ async def refresh_card_rarity(db_path, guild_id, discord_id: str,
     # against it would fire a spurious "upgrade" whenever the card
     # has any foil at all.
     if rarity != card["base_rarity"]:
-        # Freeze/import the outgoing state (and any pre-Vault
-        # history) before it stops being live, so the collection
-        # always reads exact evidence rather than a reconstruction.
-        card = await ensure_card_vault(
-            db_path, guild_id, discord_id, card_season) or card
         # History first (Cayden, 2026-12-10): the version BEFORE the
         # change is saved as its own copy, so the old card survives
         # for collections. Snapshot before the UPDATE, never after —
@@ -4075,7 +4040,7 @@ async def refresh_card_rarity(db_path, guild_id, discord_id: str,
         # table — a card can gain, lose, or change foil tier when
         # its rarity moves.
         foil_tier = cards.roll_foil_tier(rarity)
-        # Assigned artwork for the ladder state (118 combinations).
+        # Assigned artwork for the ladder state.
         # A ladder move is automatic, not a new pull, so an exact
         # assignment the new tier can still wear CARRIES: a recorded
         # championship venue to any foil tier, a recorded full-art
@@ -4083,7 +4048,7 @@ async def refresh_card_rarity(db_path, guild_id, discord_id: str,
         # else -- normal, unknown legacy, championship landing
         # non-foil, full art landing T1/T2 -- is assigned fresh for
         # the new tier (T3/T4 one scene, else normal), so the new
-        # state always has a known combination and no legacy scene
+        # state always has a known assignment and no legacy scene
         # is guessed. Stats never move on the ladder.
         old_kind = card.get("artwork_kind")
         old_scene = card.get("artwork_scene")
@@ -4094,10 +4059,8 @@ async def refresh_card_rarity(db_path, guild_id, discord_id: str,
             artwork_kind, artwork_scene = old_kind, old_scene
         else:
             artwork_kind, artwork_scene = cards.assign_artwork(foil_tier)
-        # Vault (Cayden, 2026-12-11): a ladder change is a genuine
-        # new card state, so state_version bumps and the result --
-        # foil or not -- gets its own frozen archive copy (no pack
-        # was opened); it is automatic only as a combination first.
+        # A ladder change is a genuine new card state, so
+        # state_version bumps (no pack was opened).
         await _execute(
             db_path,
             "UPDATE player_cards SET rarity = ?, foil_tier = ?,"
@@ -4130,14 +4093,8 @@ async def refresh_card_rarity(db_path, guild_id, discord_id: str,
                 artwork_kind, special["image"],
                 special.get("content_type") or "image/png",
                 artwork_scene, origin="ladder_carry")
-        card = new_card
-        await save_current_card_to_vault(
-            db_path, guild_id, discord_id, "rarity_upgrade",
-            card_season=card_season)
-        # Re-read: the collection check may have cleared a stale
-        # selection.
         card = await get_player_card(db_path, guild_id, discord_id,
-                                     card_season) or card
+                                     card_season) or new_card
     return card
 
 
@@ -4188,30 +4145,9 @@ async def set_card_featured(db_path, guild_id, discord_id: str,
     )
     card = await get_player_card(db_path, guild_id, discord_id,
                                  card_season)
-    # Vault (Cayden, 2026-12-11): a featured correction is not a
-    # new pull -- no state bump, no new copy -- but the current
-    # state's Vault copy picks the correction up instead of going
-    # stale. Older entries keep the featured round they froze.
-    if card is not None:
-        await _sync_current_vault_entry(db_path, guild_id, card)
     return card
 
 
-async def _normalize_vault_stats(db_path, guild_id, card: dict) -> None:
-    """Write the live card's COMPLETE season snapshot onto every
-    frozen Vault copy of that season (Cayden, 2026-12-11: existing
-    complete cards lock their current stats and all that-season
-    copies use the same snapshot, however their history differed).
-    A partial snapshot normalizes nothing; player_card_versions
-    history is never rewritten or deleted."""
-    if cards.is_partial(card.get("stats")):
-        return
-    await _execute(
-        db_path,
-        "UPDATE player_card_vault SET stats_json = ?"
-        " WHERE guild_id = ? AND discord_id = ? AND card_season = ?",
-        (json.dumps(card["stats"]), str(guild_id),
-         card["discord_id"], card.get("card_season") or cards.CARD_SEASON))
 
 async def fill_card_stats(db_path, guild_id, discord_id: str,
                           stats: dict,
@@ -4239,13 +4175,6 @@ async def fill_card_stats(db_path, guild_id, discord_id: str,
     )
     card = await get_player_card(db_path, guild_id, discord_id,
                                  card_season)
-    # Vault (Cayden, 2026-12-11): the repaired snapshot is the one
-    # locked season snapshot, so EVERY frozen copy of the season
-    # takes it coherently (history rows themselves are never
-    # rewritten or deleted); no new state, no duplicate.
-    if card is not None:
-        await _normalize_vault_stats(db_path, guild_id, card)
-        await _sync_current_vault_entry(db_path, guild_id, card)
     return card, True
 
 
@@ -4253,8 +4182,7 @@ async def regenerate_card_stats(db_path, guild_id, discord_id: str,
                                 stats: dict | None = None,
                                 card_season: str = cards.CARD_SEASON,
                                 pack_multiplier: float = 1.0,
-                                vault_source: str = "regen",
-                                vault_pack_tier: str | None = None,
+                                reroll_source: str = "regen",
                                 championship_scene: str | None = None
                                 ) -> dict | None:
     """Re-roll a card state: base rarity from current season points,
@@ -4264,8 +4192,7 @@ async def regenerate_card_stats(db_path, guild_id, discord_id: str,
     centrally whatever the caller passes: a complete snapshot is
     never replaced (the API does not even fetch Golf+ for one), and
     ``stats`` is used only to repair a partial/faulty snapshot with
-    a complete one, which then locks and normalizes every Vault
-    copy of the season. The base portrait, stored features, stash
+    a complete one, which then locks. The base portrait, stored features, stash
     claim and featured round are untouched. Returns the card, or
     None when the player has none.
 
@@ -4279,16 +4206,12 @@ async def regenerate_card_stats(db_path, guild_id, discord_id: str,
     assignment whether generation later succeeds or not. Without
     it T3/T4 is assigned one full-art scene, T0/T1/T2 normal.
 
-    Vault: every re-roll is a new state and is frozen into the
-    archive; it is automatic only as the first copy of its
-    combination (manual pins are the unlimited extra path). A
-    retained/manual selection stays selected underneath."""
+    Every re-roll is a new state (state_version bumps), so a
+    previous pull's special portrait can never carry into it."""
     card = await get_player_card(db_path, guild_id, discord_id,
                                  card_season)
     if card is None:
         return None
-    card = await ensure_card_vault(
-        db_path, guild_id, discord_id, card_season) or card
     locked = card.get("stats")
     if cards.is_partial(locked) and not cards.is_partial(stats):
         locked = stats  # the one faulty-snapshot repair
@@ -4297,7 +4220,7 @@ async def regenerate_card_stats(db_path, guild_id, discord_id: str,
                                      pack_multiplier=pack_multiplier)
     artwork_kind, artwork_scene = cards.assign_artwork(
         foil_tier,
-        championship_scene if vault_source == "repull" else None)
+        championship_scene if reroll_source == "repull" else None)
     await _execute(
         db_path,
         "UPDATE player_cards SET stats_json = ?, rarity = ?,"
@@ -4310,13 +4233,6 @@ async def regenerate_card_stats(db_path, guild_id, discord_id: str,
     )
     card = await get_player_card(db_path, guild_id, discord_id,
                                  card_season)
-    if card is not None:
-        await _normalize_vault_stats(db_path, guild_id, card)
-        await save_current_card_to_vault(
-            db_path, guild_id, discord_id, vault_source,
-            pack_tier=vault_pack_tier, card_season=card_season)
-        card = await get_player_card(db_path, guild_id, discord_id,
-                                     card_season) or card
     return card
 
 async def count_card_regenerations_this_season(
@@ -4511,841 +4427,6 @@ async def list_card_versions(db_path, guild_id, discord_id: str,
             row["featured"] = None
         out.append(row)
     return out
-
-
-# ----------------------------------------------------------------------
-# Card Vault (Cayden, 2026-12-11; 118 combinations, same day):
-# frozen copies of a player's card. Every genuine state is archived
-# (mint / re-pull / regen / rarity upgrade, plus the pre-Vault
-# current card + history on read); the VISIBLE Vault is computed --
-# the first obtained copy of each obtainable base x foil x assigned
-# artwork combination, plus unlimited manual pins. get_player_card
-# stays the live, authoritative card internally -- only the API's
-# profile display helper ever overlays a frozen entry.
-# ----------------------------------------------------------------------
-
-# Vault entry columns for reads: everything EXCEPT the portrait blob
-# (has_portrait says whether bytes were frozen), so listing a Vault
-# never drags megabytes of images through Python.
-_VAULT_COLUMNS = (
-    "id, guild_id, discord_id, card_season, serial,"
-    " golfplus_username, edition, minted_at, card_updated_at,"
-    " state_version, stats_json, rarity, foil_tier, featured_json,"
-    " avatar_traits_json, avatar_features_json, avatar_asset,"
-    " portrait_content_type, portrait_version, source, pack_tier,"
-    " source_key, saved_at, is_manual, pull_artwork_kind,"
-    " pull_artwork_at, pulled_at, artwork_kind, artwork_scene,"
-    " (portrait IS NOT NULL) AS has_portrait")
-
-_PORTRAIT_ARCHIVE_TYPES = {
-    ".png": "image/png", ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg", ".webp": "image/webp",
-}
-
-
-def _vault_state_key(card: dict) -> str:
-    """Dedupe key for a copy of the card's CURRENT live state."""
-    return (f"state:{card.get('card_season') or cards.CARD_SEASON}:"
-            f"{int(card.get('state_version') or 1)}")
-
-
-def _vault_entry_to_json(row: dict | None) -> dict | None:
-    """A player_card_vault row with its JSON columns decoded. The
-    stored `rarity` is the BASE rarity (same rule as player_cards);
-    it is renamed base_rarity here so nothing mistakes it for the
-    blended display rarity, which the API recomputes."""
-    if row is None:
-        return None
-    row = dict(row)
-    for key in ("stats_json", "featured_json", "avatar_traits_json",
-                "avatar_features_json"):
-        raw = row.pop(key, None)
-        try:
-            row[key[:-5]] = json.loads(raw) if raw else None
-        except (ValueError, TypeError):
-            row[key[:-5]] = None
-    if row.get("avatar_traits") is None:
-        row["avatar_traits"] = {}
-    if row.get("avatar_features") is None:
-        row["avatar_features"] = {}
-    row["base_rarity"] = (row.pop("rarity", None) or "common").lower()
-    row["foil_tier"] = int(row.get("foil_tier") or 0)
-    row["has_portrait"] = bool(row.get("has_portrait"))
-    # source='manual' is the pre-correction pin (migration also sets
-    # the flag); either way the flag the API reads is a bool.
-    row["is_manual"] = bool(row.get("is_manual")
-                            or row.get("source") == "manual")
-    row.setdefault("retention_reasons", [])
-    row.setdefault("pull_art_kind", None)
-    row.update(_artwork_fields(row["base_rarity"], row["foil_tier"],
-                               row.get("artwork_kind"),
-                               row.get("artwork_scene")))
-    row.pop("portrait", None)
-    return row
-
-
-async def _vault_fallback_asset(db_path, guild_id, card: dict):
-    """The bundled asset a frozen card falls back to: the placed
-    portrait, else the stash claim -- even when a generated portrait
-    is ready (the live JSON suppresses the stash then, but the Vault
-    copy must still have somewhere to land if that portrait is later
-    voided)."""
-    placed = cards.avatar_asset_path(card.get("discord_id"))
-    if placed:
-        return placed
-    claim = await get_stash_claim(db_path, guild_id,
-                                  card.get("discord_id"))
-    return cards.stash_avatar_asset_path(claim) if claim else None
-
-
-async def _ready_portrait_copy(db_path, guild_id, discord_id: str,
-                               card: dict | None = None):
-    """(bytes, content_type, version) of the portrait a state shows:
-    that state's ready special first, else the ready base, else
-    (None, None, None). Without a card, the base alone."""
-    if card is not None:
-        special = await get_special_portrait(
-            db_path, guild_id, discord_id,
-            card.get("card_season") or cards.CARD_SEASON,
-            int(card.get("state_version") or 1))
-        if (special is not None and special.get("status") == "ready"
-                and special.get("image")):
-            return (special["image"],
-                    special.get("content_type") or "image/png",
-                    special.get("updated_at"))
-    portrait = await get_generated_portrait(db_path, guild_id,
-                                            discord_id)
-    if (portrait is None or portrait.get("status") != "ready"
-            or not portrait.get("image")):
-        return None, None, None
-    return (portrait["image"],
-            portrait.get("content_type") or "image/png",
-            portrait.get("updated_at"))
-
-
-async def _get_vault_entry_by_key(db_path, guild_id, discord_id: str,
-                                  source_key: str) -> dict | None:
-    return _vault_entry_to_json(await _fetchone(
-        db_path,
-        f"SELECT {_VAULT_COLUMNS} FROM player_card_vault"
-        " WHERE guild_id = ? AND discord_id = ? AND source_key = ?",
-        (str(guild_id), discord_id, source_key),
-    ))
-
-
-def _vault_recency(entry: dict):
-    """Pull order for one frozen state, oldest first.
-
-    State-versioned rows order by state_version -- the actual pull
-    sequence, immune to import/save timestamps. Pre-Vault history
-    rows (no state version) all predate state 1, which was the live
-    card when state tracking began, and order among themselves by
-    their snapshot time then history id."""
-    if entry.get("state_version"):
-        return (1, int(entry["state_version"]), "", int(entry["id"]))
-    key = str(entry.get("source_key") or "")
-    try:
-        history_id = int(key.rsplit(":", 1)[1])
-    except (ValueError, IndexError):
-        history_id = int(entry["id"])
-    return (0, 0, str(entry.get("saved_at") or ""), history_id)
-
-
-async def _annotated_vault_entries(db_path, guild_id, discord_id: str,
-                                   card_season: str) -> list[dict]:
-    """Every frozen state for a player/season, classified and with
-    its retention reasons computed (118 combinations, 2026-12-11).
-
-    Automatic retention is the FIRST obtained copy of each
-    combination key, in pull order (pre-state history first, then
-    state_version); a repeat -- however good its graphic, pack or
-    badge -- earns no automatic copy. Manual pins are unlimited
-    extra exact states, including repeats and legacy unknown /
-    impossible states. Pending, failed, no-likeness and stash art
-    do not matter here: the stored assignment was obtained at the
-    pull, so the first copy is never lost while its exact graphic
-    completes later. Legacy rows classify only from exact evidence
-    (see _legacy_artwork). A complete live snapshot is the locked
-    season stats on every copy, in memory here and persisted by
-    ensure_card_vault. Hidden rows are never deleted."""
-    rows = await _fetchall(
-        db_path,
-        f"SELECT {_VAULT_COLUMNS} FROM player_card_vault"
-        " WHERE guild_id = ? AND discord_id = ? AND card_season = ?",
-        (str(guild_id), discord_id, card_season),
-    )
-    entries = [_vault_entry_to_json(r) for r in rows]
-    specials = {int(sp["state_version"]): sp for sp in await _fetchall(
-        db_path,
-        "SELECT state_version, kind, origin, scene, status"
-        " FROM player_card_special_portraits WHERE guild_id = ?"
-        " AND discord_id = ? AND card_season = ?",
-        (str(guild_id), discord_id, card_season))}
-    live = await get_player_card(db_path, guild_id, discord_id,
-                                 card_season)
-    locked = (live.get("stats") if live is not None
-              and not cards.is_partial(live.get("stats")) else None)
-    for e in entries:
-        if locked is not None:
-            e["stats"] = dict(locked)
-        kind, scene = e.get("artwork_kind"), e.get("artwork_scene")
-        if kind is None:
-            sp = (specials.get(int(e["state_version"]))
-                  if e.get("state_version") else None)
-            kind, scene = _legacy_artwork(
-                e["foil_tier"], sp, e.get("pull_artwork_kind"))
-        e.update(_artwork_fields(e["base_rarity"], e["foil_tier"],
-                                 kind, scene))
-        # Compatibility alias only; artwork_kind is authoritative.
-        e["pull_art_kind"] = (
-            e["artwork_kind"] if e["combination_key"]
-            and e["artwork_kind"] in ("full_art", "championship")
-            else None)
-    firsts, seen = set(), set()
-    for e in sorted(entries, key=_vault_recency):
-        key = e["combination_key"]
-        if key and key not in seen:
-            seen.add(key)
-            firsts.add(e["id"])
-    for e in entries:
-        e["retention_reasons"] = (
-            (["collection"] if e["id"] in firsts else [])
-            + (["manual"] if e["is_manual"] else []))
-    return entries
-
-async def _enforce_vault_selection(db_path, guild_id, discord_id: str,
-                                   card_season: str) -> None:
-    """Clear a profile selection the collection no longer holds
-    (e.g. an earlier history first imported over a repeat; the
-    live card shows again). A manual selection is always
-    retained, so it never clears here. Also clears a selection
-    pointing at no owned entry of this season."""
-    card = await get_player_card(db_path, guild_id, discord_id,
-                                 card_season)
-    if card is None or card.get("displayed_vault_id") is None:
-        return
-    retained = {e["id"] for e in await _annotated_vault_entries(
-        db_path, guild_id, discord_id, card_season)
-        if e["retention_reasons"]}
-    if card["displayed_vault_id"] not in retained:
-        await _execute(
-            db_path,
-            "UPDATE player_cards SET display_vault_id = NULL"
-            " WHERE guild_id = ? AND discord_id = ?"
-            " AND card_season = ?",
-            (str(guild_id), discord_id, card_season),
-        )
-
-
-async def _insert_vault_entry(db_path, fields: dict
-                              ) -> tuple[dict | None, bool]:
-    """Insert one Vault entry, or return the existing row for its
-    source_key (the UNIQUE constraint is the backstop for a race).
-    Returns (entry, created)."""
-    existing = await _get_vault_entry_by_key(
-        db_path, fields["guild_id"], fields["discord_id"],
-        fields["source_key"])
-    if existing is not None:
-        return existing, False
-    columns = (
-        "guild_id", "discord_id", "card_season", "serial",
-        "golfplus_username", "edition", "minted_at",
-        "card_updated_at", "state_version", "stats_json", "rarity",
-        "foil_tier", "featured_json", "avatar_traits_json",
-        "avatar_features_json", "avatar_asset", "portrait",
-        "portrait_content_type", "portrait_version", "source",
-        "pack_tier", "source_key", "saved_at", "is_manual",
-        "pull_artwork_kind", "pull_artwork_at", "pulled_at",
-        "artwork_kind", "artwork_scene")
-    try:
-        await _execute(
-            db_path,
-            "INSERT INTO player_card_vault"
-            f" ({', '.join(columns)})"
-            f" VALUES ({','.join('?' * len(columns))})",
-            tuple((fields.get(c) or 0) if c == "is_manual"
-                  else fields.get(c) for c in columns),
-        )
-    except sqlite3.IntegrityError:
-        return await _get_vault_entry_by_key(
-            db_path, fields["guild_id"], fields["discord_id"],
-            fields["source_key"]), False
-    return await _get_vault_entry_by_key(
-        db_path, fields["guild_id"], fields["discord_id"],
-        fields["source_key"]), True
-
-
-async def _sync_current_vault_entry(db_path, guild_id, card: dict
-                                    ) -> None:
-    """Bring the Vault copy of the CURRENT live state up to date with
-    same-pull completions, never with a new pull (a new pull bumps
-    state_version, so it keys to a different row and old entries are
-    never touched here):
-
-    - stats / featured: a partial snapshot completed by the first
-      full Golf+ fetch, and a featured-round correction, are the
-      same pull finishing -- the frozen copy must not stay stale.
-    - portrait: a READY live portrait is copied in (generation or a
-      foil bonus that finished after the pull). A pending / failed
-      portrait never clears bytes already frozen -- a bonus that
-      fails must not cost the Vault the portrait the pull had. The
-      one deliberate clear is a crew void (void_generated_portrait).
-    """
-    entry = await _get_vault_entry_by_key(
-        db_path, guild_id, card["discord_id"], _vault_state_key(card))
-    if entry is None:
-        return
-    image, content_type, version = await _ready_portrait_copy(
-        db_path, guild_id, card["discord_id"], card)
-    if image is not None:
-        await _execute(
-            db_path,
-            "UPDATE player_card_vault SET stats_json = ?,"
-            " featured_json = ?, card_updated_at = ?, portrait = ?,"
-            " portrait_content_type = ?, portrait_version = ?,"
-            " artwork_kind = COALESCE(artwork_kind, ?),"
-            " artwork_scene = COALESCE(artwork_scene, ?)"
-            " WHERE id = ?",
-            (json.dumps(card.get("stats"))
-             if card.get("stats") is not None else None,
-             json.dumps(card.get("featured"))
-             if card.get("featured") is not None else None,
-             card.get("updated_at"), image, content_type, version,
-             card.get("artwork_kind"), card.get("artwork_scene"),
-             entry["id"]),
-        )
-    else:
-        await _execute(
-            db_path,
-            "UPDATE player_card_vault SET stats_json = ?,"
-            " featured_json = ?, card_updated_at = ?,"
-            " artwork_kind = COALESCE(artwork_kind, ?),"
-            " artwork_scene = COALESCE(artwork_scene, ?)"
-            " WHERE id = ?",
-            (json.dumps(card.get("stats"))
-             if card.get("stats") is not None else None,
-             json.dumps(card.get("featured"))
-             if card.get("featured") is not None else None,
-             card.get("updated_at"), card.get("artwork_kind"),
-             card.get("artwork_scene"), entry["id"]),
-        )
-
-
-async def save_current_card_to_vault(db_path, guild_id, discord_id: str,
-                                     source: str,
-                                     pack_tier: str | None = None,
-                                     card_season: str = cards.CARD_SEASON
-                                     ) -> tuple[dict | None, bool]:
-    """Freeze the live card's current state into the Vault archive.
-
-    The one central copy path: mint / re-pull / regen / rarity
-    upgrade call it for every result, the manual save pins the
-    current state, and the read backfill calls it for a pre-Vault
-    card. Deduped on the state key, so the same pull saved twice is
-    one row (synced with any same-pull completion first); each new
-    pull bumps state_version and gets its own row even when the
-    stats land identical. A manual save of a combination first just adds the pin to that
-    row (source/pack tier
-    keep naming the pull, created=False); pinning a hidden repeat/legacy state
-    brings that exact state in (created=True). `pack_tier` is the pack
-    actually opened (re-pull effective tier, Bunker at mint), None
-    when no pack was opened (regen rolls regular odds, the ladder
-    and a manual save open nothing). The selection is re-checked
-    before returning. Returns (entry, created) annotated; (None, False) when no card."""
-    card = await get_player_card(db_path, guild_id, discord_id,
-                                 card_season)
-    if card is None:
-        return None, False
-    was_retained = False
-    if source == "manual":
-        was_retained = any(
-            e["source_key"] == _vault_state_key(card)
-            and e["retention_reasons"]
-            for e in await _annotated_vault_entries(
-                db_path, guild_id, discord_id, card_season))
-    image, content_type, version = await _ready_portrait_copy(
-        db_path, guild_id, discord_id, card)
-    entry, created = await _insert_vault_entry(db_path, {
-        "guild_id": str(guild_id), "discord_id": discord_id,
-        "card_season": card["card_season"], "serial": card["serial"],
-        "golfplus_username": card["golfplus_username"],
-        "edition": card.get("edition") or "1/1",
-        "minted_at": card["minted_at"],
-        "card_updated_at": card.get("updated_at"),
-        "state_version": int(card.get("state_version") or 1),
-        "stats_json": (json.dumps(card.get("stats"))
-                       if card.get("stats") is not None else None),
-        "rarity": card["base_rarity"],
-        "foil_tier": int(card.get("foil_tier") or 0),
-        "featured_json": (json.dumps(card.get("featured"))
-                          if card.get("featured") is not None else None),
-        "avatar_traits_json": json.dumps(card.get("avatar_traits")
-                                         or {}),
-        "avatar_features_json": json.dumps(card.get("avatar_features")
-                                           or {}),
-        "avatar_asset": await _vault_fallback_asset(
-            db_path, guild_id, card),
-        "portrait": image, "portrait_content_type": content_type,
-        "portrait_version": version,
-        "source": source, "pack_tier": pack_tier,
-        "source_key": _vault_state_key(card),
-        "saved_at": utcnow_iso(),
-        "is_manual": 1 if source == "manual" else 0,
-        "pulled_at": card.get("updated_at") or utcnow_iso(),
-        "artwork_kind": card.get("artwork_kind"),
-        "artwork_scene": card.get("artwork_scene"),
-    })
-    if entry is not None and not created:
-        await _sync_current_vault_entry(db_path, guild_id, card)
-        if source == "manual":
-            await _execute(
-                db_path,
-                "UPDATE player_card_vault SET is_manual = 1"
-                " WHERE id = ?", (entry["id"],))
-            created = not was_retained
-    await _enforce_vault_selection(db_path, guild_id, discord_id,
-                                   card_season)
-    if entry is not None:
-        entry = next(
-            (e for e in await _annotated_vault_entries(
-                db_path, guild_id, discord_id, card_season)
-             if e["id"] == entry["id"]), entry)
-    return entry, created
-
-
-async def _recover_history_portrait(db_path, guild_id, discord_id: str,
-                                    portrait_version):
-    """The exact portrait bytes a history row referenced, or
-    (None, None) when they cannot be matched RELIABLY.
-
-    History stored only portrait_version (the generated portrait's
-    updated_at at snapshot time). Two exact matches exist: the live
-    portrait is still that same ready row, or a portrait_generations
-    archive file whose generation was recorded at that save --
-    save_generated_portrait stamps updated_at, then records the
-    generation a moment later, so the generation row lands within
-    seconds AFTER the version (exactly on it for archive-backfilled
-    rows). A single candidate inside that window is that save; a
-    foil-bonus portrait has no generation row at all, and anything
-    ambiguous or missing on disk stays unrecovered rather than
-    freezing the wrong face onto an old pull."""
-    if not portrait_version:
-        return None, None
-    image, content_type, version = await _ready_portrait_copy(
-        db_path, guild_id, discord_id)
-    if image is not None and version == portrait_version:
-        return image, content_type
-    wanted = _parse_portrait_time(portrait_version)
-    if wanted is None:
-        return None, None
-    candidates = []
-    for gen in await list_portrait_generations(db_path, guild_id,
-                                               discord_id):
-        made = _parse_portrait_time(gen.get("generated_at"))
-        if made is None or not gen.get("archive_path"):
-            continue
-        if timedelta(0) <= made - wanted <= timedelta(seconds=5):
-            candidates.append(gen)
-    if len(candidates) != 1:
-        return None, None
-    path = candidates[0]["archive_path"]
-    try:
-        with open(path, "rb") as f:
-            data = f.read()
-    except OSError:
-        return None, None
-    if not data:
-        return None, None
-    return data, _PORTRAIT_ARCHIVE_TYPES.get(
-        os.path.splitext(path)[1].lower(), "image/png")
-
-
-async def _heal_legacy_bonus_portrait(db_path, guild_id,
-                                      discord_id: str, card: dict
-                                      ) -> dict | None:
-    """Detect a pre-special-table championship bonus still sitting
-    in the BASE portrait row, restore the base, and return the bonus
-    for ensure_card_vault to assign to its pull. None = no reliable
-    evidence, nothing touched. No image guessing; the DB evidence:
-
-    - A bonus was the ONLY ready portrait saved without a
-      portrait_generations row (record_history=False; a normal save
-      stamps updated_at, then records its generation within
-      seconds). So a ready base with no generation in that window
-      is a bonus -- unless the startup archive backfill already
-      invented a generation row for it (bonus-only players, or a
-      missing prior archive), in which case it is indistinguishable
-      from a normal portrait and is deliberately NOT healed.
-    - Its pull: the earliest FOIL history row whose portrait_version
-      is exactly this portrait (the first snapshot that showed it),
-      or the current foil state when no snapshot postdates the bonus
-      (state never changed since it finished). A late bonus that
-      landed on a later non-foil state with no exact foil snapshot
-      cannot be assigned reliably and is left alone.
-    - The base is restored from the latest pre-bonus generation's
-      archive file; with no readable archive the base row is removed
-      (stash shows) rather than keeping the bonus live.
-    Legacy T3/T4 full art is NOT healed: it was a normal generation
-    with a history row and no kind metadata anywhere.
-    Idempotent: after the heal the base matches a generation (or is
-    gone), so a second read detects nothing."""
-    base = await get_generated_portrait(db_path, guild_id, discord_id)
-    if (base is None or base.get("status") != "ready"
-            or not base.get("image")):
-        return None
-    version = base.get("updated_at")
-    made = _parse_portrait_time(version)
-    if made is None:
-        return None
-    gens = await list_portrait_generations(db_path, guild_id,
-                                           discord_id)
-    for gen in gens:
-        at = _parse_portrait_time(gen.get("generated_at"))
-        if at is not None and timedelta(0) <= at - made <= timedelta(
-                seconds=5):
-            return None  # a normal generation (or backfill row)
-    rows = await _fetchall(
-        db_path,
-        "SELECT id, card_season, foil_tier, state_version, saved_at"
-        " FROM player_card_versions WHERE guild_id = ?"
-        " AND discord_id = ? AND card_season = ?"
-        " AND portrait_version = ? AND foil_tier >= 1"
-        " ORDER BY saved_at ASC, id ASC",
-        (str(guild_id), discord_id, card["card_season"], version))
-    target = None
-    if rows:
-        row = rows[0]
-        target = (f"state:{row['card_season']}:"
-                  f"{int(row['state_version'])}"
-                  if row.get("state_version")
-                  else f"history:{int(row['id'])}")
-        if row.get("state_version") and await get_special_portrait(
-                db_path, guild_id, discord_id, row["card_season"],
-                int(row["state_version"])) is None:
-            # Record the healed bonus as that exact state's
-            # pull-origin special, so classification reads the same
-            # evidence as a modern bonus. A history row with no
-            # state version gets the marker on its Vault row instead
-            # (ensure_card_vault, once the row is imported).
-            await save_special_portrait(
-                db_path, guild_id, discord_id, row["card_season"],
-                int(row["state_version"]), "championship",
-                base["image"], base.get("content_type") or "image/png",
-                origin="pull_bonus")
-    elif int(card.get("foil_tier") or 0) >= 1:
-        later = await _fetchone(
-            db_path,
-            "SELECT 1 AS x FROM player_card_versions"
-            " WHERE guild_id = ? AND discord_id = ?"
-            " AND card_season = ? AND saved_at > ? LIMIT 1",
-            (str(guild_id), discord_id, card["card_season"], version))
-        if later is None:
-            target = _vault_state_key(card)
-            await save_special_portrait(
-                db_path, guild_id, discord_id, card["card_season"],
-                int(card.get("state_version") or 1), "championship",
-                base["image"], base.get("content_type") or "image/png",
-                origin="pull_bonus")
-    if target is None:
-        return None
-    # Restore the base from the newest pre-bonus archived generation.
-    restored = None
-    for gen in reversed(gens):
-        at = _parse_portrait_time(gen.get("generated_at"))
-        if at is None or at >= made or not gen.get("archive_path"):
-            continue
-        try:
-            with open(gen["archive_path"], "rb") as f:
-                data = f.read()
-        except OSError:
-            continue
-        if data:
-            restored = (data, _PORTRAIT_ARCHIVE_TYPES.get(
-                os.path.splitext(gen["archive_path"])[1].lower(),
-                "image/png"), gen["generated_at"])
-            break
-    if restored is not None:
-        await _execute(
-            db_path,
-            "UPDATE generated_portraits SET image = ?,"
-            " content_type = ?, status='ready', failure_reason=NULL,"
-            " attempts=0, needs_new_photo=0, updated_at = ?"
-            " WHERE guild_id = ? AND discord_id = ?",
-            (*restored, str(guild_id), discord_id))
-    else:
-        await _execute(
-            db_path,
-            "DELETE FROM generated_portraits WHERE guild_id = ?"
-            " AND discord_id = ?", (str(guild_id), discord_id))
-    return {"target_key": target, "image": base["image"],
-            "content_type": base.get("content_type") or "image/png",
-            "version": version, "restored": restored}
-
-
-async def ensure_card_vault(db_path, guild_id, discord_id: str,
-                            card_season: str = cards.CARD_SEASON
-                            ) -> dict | None:
-    """Idempotent Vault backfill + same-pull sync; returns the live
-    card (None when the player has none).
-
-    Run on Vault and profile card reads: a current card with no
-    state entry (minted before the Vault, or any auto-save that was
-    missed) is imported as source 'existing', every history row --
-    foil or not, so existing Vaults recalculate as 118-combination
-    firsts plus manual pins -- is imported
-    once, and the current state's copy is synced
-    with same-pull completions (filled stats, featured correction,
-    finished portrait). History rows recorded since the Vault carry
-    their state_version and key to that state's entry, so a
-    pre-change snapshot of a pull already in the Vault never
-    duplicates it; pre-Vault rows key on the history id. A history
-    row froze only stats / base rarity / foil / featured / portrait
-    reference, so username, edition, minted_at and traits/features
-    come from the live card (they never change per pull), and the
-    portrait bytes are recovered only on a reliable match (see
-    _recover_history_portrait) -- otherwise the recorded asset /
-    stash fallback shows. A history entry imported before its
-    archive file was reachable picks the bytes up on a later read;
-    bytes already frozen are never replaced. Nothing is deleted:
-    history, specials and hidden frozen rows all stay, visibility
-    is computed, complete stats normalize to the locked live
-    snapshot, and a selection outside the collection clears to live."""
-    card = await get_player_card(db_path, guild_id, discord_id,
-                                 card_season)
-    if card is None:
-        return None
-    # Legacy bonus heal BEFORE any import, so the bonus bytes are
-    # never frozen into the wrong pull's copy in the first place.
-    healed = await _heal_legacy_bonus_portrait(
-        db_path, guild_id, discord_id, card)
-    if healed is not None:
-        card = await get_player_card(db_path, guild_id, discord_id,
-                                     card_season)
-    await save_current_card_to_vault(
-        db_path, guild_id, discord_id, "existing",
-        card_season=card_season)
-    rows = await _fetchall(
-        db_path,
-        "SELECT id, card_season, serial, stats_json, rarity,"
-        " foil_tier, featured_json, portrait_version, avatar_asset,"
-        " state_version, artwork_kind, artwork_scene, saved_at"
-        " FROM player_card_versions"
-        " WHERE guild_id = ? AND discord_id = ? AND card_season = ?"
-        " ORDER BY saved_at ASC, id ASC",
-        (str(guild_id), discord_id, card_season),
-    )
-    for row in rows:
-        if row.get("state_version"):
-            key = (f"state:{row['card_season']}:"
-                   f"{int(row['state_version'])}")
-        else:
-            key = f"history:{int(row['id'])}"
-        entry = await _get_vault_entry_by_key(db_path, guild_id,
-                                              discord_id, key)
-        if entry is not None:
-            if (not entry.get("has_portrait")
-                    and row.get("portrait_version")):
-                image, content_type = await _recover_history_portrait(
-                    db_path, guild_id, discord_id,
-                    row["portrait_version"])
-                if image is not None:
-                    await _execute(
-                        db_path,
-                        "UPDATE player_card_vault SET portrait = ?,"
-                        " portrait_content_type = ?,"
-                        " portrait_version = ?"
-                        " WHERE id = ? AND portrait IS NULL",
-                        (image, content_type, row["portrait_version"],
-                         entry["id"]),
-                    )
-            continue
-        image, content_type = await _recover_history_portrait(
-            db_path, guild_id, discord_id, row.get("portrait_version"))
-        await _insert_vault_entry(db_path, {
-            "guild_id": str(guild_id), "discord_id": discord_id,
-            "card_season": row["card_season"], "serial": row["serial"],
-            "golfplus_username": card["golfplus_username"],
-            "edition": card.get("edition") or "1/1",
-            "minted_at": card["minted_at"],
-            "card_updated_at": row.get("saved_at"),
-            "state_version": row.get("state_version"),
-            "stats_json": row.get("stats_json"),
-            "rarity": (row.get("rarity") or "common").lower(),
-            "foil_tier": int(row.get("foil_tier") or 0),
-            "featured_json": row.get("featured_json"),
-            "avatar_traits_json": json.dumps(
-                card.get("avatar_traits") or {}),
-            "avatar_features_json": json.dumps(
-                card.get("avatar_features") or {}),
-            "avatar_asset": (row.get("avatar_asset")
-                             or await _vault_fallback_asset(
-                                 db_path, guild_id, card)),
-            "portrait": image, "portrait_content_type": content_type,
-            "portrait_version": (row.get("portrait_version")
-                                 if image is not None else None),
-            "source": "history", "pack_tier": None,
-            "source_key": key, "saved_at": row.get("saved_at"),
-            "pulled_at": row.get("saved_at"),
-            "artwork_kind": row.get("artwork_kind"),
-            "artwork_scene": row.get("artwork_scene"),
-        })
-    if healed is not None:
-        # The bonus goes to its own pull only; any other entry that
-        # froze that exact version earlier gets the restored base
-        # (or no portrait) instead.
-        r = healed["restored"] or (None, None, None)
-        await _execute(
-            db_path,
-            "UPDATE player_card_vault SET portrait = ?,"
-            " portrait_content_type = ?, portrait_version = ?"
-            " WHERE guild_id = ? AND discord_id = ?"
-            " AND portrait_version = ? AND source_key != ?",
-            (*r, str(guild_id), discord_id, healed["version"],
-             healed["target_key"]))
-        await _execute(
-            db_path,
-            "UPDATE player_card_vault SET portrait = ?,"
-            " portrait_content_type = ?, portrait_version = ?"
-            " WHERE guild_id = ? AND discord_id = ? AND source_key = ?",
-            (healed["image"], healed["content_type"],
-             healed["version"], str(guild_id), discord_id,
-             healed["target_key"]))
-        if healed["target_key"].startswith("history:"):
-            await _execute(
-                db_path,
-                "UPDATE player_card_vault"
-                " SET pull_artwork_kind = 'championship',"
-                " pull_artwork_at = ?"
-                " WHERE guild_id = ? AND discord_id = ?"
-                " AND source_key = ?",
-                (healed["version"], str(guild_id), discord_id,
-                 healed["target_key"]))
-    # A ready special always wins its own state's Vault copy (it may
-    # have finished before the entry was imported).
-    for sp in await _fetchall(
-            db_path,
-            "SELECT state_version, image, content_type, updated_at"
-            " FROM player_card_special_portraits WHERE guild_id = ?"
-            " AND discord_id = ? AND card_season = ?"
-            " AND status='ready' AND image IS NOT NULL",
-            (str(guild_id), discord_id, card_season)):
-        await _execute(
-            db_path,
-            "UPDATE player_card_vault SET portrait = ?,"
-            " portrait_content_type = ?, portrait_version = ?"
-            " WHERE guild_id = ? AND discord_id = ? AND source_key = ?",
-            (sp["image"], sp.get("content_type") or "image/png",
-             sp["updated_at"], str(guild_id), discord_id,
-             f"state:{card_season}:{int(sp['state_version'])}"))
-    # Completion heal (never a rewrite): a copy frozen before the
-    # player had a stash claim (e.g. a public read imported a
-    # pre-stash card first) picks the fallback asset up once one
-    # exists.
-    fallback = await _vault_fallback_asset(db_path, guild_id, card)
-    if fallback:
-        await _execute(
-            db_path,
-            "UPDATE player_card_vault SET avatar_asset = ?"
-            " WHERE guild_id = ? AND discord_id = ?"
-            " AND card_season = ? AND avatar_asset IS NULL",
-            (fallback, str(guild_id), discord_id, card_season),
-        )
-    # Existing complete cards lock their CURRENT stats: every
-    # that-season Vault copy takes that one snapshot (differing
-    # history rows stay untouched in player_card_versions).
-    await _normalize_vault_stats(db_path, guild_id, card)
-    await _enforce_vault_selection(db_path, guild_id, discord_id,
-                                   card_season)
-    return await get_player_card(db_path, guild_id, discord_id,
-                                 card_season) or card
-
-
-async def list_card_vault(db_path, guild_id, discord_id: str,
-                          card_season: str = cards.CARD_SEASON
-                          ) -> list[dict]:
-    """One player's RETAINED Vault entries for a card season, newest
-    pull first (portrait bytes excluded; has_portrait says whether
-    any froze). Hidden archive rows never list. Callers that need
-    the backfill first run ensure_card_vault (every API read does)."""
-    entries = [e for e in await _annotated_vault_entries(
-        db_path, guild_id, discord_id, card_season)
-        if e["retention_reasons"]]
-    return sorted(entries, key=_vault_recency, reverse=True)
-
-
-async def get_card_vault_entry(db_path, guild_id, discord_id: str,
-                               vault_id) -> dict | None:
-    """One retained Vault entry by id, only when it belongs to this
-    player in this guild (ownership AND visibility are part of the
-    lookup, never later checks a caller can forget -- a hidden
-    archive row is unreachable by id)."""
-    try:
-        vault_id = int(vault_id)
-    except (TypeError, ValueError):
-        return None
-    row = await _fetchone(
-        db_path,
-        "SELECT card_season FROM player_card_vault"
-        " WHERE id = ? AND guild_id = ? AND discord_id = ?",
-        (vault_id, str(guild_id), discord_id),
-    )
-    if row is None:
-        return None
-    return next(
-        (e for e in await _annotated_vault_entries(
-            db_path, guild_id, discord_id, row["card_season"])
-         if e["id"] == vault_id and e["retention_reasons"]), None)
-
-
-async def get_card_vault_portrait(db_path, guild_id, discord_id: str,
-                                  vault_id) -> dict | None:
-    """The frozen portrait bytes + content type of one owned,
-    visible Vault entry, or None when the entry is not this
-    player's, is outside the collection/pins, or froze no portrait.
-    Visibility (owner vs selected-only) is the API's call."""
-    entry = await get_card_vault_entry(db_path, guild_id, discord_id,
-                                       vault_id)
-    if entry is None:
-        return None
-    row = await _fetchone(
-        db_path,
-        "SELECT portrait, portrait_content_type"
-        " FROM player_card_vault"
-        " WHERE id = ? AND guild_id = ? AND discord_id = ?",
-        (int(entry["id"]), str(guild_id), discord_id),
-    )
-    if row is None or not row.get("portrait"):
-        return None
-    return row
-
-
-async def set_displayed_vault_card(db_path, guild_id, discord_id: str,
-                                   vault_id,
-                                   card_season: str = cards.CARD_SEASON
-                                   ) -> bool:
-    """Select the Vault entry shown on the profile, or clear the
-    selection with None (the live card shows again). False when the
-    entry is not this player's retained card-season entry, or
-    there is no card -- nothing is written then. The live card itself is never
-    rewritten by a selection."""
-    card = await get_player_card(db_path, guild_id, discord_id,
-                                 card_season)
-    if card is None:
-        return False
-    if vault_id is not None:
-        entry = await get_card_vault_entry(db_path, guild_id,
-                                           discord_id, vault_id)
-        if entry is None or entry.get("card_season") != card_season:
-            return False
-        vault_id = int(entry["id"])
-    await _execute(
-        db_path,
-        "UPDATE player_cards SET display_vault_id = ?"
-        " WHERE guild_id = ? AND discord_id = ? AND card_season = ?",
-        (vault_id, str(guild_id), discord_id, card_season),
-    )
-    return True
-
 
 async def set_timezone(db_path, discord_id: str, tz_name: str | None) -> None:
     """Store a player's IANA timezone (e.g. 'America/Denver')."""

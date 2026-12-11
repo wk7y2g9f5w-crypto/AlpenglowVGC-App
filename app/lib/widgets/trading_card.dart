@@ -363,8 +363,8 @@ const List<Color> _foilGlossyNameplate = [
 /// Tier 2 golf-ball border (Cayden, 2026-12-11): the SAME
 /// glossy foil as Tier 1, plus a white dimpled ring like a golf
 /// ball. Off-white neutral greys (never metallic or gold), light
-/// enough to read white against the dark card and at Vault
-/// preview size, without a hard bright frame.
+/// enough to read white against the dark card, without a hard
+/// bright frame.
 const List<Color> _foilGolfBallBorder = [
   Color(0xFFD9D9D9),
   Color(0xFFFFFFFF),
@@ -1480,9 +1480,8 @@ String _initials(String name) {
 /// retries. No prefetching: bytes land here only when a card
 /// actually displays them.
 class GeneratedPortraitCache {
-  /// A Vault can hold as many manual saves as the owner wants, so
-  /// the bytes cache is bounded: the most recently used portraits
-  /// stay (a grid scroll back up is still instant) and older ones
+  /// The bytes cache is bounded: the most recently used portraits
+  /// stay (a scroll back up is still instant) and older ones
   /// simply refetch if they come back on screen.
   static const maxEntries = 48;
 

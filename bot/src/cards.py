@@ -27,11 +27,10 @@ Cayden's rulings (2026-12-09, see the spec in
   a complete snapshot; only a partial/faulty snapshot may be repaired,
   and it locks once complete. Rounds played / holes / shots are
   deliberately NOT on the card (Cayden, 2026-12-09).
-- The Vault collection is 118 combinations per player/card season
-  (Cayden, 2026-12-11): obtainable base rarity x foil tier x artwork
-  assigned when the state is obtained. Stats, pack, badge alone and
-  portrait uniqueness never create a combination. See
-  all_card_combinations().
+- Artwork is assigned when a card state is obtained (normal,
+  T3/T4 full art, or a re-pull championship bonus) and stored
+  with that state. There is no card collection/Vault (rolled
+  back by Cayden, 2026-12-11); the live card is the only card.
 - Foil tiers (Cayden, 2026-12-10 14:41 MST — supersedes the
   single boolean foil): 0 = no foil, 1 = neutral glossy shine
   (no rainbow), 2 = the same glossy foil plus a white
@@ -54,7 +53,6 @@ like db.py (see ~/AGENTS.md).
 """
 import hashlib
 import random
-import re
 from datetime import datetime, timezone
 
 CARD_SEASON = "S1"
@@ -548,16 +546,6 @@ def generated_portrait_url(discord_id) -> str:
     return f"/api/players/{str(discord_id).strip()}/card/portrait"
 
 
-def vault_portrait_url(discord_id, vault_id) -> str:
-    """API route serving one Vault entry's FROZEN portrait bytes
-    (Cayden, 2026-12-11). Only returned on a Vault card JSON when
-    that entry actually froze portrait bytes; the route itself
-    serves the owner any of their entries and everyone else only
-    the entry currently selected for display."""
-    return (f"/api/players/{str(discord_id).strip()}/card/vault/"
-            f"{int(vault_id)}/portrait")
-
-
 def portrait_prompt(features, has_photo, likeness_kind="photo",
                     foil_tier=0, championship_scene=None,
                     full_art_scene=None):
@@ -937,26 +925,19 @@ def pack_tier_odds_multiplier(pack_tier_id):
 
 # Course scenes for Tier 3+ full-art portraits — one is assigned at
 # random when the card state is obtained and stored with it
-# (Cayden, 2026-12-10 14:41 MST; 118 combinations, 2026-12-11).
+# (Cayden, 2026-12-10 14:41 MST).
 FULL_ART_SCENES = ("mountain ranges", "forest trees", "flat horizons")
 
 
 # ----------------------------------------------------------------------
-# The 118-combination Vault collection (Cayden, 2026-12-11), per
-# player per card season. A combination is exactly obtainable base
-# rarity x foil tier x artwork assigned when the state is obtained:
-#   * no foil: Common/Uncommon/Rare normal = 3
-#     (Epic always foils, Legendary always at least T2);
-#   * T1/T2: C1 C2 U1 U2 R1 R2 E1 E2 L2 = 9, each normal plus the
-#     four championship venues = 45;
-#   * T3/T4: all five bases x 3/4 = 10, each the three full-art
-#     scenes plus the four championship venues = 70.
-# 3 + 45 + 70 = 118. Stats (locked per season), pack tier, a badge
-# alone and portrait uniqueness never create a combination.
-# Championship artwork exists only via the re-pull 1-in-5 foil bonus
-# (or a ladder state legitimately carrying that exact assignment);
-# a T3/T4 state without it is assigned one full-art scene.
-COLLECTION_TOTAL = 118
+# Assigned artwork validation (Cayden, 2026-12-11; the Vault
+# collection built on it was rolled back the same day, but the
+# assignment itself stays): no foil is normal, T1/T2 normal or a
+# championship venue, T3/T4 one full-art scene or a championship
+# venue. Championship artwork exists only via the re-pull 1-in-5
+# foil bonus (or a ladder state legitimately carrying that exact
+# assignment); a T3/T4 state without it is assigned one full-art
+# scene. Epic always foils, Legendary always at least T2.
 ARTWORK_KINDS = ("normal", "full_art", "championship")
 
 
@@ -979,9 +960,9 @@ def obtainable_foil_tiers(base_rarity) -> tuple[int, ...]:
     return ()
 
 
-def is_valid_combination(base_rarity, foil_tier, artwork_kind,
+def is_valid_artwork_assignment(base_rarity, foil_tier, artwork_kind,
                          artwork_scene=None) -> bool:
-    """True only for one of the 118 obtainable combinations."""
+    """True only for an artwork assignment a state can obtain."""
     foil = _foil(foil_tier)
     if foil not in obtainable_foil_tiers(base_rarity):
         return False
@@ -992,44 +973,6 @@ def is_valid_combination(base_rarity, foil_tier, artwork_kind,
     if artwork_kind == "championship":
         return foil >= 1 and artwork_scene in CHAMPIONSHIP_VENUE_SCENES
     return False
-
-
-def combination_key(base_rarity, foil_tier, artwork_kind,
-                    artwork_scene=None) -> str | None:
-    """Stable collection key, or None for unknown/impossible art.
-
-    E.g. ``common:t0:normal``, ``rare:t3:full_art:forest-trees``,
-    ``legendary:t2:championship:pinehurst-no-2``. The scene string
-    itself stays on the card JSON; only the key is slugged.
-    """
-    if not is_valid_combination(base_rarity, foil_tier, artwork_kind,
-                                artwork_scene):
-        return None
-    key = (f"{(base_rarity or '').lower()}:t{_foil(foil_tier)}:"
-           f"{artwork_kind}")
-    if artwork_scene:
-        key += ":" + re.sub(r"[^a-z0-9]+", "-",
-                            artwork_scene.lower()).strip("-")
-    return key
-
-
-def all_card_combinations() -> tuple[dict, ...]:
-    """Every obtainable combination, in base/foil/artwork order."""
-    out = []
-    for base in BASE_RARITIES:
-        for foil in obtainable_foil_tiers(base):
-            artwork = ([("normal", None)] if foil <= 2 else
-                       [("full_art", s) for s in FULL_ART_SCENES])
-            if foil >= 1:
-                artwork += [("championship", s)
-                            for s in CHAMPIONSHIP_VENUE_SCENES]
-            for kind, scene in artwork:
-                out.append({
-                    "base_rarity": base, "foil_tier": foil,
-                    "artwork_kind": kind, "artwork_scene": scene,
-                    "combination_key": combination_key(
-                        base, foil, kind, scene)})
-    return tuple(out)
 
 
 def pick_full_art_scene(rng=None) -> str:

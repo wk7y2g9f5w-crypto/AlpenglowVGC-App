@@ -392,7 +392,7 @@ class _AltShotRecordsViewState extends State<_AltShotRecordsView> {
                               children: [
                                 const SizedBox(height: 2),
                                 // The record's players, each real
-                                // one with their mini card.
+                                // one with their avatar head.
                                 if (r.players.isNotEmpty)
                                   Wrap(
                                     spacing: 10,
@@ -407,7 +407,7 @@ class _AltShotRecordsViewState extends State<_AltShotRecordsView> {
                                           displayName: pl.handleName,
                                           style: const TextStyle(
                                               fontSize: 12),
-                                          cardWidth: 18,
+                                          headSize: 24,
                                         ),
                                     ],
                                   )

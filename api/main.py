@@ -7300,142 +7300,44 @@ async def my_stats(user: CurrentUser) -> dict:
 class FeaturedRoundUpdate(BaseModel):
     featured: dict | None = None
 
-# Card Vault (Cayden, 2026-12-11; 118 combinations, same day):
-# frozen copies of a player's card -- the first obtained copy of
-# each base x foil x assigned-artwork combination, plus unlimited
-# manual pins -- with
-# one optionally selected to show on the profile. db.get_player_card
-# stays the live, authoritative card everywhere internally; only the
-# profile display paths below overlay a frozen entry, and only its
-# DISPLAY fields: live controls always come from the live card, which
-# keeps changing underneath a selected Vault card.
-_LIVE_CARD_CONTROL_FIELDS = (
-    "id", "hide_stats", "has_card_photo", "avatar_source",
-    "next_portrait_eligible_at", "portrait_lock_reason", "placed",
-    "regen_cost_credits", "repull_cost_credits",
-    "free_repulls_available", "live_portrait_status",
-    "displayed_vault_id",
-)
-
-
-def _vault_card_json(entry: dict, live: dict) -> dict:
-    """One frozen Vault entry as a full card JSON, with the live
-    card's controls overlaid.
-
-    Frozen: username, serial, edition, minted/updated, stats, base
-    rarity + foil tier (the displayed blend recomputes), featured
-    round, traits/features, and the portrait -- avatar_url points at
-    the entry's frozen-bytes route with portrait_status 'ready' when
-    bytes froze, else portrait_status 'none' and the frozen fallback
-    asset shows. The app widget checks avatar_asset BEFORE
-    avatar_url (a placed portrait wins), so a stash fallback is
-    suppressed while frozen bytes exist, exactly like the live card
-    suppresses it for a ready generated portrait. Live: hide_stats,
-    photo / portrait eligibility, placed, costs, free re-pulls,
-    live_portrait_status and the current selection -- so privacy and
-    every button on a displayed Vault card act on the live card."""
-    view = dict(live)
-    view.update({
-        "guild_id": entry["guild_id"],
-        "discord_id": entry["discord_id"],
-        "golfplus_username": entry["golfplus_username"],
-        "card_season": entry["card_season"],
-        "serial": entry["serial"],
-        "edition": entry.get("edition") or "1/1",
-        "minted_at": entry["minted_at"],
-        "updated_at": (entry.get("card_updated_at")
-                       or entry.get("saved_at")),
-        "state_version": entry.get("state_version"),
-        "stats": entry.get("stats"),
-        "featured": entry.get("featured"),
-        "avatar_traits": entry.get("avatar_traits") or {},
-        "avatar_features": entry.get("avatar_features") or {},
-        "base_rarity": entry["base_rarity"],
-        "foil_tier": int(entry.get("foil_tier") or 0),
-        "is_vault_card": True,
-        "vault_entry_id": int(entry["id"]),
-        "vault_source": entry.get("source"),
-        "vault_pack_tier": entry.get("pack_tier"),
-        "vault_saved_at": entry.get("saved_at"),
-        "vault_retention_reasons": list(
-            entry.get("retention_reasons") or []),
-        "vault_is_manual": bool(entry.get("is_manual")),
-        "vault_pull_art_kind": entry.get("pull_art_kind"),
-        "vault_pulled_at": entry.get("pulled_at"),
-        "artwork_kind": entry.get("artwork_kind"),
-        "artwork_scene": entry.get("artwork_scene"),
-        "combination_key": entry.get("combination_key"),
-        "vault_artwork_kind": entry.get("artwork_kind"),
-        "vault_artwork_scene": entry.get("artwork_scene"),
-        "vault_combination_key": entry.get("combination_key"),
-    })
-    view["rarity"] = cards.blended_rarity(view["base_rarity"],
-                                          view["foil_tier"])
-    if entry.get("has_portrait"):
-        view["avatar_url"] = cards.vault_portrait_url(
-            entry["discord_id"], entry["id"])
-        view["portrait_status"] = "ready"
-        view["portrait_version"] = entry.get("portrait_version")
-        placed_asset = cards.avatar_asset_path(entry["discord_id"])
-        view["avatar_asset"] = (
-            entry.get("avatar_asset")
-            if placed_asset
-            and entry.get("avatar_asset") == placed_asset else None)
-    else:
-        view["avatar_url"] = None
-        view["portrait_status"] = "none"
-        view["portrait_version"] = None
-        view["avatar_asset"] = entry.get("avatar_asset")
-    for key in _LIVE_CARD_CONTROL_FIELDS:
-        view[key] = live.get(key)
-    return view
-
-
-async def _displayed_card_json(live: dict) -> dict:
-    """The card a profile shows: the selected Vault entry with live
-    controls, or the live card when nothing (valid) is selected."""
-    vault_id = live.get("displayed_vault_id")
-    if vault_id is None:
-        return live
-    entry = await db.get_card_vault_entry(
-        DB_PATH, GUILD_ID, live["discord_id"], vault_id)
-    if entry is None or entry.get("card_season") != live.get(
-            "card_season"):
-        return live
-    return _vault_card_json(entry, live)
-
-
-def _vault_entry_json(entry: dict, live: dict) -> dict:
-    """One Vault list entry: its own metadata plus the full frozen
-    card JSON (live controls overlaid, owner sees the full back)."""
-    return {
-        "id": int(entry["id"]),
-        "source": entry.get("source"),
-        "pack_tier": entry.get("pack_tier"),
-        "saved_at": entry.get("saved_at"),
-        "is_displayed": live.get("displayed_vault_id") == entry["id"],
-        "retention_reasons": list(entry.get("retention_reasons") or []),
-        "is_manual": bool(entry.get("is_manual")),
-        "pull_art_kind": entry.get("pull_art_kind"),
-        "artwork_kind": entry.get("artwork_kind"),
-        "artwork_scene": entry.get("artwork_scene"),
-        "combination_key": entry.get("combination_key"),
-        "pulled_at": entry.get("pulled_at"),
-        "card": cards.public_card_view(
-            _vault_card_json(entry, live), True),
-    }
-
 
 async def _own_live_card(discord_id: str) -> dict | None:
-    """The live card after the Vault backfill/sync, with the owner's
-    free re-pull count filled in (a live control the display helper
-    carries onto a frozen card)."""
-    card = await db.ensure_card_vault(DB_PATH, GUILD_ID, discord_id)
+    """The caller's live card with their free re-pull count filled
+    in. The live card is the only card (Vault rolled back by
+    Cayden, 2026-12-11 -- no backfill, sync, or display overlay
+    runs on any read)."""
+    card = await db.get_player_card(DB_PATH, GUILD_ID, discord_id)
     if card is not None:
         card["free_repulls_available"] = (
             await db.count_free_repulls_available(
                 DB_PATH, GUILD_ID, discord_id))
     return card
+
+
+class CardAvatarsRequest(BaseModel):
+    discord_ids: list[str] = []
+
+
+@app.post("/api/cards/avatars")
+async def get_card_avatars_route(body: CardAvatarsRequest,
+                                 user: CurrentUser) -> dict:
+    """Batched avatar heads for mini-card/name rows (Cayden,
+    2026-12-11 rollback): one lightweight DB query for the whole
+    batch, no stats/eligibility/history/Discord work. Public to
+    any authenticated member like the card front; hidden stats
+    are irrelevant because no stats fields are returned. Ids are
+    stripped, blanks omitted, duplicates deduped; more than 200
+    distinct ids is 422 (the app sends at most 100)."""
+    ids = list(dict.fromkeys(
+        str(i).strip() for i in body.discord_ids or []
+        if str(i).strip()))
+    if len(ids) > 200:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "avatar_batch_too_large",
+                    "message": "At most 200 players per avatar batch."},
+        )
+    return {"avatars": await db.get_card_avatars(DB_PATH, GUILD_ID, ids)}
 
 
 @app.get("/api/players/me/card")
@@ -7470,15 +7372,11 @@ async def get_my_card(user: CurrentUser) -> dict:
     # A bot mint/ladder state may have assigned pull art this process
     # has never seen: start it if it has never been attempted.
     await _trigger_pull_art_generation(user["discord_id"])
-    # Vault (Cayden, 2026-12-11): the read backfills a pre-Vault
-    # current card + history, recalculates the collection, syncs same-pull
-    # completions, fills the free re-pull count (1 per active
+    # Re-read with the live free re-pull count (1 per active
     # tournament registered in, no stacking -- Cayden, 2026-12-10
-    # 10:39 MST), then shows the selected Vault card with live
-    # controls, or the live card when nothing is selected.
+    # 10:39 MST). The live card is always what shows.
     card = await _own_live_card(user["discord_id"])
-    view = cards.public_card_view(
-        await _displayed_card_json(card), True)
+    view = cards.public_card_view(card, True)
     return {"card": view}
 
 
@@ -7646,10 +7544,7 @@ async def get_player_card_route(discord_id: str,
     be performed fails closed (stats hidden) rather than failing
     the whole read."""
     target = user["discord_id"] if discord_id == "me" else discord_id
-    # Vault (Cayden, 2026-12-11): backfill/sync on the read, then
-    # the profile shows the selected Vault card (below) with live
-    # controls; the live card stays authoritative underneath.
-    card = await db.ensure_card_vault(DB_PATH, GUILD_ID, target)
+    card = await db.get_player_card(DB_PATH, GUILD_ID, target)
     if card is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -7672,150 +7567,7 @@ async def get_player_card_route(discord_id: str,
         card["free_repulls_available"] = (
             await db.count_free_repulls_available(
                 DB_PATH, GUILD_ID, target))
-    # Privacy is applied AFTER the Vault overlay, off the LIVE
-    # hide_stats flag: a displayed Vault card's frozen back hides
-    # exactly like the live card's.
-    return {"card": cards.public_card_view(
-        await _displayed_card_json(card), sees_stats)}
-
-
-@app.get("/api/players/me/card/vault")
-async def get_my_card_vault(user: CurrentUser) -> dict:
-    """The caller's Card Vault (Cayden, 2026-12-11), newest first,
-    plus the live current card underneath and which entry (if any)
-    is selected for the profile. The read runs the idempotent
-    backfill first: a pre-Vault current card and history are
-    imported and the 118-combination collection recalculated (first
-    copy of each base x foil x assigned artwork, plus unlimited
-    manual pins -- entries carry retention_reasons / is_manual /
-    artwork_kind / artwork_scene / combination_key), and the
-    current state's copy is synced with same-pull completions.
-    collection_count is the distinct automatic combinations held,
-    collection_total 118.
-    current_vault_entry_id is the retained entry for the exact live
-    state (null when it is outside retention) and
-    current_manual_saved whether that state is pinned. 404 when
-    the player has no card."""
-    card = await _own_live_card(user["discord_id"])
-    if card is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "card_not_found",
-                    "message": "No trading card yet — mint one first."},
-        )
-    entries = await db.list_card_vault(DB_PATH, GUILD_ID,
-                                       user["discord_id"])
-    current = next(
-        (e for e in entries
-         if e.get("state_version") is not None
-         and int(e["state_version"])
-         == int(card.get("state_version") or 1)), None)
-    return {
-        "entries": [_vault_entry_json(e, card) for e in entries],
-        "displayed_vault_id": card.get("displayed_vault_id"),
-        "current_card": cards.public_card_view(card, True),
-        "current_vault_entry_id": (int(current["id"])
-                                   if current else None),
-        "current_manual_saved": bool(current
-                                     and current.get("is_manual")),
-        "collection_count": len({
-            e["combination_key"] for e in entries
-            if "collection" in e.get("retention_reasons", [])
-            and e.get("combination_key")}),
-        "collection_total": cards.COLLECTION_TOTAL,
-    }
-
-
-@app.post("/api/players/me/card/vault/save-current")
-async def save_my_current_card_to_vault(user: CurrentUser) -> dict:
-    """Save the caller's live current card to the Vault by hand
-    (Cayden, 2026-12-11): an unlimited manual pin. A combination
-    first gains the pin on its existing entry (created=False, never
-    a duplicate); a hidden repeat/legacy exact state comes into the
-    Vault (created=True). One copy per card
-    state. 404 when the player has no card."""
-    pid = user["discord_id"]
-    card = await _own_live_card(pid)
-    if card is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "card_not_found",
-                    "message": "No trading card yet — mint one first."},
-        )
-    entry, created = await db.save_current_card_to_vault(
-        DB_PATH, GUILD_ID, pid, "manual")
-    return {"entry": _vault_entry_json(entry, card),
-            "created": created}
-
-
-class CardVaultDisplayUpdate(BaseModel):
-    # The Vault entry to show on the profile, or null to go back to
-    # the live current card (Cayden, 2026-12-11).
-    vault_id: int | None = None
-
-
-@app.post("/api/players/me/card/vault/display")
-async def display_my_vault_card(user: CurrentUser,
-                                body: CardVaultDisplayUpdate) -> dict:
-    """Use one of the caller's Vault cards on their profile, or
-    switch back to the live current card with {"vault_id": null}
-    (Cayden, 2026-12-11). Only the selection is written -- the live
-    card keeps changing underneath (re-pulls, upgrades, portraits)
-    and a re-pull reveal still shows the newly pulled live card.
-    404 when the entry is not the caller's (ownership is part of
-    the lookup) or the player has no card."""
-    pid = user["discord_id"]
-    card = await _own_live_card(pid)
-    if card is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "card_not_found",
-                    "message": "No trading card yet — mint one first."},
-        )
-    if not await db.set_displayed_vault_card(
-            DB_PATH, GUILD_ID, pid, body.vault_id):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "vault_entry_not_found",
-                    "message": "That card is not in your Vault."},
-        )
-    card = await _own_live_card(pid)
-    return {"card": cards.public_card_view(
-                await _displayed_card_json(card), True),
-            "displayed_vault_id": card.get("displayed_vault_id")}
-
-
-@app.get("/api/players/{discord_id}/card/vault/{vault_id}/portrait")
-async def get_vault_card_portrait(discord_id: str, vault_id: int,
-                                  user: CurrentUser) -> Response:
-    """One Vault entry's FROZEN portrait bytes (Cayden, 2026-12-11).
-
-    The owner may fetch any of their own entries; everyone else,
-    crew included, only the entry currently selected for the
-    profile -- an unselected Vault is the owner's collection, not a
-    public gallery. Anything else is 404, the same as an entry that
-    froze no portrait, so the route never confirms what a player
-    holds. "me" maps to the caller."""
-    target = user["discord_id"] if discord_id == "me" else discord_id
-    # Recalculate first: a selection the collection dropped must not
-    # keep serving bytes, and hidden rows are unreachable below.
-    card = await db.ensure_card_vault(DB_PATH, GUILD_ID, target)
-    if target != user["discord_id"]:
-        if card is None or card.get("displayed_vault_id") != vault_id:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={"code": "portrait_not_ready"},
-            )
-    portrait = await db.get_card_vault_portrait(
-        DB_PATH, GUILD_ID, target, vault_id)
-    if portrait is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"code": "portrait_not_ready"},
-        )
-    return Response(content=portrait["portrait"],
-                    media_type=portrait.get("portrait_content_type")
-                    or "image/png")
+    return {"card": cards.public_card_view(card, sees_stats)}
 
 
 class CardPrivacyUpdate(BaseModel):
@@ -7836,12 +7588,8 @@ async def set_my_card_privacy(user: CurrentUser,
             detail={"code": "card_not_found",
                     "message": "No trading card yet — mint one first."},
         )
-    # The app sets its card from this response, so it answers with
-    # the DISPLAYED card (selected Vault entry, live hide flag and
-    # controls) rather than snapping the profile back to live.
     card = await _own_live_card(user["discord_id"])
-    return {"card": cards.public_card_view(
-        await _displayed_card_json(card), True)}
+    return {"card": cards.public_card_view(card, True)}
 
 
 @app.post("/api/players/{discord_id}/card/refresh")
@@ -7979,13 +7727,10 @@ async def regenerate_player_card(discord_id: str,
     # change is saved as its own copy, so the old card survives for
     # collections. Snapshot before the rewrite, never after.
     await db.snapshot_card_version(DB_PATH, GUILD_ID, pid, "card_regen")
-    # Vault: the regen state is frozen with no pack tier (a regen
-    # rolls regular odds, opens no pack, and can never win the
-    # re-pull championship bonus). The response is the LIVE card; a
-    # retained/manual selection stays selected.
+    # A regen rolls regular odds, opens no pack, and can never win
+    # the re-pull championship bonus.
     card = await db.regenerate_card_stats(
-        DB_PATH, GUILD_ID, pid, stats, vault_source="regen",
-        vault_pack_tier=None)
+        DB_PATH, GUILD_ID, pid, stats, reroll_source="regen")
     if card is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -8081,7 +7826,7 @@ async def repull_my_card(user: CurrentUser,
     Unknown tiers 422. The response carries the EFFECTIVE tier actually opened
     (`pack_tier`), which is what the pack animation must show.
 
-    Assigned artwork (118 combinations): a foil re-pull has the
+    Assigned artwork: a foil re-pull has the
     1-in-5 championship bonus (venue assigned and stored at the
     pull, overriding everything); otherwise T3/T4 is assigned one
     full-art scene and T0/T1/T2 is normal. Pull art is scheduled in
@@ -8089,7 +7834,7 @@ async def repull_my_card(user: CurrentUser,
     consumes no portrait budget/8-month clock and is not
     history-gated; placed or Golf+-blocked likenesses and
     nothing-to-generate-from skip generation without losing the
-    combination.
+    assignment.
 
     INTERPRETATION (flagged for Cayden — the one ambiguity):
     "1 free re-roll per tournament" is read as one free re-roll
@@ -8161,13 +7906,13 @@ async def repull_my_card(user: CurrentUser,
     # The 1-in-5 bonus and its venue are rolled at pull time; the
     # DB applies them only if the pull lands a foil and stores the
     # assignment with the state (generation status never decides
-    # whether the combination was obtained).
+    # whether generation succeeds.
     bonus_scene = (cards.pick_championship_scene()
                    if cards.roll_foil_portrait_bonus() else None)
     card = await db.regenerate_card_stats(
         DB_PATH, GUILD_ID, pid, stats,
         pack_multiplier=effective_tier["odds_multiplier"],
-        vault_source="repull", vault_pack_tier=effective_tier["id"],
+        reroll_source="repull",
         championship_scene=bonus_scene)
     if card is None:
         raise HTTPException(
@@ -8413,19 +8158,13 @@ async def get_card_by_serial_route(serial: str,
                                    user: CurrentUser) -> dict:
     """Look a card up by serial (e.g. GGA-S1-0001). Same hide-my-stats
     rule as the per-player route: a hidden back stays hidden from
-    other players (not crew). A serial names the LIVE card, so this
-    route deliberately never overlays a selected Vault card -- the
-    Vault selection is a profile display choice only (Cayden,
-    2026-12-11); the read still runs the Vault backfill."""
+    other players (not crew). A serial names the LIVE card."""
     card = await db.get_card_by_serial(DB_PATH, serial)
     if card is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "card_not_found"},
         )
-    card = await db.ensure_card_vault(
-        DB_PATH, card["guild_id"], card["discord_id"],
-        card.get("card_season") or cards.CARD_SEASON) or card
     sees_stats = True
     if (card.get("discord_id") != user["discord_id"]
             and card.get("hide_stats")):
@@ -8544,7 +8283,7 @@ async def upload_my_card_photo(user: CurrentUser,
                                        user["discord_id"])
         _schedule_portrait_generation(user["discord_id"])
         # A fresh likeness may complete a missing/failed assigned
-        # graphic; a ready frozen one is never touched.
+        # graphic; a ready one is never touched.
         await _trigger_pull_art_generation(
             user["discord_id"], retry_failed=True)
     return {"stored": True, "has_card_photo": True,
@@ -8636,7 +8375,7 @@ async def use_my_golfplus_avatar(user: CurrentUser) -> dict:
                                        user["discord_id"])
         _schedule_portrait_generation(user["discord_id"])
         # A fresh likeness may complete a missing/failed assigned
-        # graphic; a ready frozen one is never touched.
+        # graphic; a ready one is never touched.
         await _trigger_pull_art_generation(
             user["discord_id"], retry_failed=True)
     return {"stored": True, "has_card_photo": True,
@@ -8944,8 +8683,8 @@ async def _backfill_portrait_archive() -> int:
                 continue
             # Never archive a legacy bonus (ready row newer than its
             # latest generation by more than the save window) into a
-            # prior generation's file -- the Vault heal needs the
-            # evidence intact (Cayden, 2026-12-11).
+            # prior generation's file -- that evidence must stay
+            # intact (Cayden, 2026-12-11).
             if row.get("generated_at") and row.get("updated_at"):
                 try:
                     _gen = datetime.fromisoformat(row["generated_at"])
@@ -9011,15 +8750,15 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
     strikes, records no strike and no portrait_generations row, so
     it consumes no budget and moves no clock. It still respects a
     placed portrait, a crew-blocked Golf+ likeness, a missing key
-    (failed special, combination kept) and nothing to generate
+    (failed special, assignment kept) and nothing to generate
     from; with no likeness it uses the stored features, exactly as
     the championship bonus always has. A NORMAL photo/Golf+
     generation is the base headshot only and never creates or
-    reclassifies a pull combination; callers may separately complete
-    a missing/failed assigned graphic, never a ready frozen one.
+    reclassifies the assigned artwork; callers may separately complete
+    a missing/failed assigned graphic, never a ready one.
     Crew force remakes the current exact assigned special when there
     is one (same kind/scene), else the base -- a legacy unknown
-    T3/T4 crew graphic records no scene and earns no combination.
+    T3/T4 crew graphic records no scene.
 
     Returns a short outcome ('ready' | 'failed' | 'failed_no_key' |
     'skipped_placed' | 'skipped_locked' | 'no_likeness' | 'no_card' |
@@ -9047,7 +8786,7 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
     # Pull-specific art belongs to the state captured when it was
     # obtained, stored separately from the base. A later re-pull
     # mid-generation cannot redirect it: the finished special
-    # updates only its own state's Vault entry.
+    # updates only its own state's special row.
     state = captured_state or {
         "card_season": card["card_season"],
         "state_version": int(card.get("state_version") or 1),
@@ -9256,8 +8995,8 @@ async def _trigger_pull_art_generation(
     Championship and T3/T4 full art only; normal/unknown states,
     ready or pending graphics, placed portraits, a blocked Golf+
     likeness, and no likeness + no stored features schedule nothing
-    -- the combination stays held with its fallback either way. A
-    ready frozen graphic is never overwritten by a later likeness.
+    -- the assignment stays with its fallback either way. A
+    ready graphic is never overwritten by a later likeness.
     Marked pending synchronously so polling sees it at once; the
     in-flight guard is per exact state, so retries/races cannot
     duplicate an OpenAI call for that state in this process."""
@@ -9265,9 +9004,12 @@ async def _trigger_pull_art_generation(
     if cards.avatar_asset_path(did) is not None:
         return False
     card = await db.get_player_card(DB_PATH, GUILD_ID, did)
-    if (card is None or not card.get("combination_key")
+    if (card is None
             or card.get("artwork_kind")
-            not in ("full_art", "championship")):
+            not in ("full_art", "championship")
+            or not cards.is_valid_artwork_assignment(
+                card.get("base_rarity"), card.get("foil_tier"),
+                card.get("artwork_kind"), card.get("artwork_scene"))):
         return False
     special = await db.get_special_portrait(
         DB_PATH, GUILD_ID, did, card["card_season"],
@@ -9305,7 +9047,7 @@ async def _trigger_portrait_generation(
         discord_id: str, *, retry_pull_failed: bool = False) -> bool:
     """Schedule the normal base generation when a likeness is on
     file and eligible, and separately complete missing assigned
-    pull art. The base never creates/reclassifies a combination;
+    pull art. The base never reclassifies the assignment;
     pull art is history-gate-free, so it is attempted even when the
     base is locked or there is no likeness (stored features).
     Returns whether the BASE was scheduled (existing callers)."""

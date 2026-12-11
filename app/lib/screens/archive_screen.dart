@@ -108,7 +108,7 @@ class _ArchiveScreenState extends State<ArchiveScreen>
             discordId: (p['discord_id'] ?? p['player_discord_id'] ?? '').toString(),
             displayName:
                 (p['golfplus_handle'] ?? p['display_name'] ?? '?').toString(),
-            cardWidth: 18,
+            headSize: 24,
           ),
       ],
     );
