@@ -52,7 +52,7 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
       _me!.discordId != widget.discordId;
 
   /// Cayden only (Cayden, 2026-12-10): a minted card is LOCKED, so
-  /// the full stats + rarity regeneration belongs to him alone —
+  /// the rarity / foil / artwork regeneration belongs to him alone —
   /// crew included, nobody else sees it. First regen each season
   /// free, additional ones charged, no cap (2026-12-10 13:15 MST).
   bool get _isCayden =>
@@ -160,9 +160,9 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
     }
   }
 
-  /// Crew refresh (Cayden, 2026-12-10): re-pull the member's Golf+
-  /// stats, recompute rarity, and start a pending portrait
-  /// generation — exactly what the member's own Refresh card does.
+  /// Crew refresh: repair a partial/faulty mint snapshot if needed
+  /// and start a pending portrait generation. Complete season
+  /// stats stay locked.
   Future<void> _refreshCard() async {
     setState(() => _actionBusy = true);
     try {
@@ -185,38 +185,16 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
     }
   }
 
-  /// Cayden-only full card regeneration (Cayden, 2026-12-10): a
-  /// deliberate re-roll — re-pulls the member's Golf+ stats and
-  /// recomputes rarity, same serial. The first regeneration each
-  /// season is free; additional ones cost the server-driven price,
-  /// no cap (2026-12-10 13:15 MST). The portrait is untouched.
-  /// Confirmation first: this rewrites the card.
+  /// Cayden-only card regeneration: rarity, foil and pull artwork
+  /// only, same serial; complete stats stay locked to the season
+  /// mint snapshot. First each season free, then server-driven
+  /// price, no cap. Confirmation first.
   Future<void> _regenerateCard() async {
     final cost = _card?.regenCostCredits ?? 0;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Regenerate this card?'),
-        content: Text(
-            'This pulls fresh Golf+ stats, recalculates the '
-            'player\'s base rarity from their Alpenglow results, and '
-            're-rolls their foil at regular odds. Their displayed '
-            'rarity is their base rarity plus their foil tier, up to '
-            'Mythic. Their old card is saved to history. The first '
-            'regeneration each season is free; additional '
-            'regenerations cost ${cost == 0 ? '0 credits for now' : '$cost credits each'}. '
-            'The portrait is not touched.'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('Regenerate card'),
-          ),
-        ],
-      ),
+    final confirmed = await showRegenerateCardDialog(
+      context,
+      ownCard: false,
+      cost: cost,
     );
     if (confirmed != true) return;
     setState(() => _actionBusy = true);
@@ -241,8 +219,8 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
   }
 
   /// Player card re-pull (Cayden, 2026-12-10 10:19 MST) — only
-  /// when viewing your OWN card through this screen: fresh Golf+
-  /// stats, rarity recompute, foil re-roll, same serial, old
+  /// when viewing your OWN card through this screen: results
+  /// rarity, foil and pull artwork, locked season stats, same serial, old
   /// version saved to history first. 1 free re-roll per tournament
   /// you are registered in, no stacking (2026-12-10 10:39 MST);
   /// extra re-pulls cost the server-driven price (0 for now). A
@@ -472,7 +450,7 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
               // is unchanged: statsHidden above still hides its back.
               if (_card!.isVaultCard) ...[
                 const SizedBox(height: 12),
-                CardVaultIndicator(card: _card!),
+                CardVaultIndicator(card: _card!, ownCard: _isOwnCard),
               ],
               if (_isCrewViewingOther) ...[
                 const SizedBox(height: 16),
@@ -532,9 +510,9 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
                         fontSize: 16, fontWeight: FontWeight.bold)),
                 const SizedBox(height: 8),
                 const Text(
-                    'First regeneration each season is free — rewrites '
-                    'this card\'s stats and rarity from Golf+. The '
-                    'portrait is not touched.',
+                    'First regeneration each season is free — rarity, '
+                    'foil and pull artwork only. Complete stats stay '
+                    'locked to this season\'s mint snapshot.',
                     style: TextStyle(color: Colors.grey)),
                 const SizedBox(height: 8),
                 Wrap(

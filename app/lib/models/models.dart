@@ -1038,7 +1038,7 @@ class SeasonStandings {
 
 class PlayerMe {
   /// Cayden (Alumec) — the only person who may fully regenerate a
-  /// trading card's stats + rarity (Cayden, 2026-12-10; first regen
+  /// trading card's rarity, foil and artwork (first regen
   /// each season free, additional ones charged, no cap — 2026-12-10
   /// 13:15 MST). The card is otherwise locked after mint, so the
   /// "Regenerate card" button is shown only when the viewer is him.
@@ -1975,8 +1975,49 @@ class TradingCard {
   final int? vaultEntryId;
 
   /// How the displayed snapshot entered the Vault (for example a
-  /// manual save or an automatic foil save), when [isVaultCard].
+  /// manual save or a re-pull), when [isVaultCard]. Retention
+  /// labels come from [vaultRetentionReasons] when the server
+  /// sends them; this is the older-server fallback.
   final String? vaultSource;
+
+  /// Why the Vault keeps the displayed snapshot: `collection`
+  /// and/or `manual`, in that order. Empty on older responses
+  /// and on live cards. Retired reasons are dropped rather than
+  /// shown as labels that are no longer true.
+  final List<String> vaultRetentionReasons;
+
+  /// True when the owner saved the displayed snapshot themselves.
+  /// False on older responses.
+  final bool vaultIsManual;
+
+  /// Pull artwork on the LIVE card, when known: `normal`,
+  /// `full_art` or `championship`. Null when unknown (including
+  /// older responses); a normal photo portrait by itself never
+  /// invents a collection combination here.
+  final String? artworkKind;
+
+  /// Exact full-art or championship scene on the live card, when
+  /// it has one.
+  final String? artworkScene;
+
+  /// Server key for the live card's collection combination, when
+  /// known.
+  final String? combinationKey;
+
+  /// Artwork kind frozen on the displayed Vault snapshot. Null is
+  /// a legacy unknown, not normal artwork.
+  final String? vaultArtworkKind;
+
+  /// Exact scene frozen on the displayed Vault snapshot, if any.
+  final String? vaultArtworkScene;
+
+  /// Collection combination frozen on the displayed snapshot, if
+  /// known.
+  final String? vaultCombinationKey;
+
+  /// When the displayed snapshot was pulled (ISO string), when
+  /// the server knows. Null on older responses.
+  final String? vaultPulledAt;
 
   /// Pack tier that produced the displayed snapshot, when known.
   final String? vaultPackTier;
@@ -2030,6 +2071,15 @@ class TradingCard {
     this.isVaultCard = false,
     this.vaultEntryId,
     this.vaultSource,
+    this.vaultRetentionReasons = const [],
+    this.vaultIsManual = false,
+    this.artworkKind,
+    this.artworkScene,
+    this.combinationKey,
+    this.vaultArtworkKind,
+    this.vaultArtworkScene,
+    this.vaultCombinationKey,
+    this.vaultPulledAt,
     this.vaultPackTier,
     this.vaultSavedAt,
     this.displayedVaultId,
@@ -2103,6 +2153,16 @@ class TradingCard {
       vaultSource: (j['vault_source'] as String?)?.trim().isNotEmpty == true
           ? (j['vault_source'] as String).trim()
           : null,
+      vaultRetentionReasons:
+          parseCardVaultRetentionReasons(j['vault_retention_reasons']),
+      vaultIsManual: j['vault_is_manual'] == true,
+      artworkKind: parseCardArtworkKind(j['artwork_kind']),
+      artworkScene: _nonEmptyString(j['artwork_scene']),
+      combinationKey: _nonEmptyString(j['combination_key']),
+      vaultArtworkKind: parseCardArtworkKind(j['vault_artwork_kind']),
+      vaultArtworkScene: _nonEmptyString(j['vault_artwork_scene']),
+      vaultCombinationKey: _nonEmptyString(j['vault_combination_key']),
+      vaultPulledAt: j['vault_pulled_at']?.toString(),
       vaultPackTier:
           (j['vault_pack_tier'] as String?)?.trim().isNotEmpty == true
               ? (j['vault_pack_tier'] as String).trim().toLowerCase()
@@ -2160,9 +2220,100 @@ class TradingCard {
   bool get portraitLocked => nextPortraitEligibleAt != null;
 }
 
+/// Every retention reason the server can send, in display order:
+/// the automatic collection copy first, then the owner's own save.
+const cardVaultRetentionOrder = ['collection', 'manual'];
+
+/// Combinations in one season's collection.
+const cardVaultCollectionTotal = 118;
+
+String? _nonEmptyString(Object? raw) {
+  if (raw is! String) return null;
+  final value = raw.trim();
+  return value.isEmpty ? null : value;
+}
+
+/// Parse a `retention_reasons` list defensively: only the current
+/// reasons survive, each once, in [cardVaultRetentionOrder].
+/// Retired `top_rarity` / `pull_art` values and malformed or
+/// missing values never become labels.
+List<String> parseCardVaultRetentionReasons(Object? raw) {
+  if (raw is! List) return const [];
+  final sent = {
+    for (final value in raw)
+      if (value is String) value.trim().toLowerCase(),
+  };
+  return [
+    for (final reason in cardVaultRetentionOrder)
+      if (sent.contains(reason)) reason,
+  ];
+}
+
+/// Friendly retention labels — "Collection", "Saved by you" — in
+/// display order. [isManual] adds the manual label even when the
+/// reasons list left it out. On someone else's profile ([ownCard]
+/// false) it reads "Saved manually".
+List<String> cardVaultRetentionLabels(
+  List<String> reasons, {
+  bool isManual = false,
+  bool ownCard = true,
+}) {
+  final kept = {...reasons, if (isManual) 'manual'};
+  return [
+    if (kept.contains('collection')) 'Collection',
+    if (kept.contains('manual')) ownCard ? 'Saved by you' : 'Saved manually',
+  ];
+}
+
+/// Parse pull artwork defensively. Unknown and legacy values stay
+/// null; they are never guessed to be normal.
+String? parseCardArtworkKind(Object? raw) {
+  final kind = raw is String ? raw.trim().toLowerCase() : '';
+  return const {'normal', 'full_art', 'championship'}.contains(kind)
+      ? kind
+      : null;
+}
+
+/// "Normal artwork", "Full art · mountain ranges" or
+/// "Championship · Augusta National". The scene is shown exactly
+/// as the server sent it. Null for a legacy unknown unless
+/// [showUnknown] asks for that wording.
+String? cardArtworkLabel(
+  String? kind,
+  String? scene, {
+  bool showUnknown = false,
+}) {
+  final exactScene = _nonEmptyString(scene);
+  return switch (kind) {
+    'normal' => 'Normal artwork',
+    'full_art' => exactScene == null ? 'Full art' : 'Full art · $exactScene',
+    'championship' =>
+      exactScene == null ? 'Championship' : 'Championship · $exactScene',
+    _ => showUnknown ? 'Artwork unknown' : null,
+  };
+}
+
+/// Displayed-rarity ladder for sorting, best first: Mythic sits
+/// above Legendary. Unknown rarities sort below Common.
+const cardRarityOrder = [
+  'mythic',
+  'legendary',
+  'epic',
+  'rare',
+  'uncommon',
+  'common',
+];
+
+/// Higher is rarer, by [cardRarityOrder]; unknown rarities are 0.
+int cardRarityRank(String rarity) {
+  final index = cardRarityOrder.indexOf(rarity.trim().toLowerCase());
+  return index < 0 ? 0 : cardRarityOrder.length - index;
+}
+
 /// Friendly label for a Card Vault source string. The server owns
 /// the vocabulary, so unknown values are humanized rather than hidden:
-/// `foil_repull` reads "Foil re-pull", `manual` reads "Saved manually".
+/// `foil_repull` reads "Re-pull", `manual` reads "Saved manually".
+/// Source wording stays neutral about foil and retention.
 String cardVaultSourceLabel(String? source) {
   final raw = (source ?? '').trim().toLowerCase();
   if (raw.isEmpty) return 'Vault save';
@@ -2176,29 +2327,29 @@ String cardVaultSourceLabel(String? source) {
     case 'auto_foil':
     case 'foil_auto':
     case 'automatic_foil':
-      return 'Automatic foil save';
+      return 'Vault save';
     case 'mint':
     case 'foil_mint':
-      return 'Foil mint';
+      return 'Mint';
     case 'repull':
     case 'foil_repull':
     case 're_pull':
     case 'foil_re_pull':
-      return 'Foil re-pull';
+      return 'Re-pull';
     case 'regenerate':
     case 'regen':
     case 'foil_regenerate':
     case 'foil_regen':
-      return 'Foil regeneration';
+      return 'Regeneration';
     case 'refresh':
     case 'foil_refresh':
-      return 'Foil refresh';
+      return 'Refresh';
     case 'rarity_upgrade':
-      return 'Foil rarity upgrade';
+      return 'Rarity upgrade';
     case 'existing':
-      return 'Existing foil card';
+      return 'Existing card';
     case 'history':
-      return 'Earlier foil pull';
+      return 'Earlier pull';
   }
   final words = raw
       .replaceAll(RegExp(r'[_\-]+'), ' ')
@@ -2223,86 +2374,196 @@ String? cardVaultPackLabel(String? packTier) {
   return name.isEmpty ? null : '$name pack';
 }
 
-/// One frozen card in the owner's Card Vault. Foil cards are saved
-/// automatically; a non-foil current card can be saved manually.
-/// [card] is the full snapshot JSON, including its authenticated
-/// Vault portrait URL when it has a generated portrait.
+/// One frozen card in the owner's Card Vault. The first copy of
+/// each of a season's 118 combinations is kept automatically;
+/// repeats are not duplicated automatically, while manual extras
+/// are unlimited, including the same combination. [card] is the
+/// full snapshot JSON, including its authenticated Vault portrait
+/// URL when it has a generated portrait.
 class CardVaultEntry {
   final int id;
   final String? source;
+
+  /// Why this entry is kept: `collection` and/or `manual`.
+  final List<String> retentionReasons;
+
+  /// True when the owner saved this card themselves.
+  final bool isManual;
+
+  /// `normal`, `full_art` or `championship`; null only when a
+  /// legacy card's artwork is unknown.
+  final String? artworkKind;
+
+  /// Exact full-art / championship scene, when there is one.
+  final String? artworkScene;
+
+  /// Server key for this card's collection combination, if known.
+  final String? combinationKey;
   final String? packTier;
   final String? savedAt;
+
+  /// When this card was pulled (ISO string), when known.
+  final String? pulledAt;
   final bool isDisplayed;
   final TradingCard card;
 
   const CardVaultEntry({
     required this.id,
     this.source,
+    this.retentionReasons = const [],
+    this.isManual = false,
+    this.artworkKind,
+    this.artworkScene,
+    this.combinationKey,
     this.packTier,
     this.savedAt,
+    this.pulledAt,
     this.isDisplayed = false,
     required this.card,
   });
 
   factory CardVaultEntry.fromJson(Map<String, dynamic> j) {
     final cardRaw = j['card'];
+    final card = cardRaw is Map<String, dynamic>
+        ? TradingCard.fromJson(cardRaw)
+        : TradingCard.fromJson(<String, dynamic>{});
+    final reasons = parseCardVaultRetentionReasons(j['retention_reasons']);
     return CardVaultEntry(
       id: (j['id'] as num?)?.toInt() ?? 0,
       source: (j['source'] as String?)?.trim().isNotEmpty == true
           ? (j['source'] as String).trim()
           : null,
+      // The entry's own fields win; the snapshot's copies fill in
+      // when the entry did not carry them.
+      retentionReasons:
+          reasons.isNotEmpty ? reasons : card.vaultRetentionReasons,
+      isManual: j['is_manual'] == true || card.vaultIsManual,
+      artworkKind: parseCardArtworkKind(j['artwork_kind']) ??
+          card.vaultArtworkKind,
+      artworkScene:
+          _nonEmptyString(j['artwork_scene']) ?? card.vaultArtworkScene,
+      combinationKey: _nonEmptyString(j['combination_key']) ??
+          card.vaultCombinationKey,
       packTier: (j['pack_tier'] as String?)?.trim().isNotEmpty == true
           ? (j['pack_tier'] as String).trim().toLowerCase()
           : null,
       savedAt: j['saved_at']?.toString(),
+      pulledAt: j['pulled_at']?.toString() ?? card.vaultPulledAt,
       isDisplayed: j['is_displayed'] == true,
-      card: cardRaw is Map<String, dynamic>
-          ? TradingCard.fromJson(cardRaw)
-          : TradingCard.fromJson(<String, dynamic>{}),
+      card: card,
     );
   }
 
+  /// This entry with a few fields replaced — display and save
+  /// actions rebuild entries through here so retention (and
+  /// everything else) is never dropped on the way.
+  CardVaultEntry copyWith({
+    List<String>? retentionReasons,
+    bool? isManual,
+    bool? isDisplayed,
+  }) =>
+      CardVaultEntry(
+        id: id,
+        source: source,
+        retentionReasons: retentionReasons ?? this.retentionReasons,
+        isManual: isManual ?? this.isManual,
+        artworkKind: artworkKind,
+        artworkScene: artworkScene,
+        combinationKey: combinationKey,
+        packTier: packTier,
+        savedAt: savedAt,
+        pulledAt: pulledAt,
+        isDisplayed: isDisplayed ?? this.isDisplayed,
+        card: card,
+      );
+
   String get sourceLabel => cardVaultSourceLabel(source ?? card.vaultSource);
+
+  /// "Collection" / "Saved by you", every reason this entry is
+  /// kept for. Empty on older responses.
+  List<String> get retentionLabels =>
+      cardVaultRetentionLabels(retentionReasons, isManual: isManual);
 
   String? get packLabel =>
       cardVaultPackLabel(packTier ?? card.vaultPackTier);
+
+  /// The date sorting uses: when the card was pulled, falling
+  /// back to when the Vault saved it. Null when neither parses.
+  DateTime? get sortDate =>
+      DateTime.tryParse(pulledAt ?? '') ??
+      DateTime.tryParse(savedAt ?? card.vaultSavedAt ?? '');
 }
 
-/// GET /api/players/me/card/vault: Vault entries in the server's
-/// order (newest first), the selected entry (if any), and the live
-/// current card underneath any selection.
+/// GET /api/players/me/card/vault: collection first copies plus
+/// unlimited manual extras, collection progress, the selected
+/// entry (if any), and the live current card underneath any
+/// selection. The screen sorts and filters.
 class CardVaultData {
   final List<CardVaultEntry> entries;
   final int? displayedVaultId;
   final TradingCard currentCard;
 
+  /// The Vault entry holding the live current card, when it is in
+  /// the Vault at all. Null when it is
+  /// not, and on older responses.
+  final int? currentVaultEntryId;
+
+  /// True when the owner already saved this exact live current
+  /// card themselves. Other pulls of the same combination can
+  /// still be saved as extras.
+  final bool currentManualSaved;
+
+  /// Distinct collection combinations owned this season.
+  final int collectionCount;
+
+  /// Combinations in the season (118; server-driven when sent).
+  final int collectionTotal;
+
   const CardVaultData({
     this.entries = const [],
     this.displayedVaultId,
     required this.currentCard,
+    this.currentVaultEntryId,
+    this.currentManualSaved = false,
+    this.collectionCount = 0,
+    this.collectionTotal = cardVaultCollectionTotal,
   });
 
   factory CardVaultData.fromJson(Map<String, dynamic> j) {
     final entriesRaw = j['entries'];
     final currentRaw = j['current_card'];
+    final entries = entriesRaw is List
+        ? entriesRaw
+            .whereType<Map<String, dynamic>>()
+            .map(CardVaultEntry.fromJson)
+            .toList(growable: false)
+        : const <CardVaultEntry>[];
+    final sentTotal = (j['collection_total'] as num?)?.toInt() ?? 0;
+    final total = sentTotal > 0 ? sentTotal : cardVaultCollectionTotal;
+    // Older responses carry no progress: count collection entries
+    // that are actually here, never manual extras or retired labels.
+    final derived = entries
+        .where((e) => e.retentionReasons.contains('collection'))
+        .length;
+    final sentCount = (j['collection_count'] as num?)?.toInt();
     return CardVaultData(
-      entries: entriesRaw is List
-          ? entriesRaw
-              .whereType<Map<String, dynamic>>()
-              .map(CardVaultEntry.fromJson)
-              .toList(growable: false)
-          : const [],
+      entries: entries,
       displayedVaultId: (j['displayed_vault_id'] as num?)?.toInt(),
       currentCard: currentRaw is Map<String, dynamic>
           ? TradingCard.fromJson(currentRaw)
           : TradingCard.fromJson(<String, dynamic>{}),
+      currentVaultEntryId: (j['current_vault_entry_id'] as num?)?.toInt(),
+      currentManualSaved: j['current_manual_saved'] == true,
+      collectionCount: (sentCount ?? derived).clamp(0, total),
+      collectionTotal: total,
     );
   }
 }
 
-/// POST /api/players/me/card/vault/save-current. [created] is false
-/// when this exact current card was already in the Vault (for example
-/// a foil card the server saved automatically).
+/// POST /api/players/me/card/vault/save-current. The entry comes
+/// back manual. [created] is false when this exact current card
+/// already had a Vault entry; a different pull of the same
+/// combination is still a new manual extra.
 class CardVaultSaveResult {
   final CardVaultEntry entry;
   final bool created;

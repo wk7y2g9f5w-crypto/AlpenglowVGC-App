@@ -21,9 +21,17 @@ Cayden's rulings (2026-12-09, see the spec in
   above Legendary). The
   base still drives ladder upgrades and the foil-odds lookup; only
   the display blends. See blended_rarity().
-- Stats come from Golf+'s round-stats endpoint and are a frozen snapshot
-  at mint time. Rounds played / holes / shots are deliberately NOT on the
-  card (Cayden, 2026-12-09).
+- Stats come from Golf+'s round-stats endpoint and are frozen for the
+  card season at mint (Cayden, 2026-12-11): re-pulls, Cayden regens and
+  ladder moves change base rarity / foil / assigned artwork only, never
+  a complete snapshot; only a partial/faulty snapshot may be repaired,
+  and it locks once complete. Rounds played / holes / shots are
+  deliberately NOT on the card (Cayden, 2026-12-09).
+- The Vault collection is 118 combinations per player/card season
+  (Cayden, 2026-12-11): obtainable base rarity x foil tier x artwork
+  assigned when the state is obtained. Stats, pack, badge alone and
+  portrait uniqueness never create a combination. See
+  all_card_combinations().
 - Foil tiers (Cayden, 2026-12-10 14:41 MST — supersedes the
   single boolean foil): 0 = no foil, 1 = neutral glossy shine
   (no rainbow), 2 = the same glossy foil plus a white
@@ -46,6 +54,7 @@ like db.py (see ~/AGENTS.md).
 """
 import hashlib
 import random
+import re
 from datetime import datetime, timezone
 
 CARD_SEASON = "S1"
@@ -414,7 +423,7 @@ AVATAR_PORTRAITS = frozenset({
 # Cayden-only full card regeneration (Cayden, 2026-12-10): a minted
 # card is LOCKED (stats + rarity frozen), except the portrait (own
 # rules) and the faulty-snapshot heal — so the deliberate re-roll,
-# a full stats + rarity regeneration, belongs to Cayden alone.
+# a base rarity / foil / artwork re-roll, belongs to Cayden alone.
 # First regen each card season is free; additional ones cost
 # CARD_REGEN_COST_CREDITS each, no cap (2026-12-10 13:15 MST).
 # Only Alumec (636300639814549513) may call
@@ -437,7 +446,8 @@ CARD_REGEN_OWNER_ID = "636300639814549513"
 # is testable. An insufficient balance returns 402
 # insufficient_credits (only matters once the cost is raised, and
 # only on a paid regen — the free one never needs a balance); the
-# Golf+ 503 path charges nothing and consumes no regeneration.
+# partial-repair Golf+ 503 path charges nothing and consumes no
+# regeneration (a complete card is never fetched at all).
 CARD_REGEN_COST_CREDITS = 0
 
 # Cost of one player card re-pull (Cayden, 2026-12-10 10:19 MST):
@@ -549,7 +559,8 @@ def vault_portrait_url(discord_id, vault_id) -> str:
 
 
 def portrait_prompt(features, has_photo, likeness_kind="photo",
-                    foil_tier=0, championship_scene=None):
+                    foil_tier=0, championship_scene=None,
+                    full_art_scene=None):
     """Exact image-generation prompt for one player's portrait.
 
     Moved here from bot/generate_avatar_portrait.py (2026-12-09, server
@@ -567,7 +578,9 @@ def portrait_prompt(features, has_photo, likeness_kind="photo",
     14:41 MST). Only Tier 3+ is FULL ART (Cayden, 2026-12-11):
     the portrait becomes a full-body image of the avatar standing
     on a course scene (one of mountain ranges / forest trees /
-    flat horizons, picked at random per generation) instead of
+    flat horizons, assigned at pull time and passed in as
+    ``full_art_scene`` -- never re-rolled here for an assigned
+    state) instead of
     the head-and-shoulders shot. Tier 4 adds FULL TEXTURES
     throughout the image. Tiers 1-2 keep the headshot portrait.
 
@@ -693,7 +706,11 @@ def portrait_prompt(features, has_photo, likeness_kind="photo",
             f"grandstands behind the green. "
         )
     elif tier >= 3:
-        scene = random.choice(FULL_ART_SCENES)
+        # Assigned scene is authoritative. The random fallback is
+        # only for a legacy/standalone generation with no recorded
+        # assignment; callers must not record it as a pull combo.
+        scene = (full_art_scene if full_art_scene in FULL_ART_SCENES
+                 else random.choice(FULL_ART_SCENES))
         framing = (
             "square FULL-BODY shot of a MALE golfer standing on a "
             "golf course, full body visible head to toe. "
@@ -918,9 +935,122 @@ def pack_tier_odds_multiplier(pack_tier_id):
     return float(tier["odds_multiplier"]) if tier else 1.0
 
 
-# Course scenes for Tier 3+ full-art portraits — one is picked at
-# random for each generation (Cayden, 2026-12-10 14:41 MST).
+# Course scenes for Tier 3+ full-art portraits — one is assigned at
+# random when the card state is obtained and stored with it
+# (Cayden, 2026-12-10 14:41 MST; 118 combinations, 2026-12-11).
 FULL_ART_SCENES = ("mountain ranges", "forest trees", "flat horizons")
+
+
+# ----------------------------------------------------------------------
+# The 118-combination Vault collection (Cayden, 2026-12-11), per
+# player per card season. A combination is exactly obtainable base
+# rarity x foil tier x artwork assigned when the state is obtained:
+#   * no foil: Common/Uncommon/Rare normal = 3
+#     (Epic always foils, Legendary always at least T2);
+#   * T1/T2: C1 C2 U1 U2 R1 R2 E1 E2 L2 = 9, each normal plus the
+#     four championship venues = 45;
+#   * T3/T4: all five bases x 3/4 = 10, each the three full-art
+#     scenes plus the four championship venues = 70.
+# 3 + 45 + 70 = 118. Stats (locked per season), pack tier, a badge
+# alone and portrait uniqueness never create a combination.
+# Championship artwork exists only via the re-pull 1-in-5 foil bonus
+# (or a ladder state legitimately carrying that exact assignment);
+# a T3/T4 state without it is assigned one full-art scene.
+COLLECTION_TOTAL = 118
+ARTWORK_KINDS = ("normal", "full_art", "championship")
+
+
+def _foil(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return -1
+
+
+def obtainable_foil_tiers(base_rarity) -> tuple[int, ...]:
+    """Foil tiers the odds table can actually produce for a base."""
+    base = (base_rarity or "").lower()
+    if base in ("common", "uncommon", "rare"):
+        return (0, 1, 2, 3, 4)
+    if base == "epic":
+        return (1, 2, 3, 4)
+    if base == "legendary":
+        return (2, 3, 4)
+    return ()
+
+
+def is_valid_combination(base_rarity, foil_tier, artwork_kind,
+                         artwork_scene=None) -> bool:
+    """True only for one of the 118 obtainable combinations."""
+    foil = _foil(foil_tier)
+    if foil not in obtainable_foil_tiers(base_rarity):
+        return False
+    if artwork_kind == "normal":
+        return foil <= 2 and artwork_scene is None
+    if artwork_kind == "full_art":
+        return foil >= 3 and artwork_scene in FULL_ART_SCENES
+    if artwork_kind == "championship":
+        return foil >= 1 and artwork_scene in CHAMPIONSHIP_VENUE_SCENES
+    return False
+
+
+def combination_key(base_rarity, foil_tier, artwork_kind,
+                    artwork_scene=None) -> str | None:
+    """Stable collection key, or None for unknown/impossible art.
+
+    E.g. ``common:t0:normal``, ``rare:t3:full_art:forest-trees``,
+    ``legendary:t2:championship:pinehurst-no-2``. The scene string
+    itself stays on the card JSON; only the key is slugged.
+    """
+    if not is_valid_combination(base_rarity, foil_tier, artwork_kind,
+                                artwork_scene):
+        return None
+    key = (f"{(base_rarity or '').lower()}:t{_foil(foil_tier)}:"
+           f"{artwork_kind}")
+    if artwork_scene:
+        key += ":" + re.sub(r"[^a-z0-9]+", "-",
+                            artwork_scene.lower()).strip("-")
+    return key
+
+
+def all_card_combinations() -> tuple[dict, ...]:
+    """Every obtainable combination, in base/foil/artwork order."""
+    out = []
+    for base in BASE_RARITIES:
+        for foil in obtainable_foil_tiers(base):
+            artwork = ([("normal", None)] if foil <= 2 else
+                       [("full_art", s) for s in FULL_ART_SCENES])
+            if foil >= 1:
+                artwork += [("championship", s)
+                            for s in CHAMPIONSHIP_VENUE_SCENES]
+            for kind, scene in artwork:
+                out.append({
+                    "base_rarity": base, "foil_tier": foil,
+                    "artwork_kind": kind, "artwork_scene": scene,
+                    "combination_key": combination_key(
+                        base, foil, kind, scene)})
+    return tuple(out)
+
+
+def pick_full_art_scene(rng=None) -> str:
+    """One full-art scene at random; ``rng`` injectable for tests."""
+    return (rng if rng is not None else random).choice(FULL_ART_SCENES)
+
+
+def assign_artwork(foil_tier, championship_scene=None, rng=None):
+    """(kind, scene) assigned to a newly obtained card state.
+
+    A won re-pull championship bonus overrides everything on a foil;
+    otherwise T3/T4 gets one random full-art scene and T0/T1/T2 is
+    normal. This is called once, at state creation, and stored --
+    generation later reads it and never re-rolls it.
+    """
+    foil = _foil(foil_tier)
+    if foil >= 1 and championship_scene in CHAMPIONSHIP_VENUE_SCENES:
+        return "championship", championship_scene
+    if foil >= 3:
+        return "full_art", pick_full_art_scene(rng)
+    return "normal", None
 
 
 def roll_foil_tier(rarity, pack_multiplier=1.0, rng=None) -> int:

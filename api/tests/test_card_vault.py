@@ -1,7 +1,8 @@
 """API tests for the trading-card Vault (Cayden, 2026-12-11).
 
-Every foil auto-copied (mint / re-pull / regen / upgrade, pre-Vault
-current + history imported), manual non-foil save, use-on-profile
+118 combinations (first base x foil x assigned artwork, unlimited
+manual pins; pre-Vault current + history imported; stats locked),
+manual save, use-on-profile
 with the live card underneath, frozen portraits, hide-stats on the
 displayed card. Fresh temp DB per test, Discord/Golf+ faked.
 """
@@ -29,6 +30,17 @@ EXTRA = ("is_vault_card", "vault_entry_id", "vault_source",
 
 
 class CardVaultApiTestCase(ApiTestCase):
+    def setUp(self):
+        super().setUp()
+        # Capture background generation; tests drive workers directly.
+        self.scheduled = []
+        orig = main._schedule_portrait_generation
+        main._schedule_portrait_generation = (
+            lambda did, **kw: self.scheduled.append((str(did), kw))
+            or True)
+        self.addCleanup(setattr, main, "_schedule_portrait_generation",
+                        orig)
+
     def _seed(self, uid="123", username="Alumec", golf_id=1341525):
         run(db.save_gate_profile(self.db_path, GUILD, uid, username,
                                  golf_id, -5.9, ["protour"]))
@@ -54,7 +66,8 @@ class CardVaultApiTestCase(ApiTestCase):
         self.assertEqual(r.status_code, 200, r.text)
         return r.json()["card"]
 
-    def _repull(self, uid="123", foil=1, birdies=None, pack=None):
+    def _repull(self, uid="123", foil=1, birdies=None, pack=None,
+                bonus=None):
         payload = dict(RANKS_PAYLOAD)
         if birdies is not None:
             payload["numBirdies"] = birdies
@@ -64,7 +77,9 @@ class CardVaultApiTestCase(ApiTestCase):
             kwargs["json"] = {"pack_tier": pack}
         with self._foil(foil), mock.patch.object(
                 main.cards, "roll_foil_portrait_bonus",
-                return_value=False):
+                return_value=bonus is not None), mock.patch.object(
+                main.cards, "pick_championship_scene",
+                return_value=bonus or "Augusta National"):
             r = self.client.post("/api/players/me/card/repull", **kwargs)
         self.assertEqual(r.status_code, 200, r.text)
         return r.json()
@@ -79,6 +94,10 @@ class CardVaultApiTestCase(ApiTestCase):
         return self.client.post("/api/players/me/card/vault/display",
                                 headers=self.h(uid),
                                 json={"vault_id": vault_id})
+
+    def _entry(self, body, state):
+        return next(e for e in body["entries"]
+                    if e["card"]["state_version"] == state)
 
     def _sql(self, sql, params=()):
         con = sqlite3.connect(self.db_path)
@@ -101,6 +120,18 @@ class CardVaultApiTestCase(ApiTestCase):
         self.assertEqual((e["source"], e["pack_tier"], e["is_displayed"]),
                          ("mint", "bunker", False))
         self.assertTrue(e["saved_at"])
+        self.assertTrue(e["pulled_at"])
+        self.assertEqual(e["retention_reasons"], ["collection"])
+        self.assertFalse(e["is_manual"])
+        self.assertEqual(e["pull_art_kind"], "full_art")
+        self.assertEqual(e["artwork_kind"], "full_art")
+        self.assertIn(e["artwork_scene"], main.cards.FULL_ART_SCENES)
+        self.assertTrue(e["combination_key"].startswith(
+            "common:t3:full_art:"))
+        self.assertEqual((body["collection_count"],
+                          body["collection_total"]), (1, 118))
+        self.assertEqual(body["current_vault_entry_id"], e["id"])
+        self.assertFalse(body["current_manual_saved"])
         c = e["card"]
         self.assertTrue(c["is_vault_card"])
         self.assertEqual(c["vault_entry_id"], e["id"])
@@ -111,35 +142,88 @@ class CardVaultApiTestCase(ApiTestCase):
                          ("common", "epic", 3))
         self.assertEqual(c["portrait_status"], "none")
         self.assertTrue(c["avatar_asset"].endswith("stash-01.webp"))
+        self.assertEqual(c["vault_retention_reasons"], ["collection"])
+        self.assertFalse(c["vault_is_manual"])
+        self.assertEqual(c["vault_pull_art_kind"], "full_art")
+        self.assertEqual(c["vault_artwork_kind"], e["artwork_kind"])
+        self.assertEqual(c["vault_artwork_scene"], e["artwork_scene"])
+        self.assertEqual(c["vault_combination_key"],
+                         e["combination_key"])
+        self.assertEqual(body["current_card"]["combination_key"],
+                         e["combination_key"])
+        self.assertEqual(c["vault_pulled_at"], e["pulled_at"])
 
-    def test_nonfoil_no_auto_manual_save_dedupes(self):
+    def test_nonfoil_first_manual_save_dedupes(self):
         self._seed()
         self._mint(foil=0)
-        self.assertEqual(self._vault()["entries"], [])
+        # A lone non-foil is its combination first; pinning adds the
+        # manual reason to the same entry, never a duplicate.
+        self.assertEqual(len(self._vault()["entries"]), 1)
         r = self.client.post("/api/players/me/card/vault/save-current",
                              headers=self.h("123"))
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertTrue(r.json()["created"])
-        self.assertEqual(r.json()["entry"]["source"], "manual")
-        self.assertIsNone(r.json()["entry"]["pack_tier"])
+        self.assertFalse(r.json()["created"])
+        e = r.json()["entry"]
+        self.assertEqual((e["source"], e["pack_tier"]),
+                         ("mint", "bunker"))
+        self.assertEqual(e["retention_reasons"],
+                         ["collection", "manual"])
+        self.assertTrue(e["is_manual"])
+        self.assertTrue(e["card"]["vault_is_manual"])
         r2 = self.client.post("/api/players/me/card/vault/save-current",
                               headers=self.h("123"))
         self.assertFalse(r2.json()["created"])
-        self.assertEqual(r2.json()["entry"]["id"],
-                         r.json()["entry"]["id"])
-        # A non-foil re-pull copies nothing; the manual copy stays.
-        self._repull(foil=0, birdies=4000)
-        self.assertEqual(len(self._vault()["entries"]), 1)
+        self.assertEqual(r2.json()["entry"]["id"], e["id"])
+        body = self._vault()
+        self.assertEqual(body["current_vault_entry_id"], e["id"])
+        self.assertTrue(body["current_manual_saved"])
+        self._repull(foil=0, birdies=4000)  # repeat + locked stats
+        body = self._vault()
+        self.assertEqual(len(body["entries"]), 1)
+        self.assertIsNone(body["current_vault_entry_id"])
+        self.assertEqual(body["current_card"]["stats"]["birdies"], 3496)
+
+    def test_hidden_current_manual_pin_and_unreachable(self):
+        self._seed()
+        self._mint(foil=4)
+        self._repull(foil=3, birdies=4000)
+        self._repull(foil=2, birdies=4100)
+        self._repull(foil=0, birdies=4200)
+        self._repull(foil=0, birdies=4300)  # repeat current, hidden
+        body = self._vault()
+        self.assertEqual(len(body["entries"]), 4)
+        self.assertIsNone(body["current_vault_entry_id"])
+        self.assertFalse(body["current_manual_saved"])
+        con = sqlite3.connect(self.db_path)
+        hidden = con.execute(
+            "SELECT id FROM player_card_vault WHERE state_version=5"
+        ).fetchone()[0]
+        con.close()
+        # Hidden rows cannot be displayed or fetched, even by owner.
+        self.assertEqual(self._display(hidden).status_code, 404)
+        self.assertEqual(self.client.get(
+            f"/api/players/123/card/vault/{hidden}/portrait",
+            headers=self.h("123")).status_code, 404)
+        r = self.client.post("/api/players/me/card/vault/save-current",
+                             headers=self.h("123"))
+        self.assertTrue(r.json()["created"])
+        self.assertEqual(r.json()["entry"]["id"], hidden)
+        self.assertEqual(r.json()["entry"]["retention_reasons"],
+                         ["manual"])
+        body = self._vault()
+        self.assertEqual(body["current_vault_entry_id"], hidden)
+        self.assertTrue(body["current_manual_saved"])
+        self.assertEqual(len(body["entries"]), 5)
+        self.assertEqual(body["collection_count"], 4)
 
     def test_repull_and_regen_foil_sources_each_pull_own(self):
         self._seed()
         self._mint(foil=2)
-        self._repull(foil=1)          # identical stats, own copy
-        self._repull(foil=1)          # ... and again
+        self._repull(foil=1)
+        self._repull(foil=1)          # repeat: archive only
         body = self._vault()
-        # Pre-change history snapshots dedupe against state entries.
         self.assertEqual([e["source"] for e in body["entries"]],
-                         ["repull", "repull", "mint"])
+                         ["repull", "mint"])
         self.assertTrue(all(e["pack_tier"] == "bunker"
                             for e in body["entries"]))
         self._stats(dict(RANKS_PAYLOAD, numBirdies=5000))
@@ -150,7 +234,7 @@ class CardVaultApiTestCase(ApiTestCase):
         self.assertFalse(r.json()["card"]["is_vault_card"])
         e = self._vault()["entries"][0]
         self.assertEqual((e["source"], e["pack_tier"]), ("regen", None))
-        self.assertEqual(e["card"]["stats"]["birdies"], 5000)
+        self.assertEqual(e["card"]["stats"]["birdies"], 3496)  # locked
 
     def test_repull_records_effective_pack_tier(self):
         # Cayden may really open any tier on his own card; the Vault
@@ -189,7 +273,7 @@ class CardVaultApiTestCase(ApiTestCase):
 
     def test_ace_can_miss_entirely(self):
         # Cayden, 2026-12-11: Ace is 20.25x with NO guarantee -- an
-        # all-miss real roll is no foil, no Vault copy, no bonus.
+        # all-miss real roll is no foil and no bonus.
         self._seed(uid=OWNER)
         self._mint(uid=OWNER, foil=0)
         body, scheduled = self._all_miss_repull(OWNER, "ace")
@@ -197,7 +281,9 @@ class CardVaultApiTestCase(ApiTestCase):
                          ("ace", 0))
         self.assertFalse(body["portrait_bonus"])
         self.assertEqual(scheduled, [])
-        self.assertEqual(self._vault(uid=OWNER)["entries"], [])
+        entries = self._vault(uid=OWNER)["entries"]
+        self.assertEqual(len(entries), 1)  # T0 repeat
+        self.assertEqual(entries[0]["retention_reasons"], ["collection"])
 
     def test_requested_ace_forced_bunker_for_normal_player(self):
         self._seed()
@@ -207,7 +293,7 @@ class CardVaultApiTestCase(ApiTestCase):
                          ("bunker", 0))
         self.assertFalse(body["portrait_bonus"])
         self.assertEqual(scheduled, [])
-        self.assertEqual(self._vault()["entries"], [])
+        self.assertEqual(len(self._vault()["entries"]), 1)
 
     def test_partial_stats_completion_syncs_same_pull(self):
         self._seed()
@@ -226,8 +312,9 @@ class CardVaultApiTestCase(ApiTestCase):
     def test_backfill_current_and_foil_history_with_archive(self):
         self._seed()
         self._mint(foil=0)
-        # Simulate a pre-Vault card: foil live card, foil + non-foil
-        # history, no state versions on the history rows.
+        # Simulate a pre-Vault card: no frozen rows, foil live card,
+        # foil + non-foil history, no state versions on history.
+        self._sql("DELETE FROM player_card_vault")
         self._sql("UPDATE player_cards SET foil_tier = 2")
         version = "2026-12-10T10:00:00+00:00"
         for foil, birdies, pv, saved in (
@@ -257,16 +344,19 @@ class CardVaultApiTestCase(ApiTestCase):
         body = self._vault()
         self.assertEqual([e["source"] for e in body["entries"]],
                          ["existing", "history", "history"])
-        by_birdies = {e["card"]["stats"]["birdies"]: e
-                      for e in body["entries"][1:]}
-        self.assertEqual(set(by_birdies), {50, 70})  # non-foil skipped
-        recovered = by_birdies[50]
+        # T2/T1/T0 normal firsts; unknown legacy T3 is not guessed.
+        # Differing history stats normalize to the locked live ones.
+        by_foil = {e["card"]["foil_tier"]: e for e in body["entries"]}
+        self.assertEqual(set(by_foil), {0, 1, 2})
+        self.assertTrue(all(e["card"]["stats"]["birdies"] == 3496
+                            for e in body["entries"]))
+        recovered = by_foil[1]
         self.assertEqual(recovered["card"]["portrait_status"], "ready")
         r = self.client.get(recovered["card"]["avatar_url"],
                             headers=self.h("123"))
         self.assertEqual(r.content, b"archived-face")
         # No reliable match: asset fallback, never a guessed face.
-        lost = by_birdies[70]["card"]
+        lost = by_foil[0]["card"]
         self.assertEqual(lost["portrait_status"], "none")
         self.assertTrue(lost["avatar_asset"].endswith("stash-01.webp"))
         self.assertEqual(len(self._vault()["entries"]), 3)  # idempotent
@@ -283,7 +373,7 @@ class CardVaultApiTestCase(ApiTestCase):
         # The re-pull reveal is the newly pulled LIVE card...
         reveal = self._repull(foil=0, birdies=9000)["card"]
         self.assertFalse(reveal["is_vault_card"])
-        self.assertEqual(reveal["stats"]["birdies"], 9000)
+        self.assertEqual(reveal["stats"]["birdies"], 3496)  # locked
         self.assertEqual(reveal["displayed_vault_id"], entry["id"])
         # ...and the profile (own + public) shows the frozen card
         # again, selection preserved, live card underneath.
@@ -297,8 +387,8 @@ class CardVaultApiTestCase(ApiTestCase):
             for key in EXTRA:
                 self.assertIn(key, c)
         body = self._vault()
-        self.assertEqual(body["current_card"]["stats"]["birdies"], 9000)
-        self.assertTrue(body["entries"][0]["is_displayed"])
+        self.assertEqual(body["current_card"]["foil_tier"], 0)
+        self.assertTrue(self._entry(body, 1)["is_displayed"])
         # Serial names the live card, never the profile selection.
         c = self.client.get("/api/cards/GGA-S1-0001",
                             headers=self.h("456")).json()["card"]
@@ -319,7 +409,7 @@ class CardVaultApiTestCase(ApiTestCase):
         r = self._display(None)
         self.assertIsNone(r.json()["displayed_vault_id"])
         self.assertFalse(r.json()["card"]["is_vault_card"])
-        self.assertEqual(r.json()["card"]["stats"]["birdies"], 9000)
+        self.assertEqual(r.json()["card"]["foil_tier"], 0)
 
     def test_display_ownership_and_no_card_404s(self):
         self._seed()
@@ -374,7 +464,7 @@ class CardVaultApiTestCase(ApiTestCase):
             f"/api/players/123/card/vault/{old['id']}/portrait")
         # New pull, then a new (bonus-style) portrait: only the new
         # state syncs; the old entry keeps face-a forever.
-        self._repull(foil=1, birdies=4000)
+        self._repull(foil=1, birdies=4000, bonus="Augusta National")
         self._special("championship", b"face-b")
         body = self._vault()
         new = body["entries"][0]
@@ -429,55 +519,55 @@ class CardVaultApiTestCase(ApiTestCase):
         run(db.save_special_portrait(
             self.db_path, GUILD, uid, "S1",
             state or card["state_version"], kind, data, "image/png",
-            "Augusta National" if kind == "championship" else None))
+            card.get("artwork_scene")))
+
 
     def test_bonus_never_carries_to_next_pull(self):
-        self._seed(); self._mint(foil=1)
+        self._seed(); self._mint(foil=0)
         run(db.save_generated_portrait(self.db_path, GUILD, "123",
                                        b"base", "image/png"))
+        body = self._repull(foil=1, bonus="Augusta National")
+        self.assertTrue(body["portrait_bonus"])
+        self.assertEqual(body["card"]["combination_key"],
+                         "common:t1:championship:augusta-national")
         self._special("championship", b"augusta")
         self.assertEqual(self._live_portrait(), b"augusta")
-        # COMMON non-foil re-pull: base again, Vault keeps Augusta.
-        self._repull(foil=0, birdies=4000)
+        self._repull(foil=0)
         self.assertEqual(self._live_portrait(), b"base")
-        e = self._vault()["entries"][0]
+        e = self._entry(self._vault(), 2)
+        self.assertEqual(e["artwork_scene"], "Augusta National")
         self.assertEqual(self.client.get(
             e["card"]["avatar_url"], headers=self.h("123")).content,
             b"augusta")
-        # Foil without a bonus: still base. New bonus: its own art.
-        self._repull(foil=2, birdies=4100)
+        self._repull(foil=2)  # foil, no bonus: normal/base
         self.assertEqual(self._live_portrait(), b"base")
+        self._repull(foil=2, bonus="Pebble Beach")
         self._special("championship", b"pebble")
         self.assertEqual(self._live_portrait(), b"pebble")
-        # Normal portrait regen updates the base; an old special
-        # never undoes it on the next pull.
-        self._repull(foil=0, birdies=4200)
-        run(db.save_generated_portrait(self.db_path, GUILD, "123",
-                                       b"base-2", "image/png"))
-        self.assertEqual(self._live_portrait(), b"base-2")
+
 
     def test_late_bonus_updates_only_its_vault_entry(self):
-        self._seed(); self._mint(foil=1)
+        self._seed(); self._mint(foil=0)
         run(db.save_generated_portrait(self.db_path, GUILD, "123",
                                        b"base", "image/png"))
+        self._repull(foil=1, bonus="Augusta National")
         card = run(db.get_player_card(self.db_path, GUILD, "123"))
-        state = {"card_season": "S1",
-                 "state_version": card["state_version"],
-                 "foil_tier": 1}
-        self._repull(foil=0, birdies=4000)  # state changes first
-        async def fake(prompt, *, api_key=None, model=None):
+        state = {"card_season": "S1", "state_version": 2,
+                 "foil_tier": 1, "artwork_kind": card["artwork_kind"],
+                 "artwork_scene": card["artwork_scene"]}
+        self._repull(foil=0)  # state changes first
+        async def fake(prompt, *, api_key, model=None):
             return (b"late-augusta", "image/png")
         os.environ["OPENAI_API_KEY"] = "sk-test-fake"
         self.addCleanup(os.environ.pop, "OPENAI_API_KEY", None)
         with mock.patch.object(main, "generate_portrait_image_from_prompt",
                                fake):
             out = run(main._generate_portrait_for_player(
-                GUILD, "123", bonus=True,
-                championship_scene="Augusta National",
-                captured_state=state))
+                GUILD, "123", bonus=True, captured_state=state))
         self.assertEqual(out, "ready")
-        self.assertEqual(self._live_portrait(), b"base")  # never live
-        e = self._vault()["entries"][0]
+        self.assertEqual(self._live_portrait(), b"base")
+        e = self._entry(self._vault(), 2)
+        self.assertEqual(e["retention_reasons"], ["collection"])
         self.assertEqual(self.client.get(
             e["card"]["avatar_url"], headers=self.h("123")).content,
             b"late-augusta")
@@ -492,7 +582,8 @@ class CardVaultApiTestCase(ApiTestCase):
                             headers=self.h("123")).json()["card"]
         self.assertEqual(c["portrait_status"], "none")
         self.assertTrue(c["avatar_asset"].endswith("stash-01.webp"))
-        e = self._vault()["entries"][0]
+        e = self._entry(self._vault(), 1)
+        self.assertEqual(e["pull_art_kind"], "full_art")
         self.assertEqual(self.client.get(
             e["card"]["avatar_url"], headers=self.h("123")).content,
             b"full-art")
@@ -514,10 +605,96 @@ class CardVaultApiTestCase(ApiTestCase):
         body = self._vault()  # heal runs on the read
         self.assertEqual(self._live_portrait(), b"base")
         self.assertEqual(self.client.get(
-            body["entries"][0]["card"]["avatar_url"],
+            self._entry(body, 1)["card"]["avatar_url"],
             headers=self.h("123")).content, b"augusta")
         self._vault()  # idempotent
         self.assertEqual(self._live_portrait(), b"base")
+
+
+    def test_normal_photo_base_then_assigned_pull_art_exact(self):
+        self._seed()
+        with mock.patch.object(main.cards, "pick_full_art_scene",
+                               return_value="forest trees"):
+            card = self._mint(foil=3)
+        self.assertEqual(card["artwork_scene"], "forest trees")
+        self.assertTrue(any(kw.get("bonus") for _, kw in self.scheduled))
+        run(db.save_card_photo(self.db_path, GUILD, "123", b"photo",
+                               "image/png"))
+        prompts = []
+        async def fake(likeness, ctype, prompt, *, api_key, model=None):
+            prompts.append(prompt)
+            return (b"base" if len(prompts) == 1 else b"forest",
+                    "image/png")
+        os.environ["OPENAI_API_KEY"] = "sk-test-fake"
+        self.addCleanup(os.environ.pop, "OPENAI_API_KEY", None)
+        with mock.patch.object(main, "generate_portrait_image", fake):
+            self.assertEqual(run(main._generate_portrait_for_player(
+                GUILD, "123")), "ready")
+            # Normal photo = base headshot, combo untouched.
+            self.assertIn("head-and-shoulders", prompts[0])
+            self.assertEqual(self._vault()["entries"][0]
+                             ["combination_key"],
+                             "common:t3:full_art:forest-trees")
+            self.assertEqual(run(main._generate_portrait_for_player(
+                GUILD, "123", bonus=True)), "ready")
+        self.assertIn("forest trees", prompts[1])
+        self.assertNotIn("mountain ranges", prompts[1])
+        special = run(db.get_special_portrait(
+            self.db_path, GUILD, "123", "S1", 1))
+        self.assertEqual((special["origin"], special["scene"]),
+                         ("pull_full_art", "forest trees"))
+        # Pull art consumed no portrait history/budget.
+        self.assertEqual(len(run(db.list_portrait_generations(
+            self.db_path, GUILD, "123"))), 1)
+        # Legacy unknown T3: a normal photo creates no combination.
+        self._seed(uid="456", username="Plain", golf_id=999998)
+        self._mint(uid="456", foil=3)
+        self._sql("UPDATE player_cards SET artwork_kind=NULL,"
+                  " artwork_scene=NULL WHERE discord_id='456'")
+        self._sql("UPDATE player_card_vault SET artwork_kind=NULL,"
+                  " artwork_scene=NULL WHERE discord_id='456'")
+        self._sql("DELETE FROM player_card_special_portraits"
+                  " WHERE discord_id='456'")
+        run(db.save_card_photo(self.db_path, GUILD, "456", b"p",
+                               "image/png"))
+        with mock.patch.object(main, "generate_portrait_image", fake):
+            run(main._generate_portrait_for_player(GUILD, "456"))
+        self.assertEqual(self._vault(uid="456")["entries"], [])
+        r = self.client.post("/api/players/me/card/vault/save-current",
+                             headers=self.h("456"))
+        self.assertIsNone(r.json()["entry"]["artwork_kind"])
+        self.assertIsNone(r.json()["entry"]["combination_key"])
+
+    def test_pending_failed_no_likeness_combo_kept(self):
+        self._seed(); card = self._mint(foil=4)
+        body = self._vault()  # pending, stash fallback, first held
+        self.assertEqual(body["collection_count"], 1)
+        self.assertTrue(body["entries"][0]["card"]["avatar_asset"]
+                        .endswith("stash-01.webp"))
+        old = os.environ.pop("OPENAI_API_KEY", None)
+        if old:
+            self.addCleanup(os.environ.__setitem__, "OPENAI_API_KEY", old)
+        self.assertEqual(run(main._generate_portrait_for_player(
+            GUILD, "123", bonus=True)), "failed_no_key")
+        self.assertEqual(self._vault()["collection_count"], 1)
+        self.assertEqual(card["artwork_kind"], "full_art")
+
+
+    def test_selected_automatic_falls_out_to_live(self):
+        self._seed(); self._mint(foil=1)
+        entry = self._vault()["entries"][0]
+        self.assertEqual(self._display(entry["id"]).status_code, 200)
+        # Earlier history first makes the selected state a repeat.
+        self._sql(
+            "INSERT INTO player_card_versions (guild_id, discord_id,"
+            " card_season, serial, stats_json, rarity, foil_tier,"
+            " reason, saved_at) VALUES (?,?, 'S1', 'GGA-S1-0001', ?,"
+            " 'common', 1, 'card_repull', '2026-12-01T00:00:00+00:00')",
+            (GUILD, "123", json.dumps({"birdies": 1})))
+        c = self.client.get("/api/players/me/card",
+                            headers=self.h("123")).json()["card"]
+        self.assertFalse(c["is_vault_card"])
+        self.assertEqual(self._display(entry["id"]).status_code, 404)
 
 
 # Unbind the imported base class so pytest does not collect

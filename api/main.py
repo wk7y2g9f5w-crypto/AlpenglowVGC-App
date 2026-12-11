@@ -1941,6 +1941,10 @@ async def _refresh_card_rarities(guild_id, discord_ids) -> None:
     try:
         await db.refresh_card_rarities_for_players(
             DB_PATH, guild_id, discord_ids)
+        # A fresh/carried T3/T4 or championship assignment with no
+        # graphic yet starts its exact pull art (never a re-roll).
+        for did in discord_ids or []:
+            await _trigger_pull_art_generation(str(did))
     except Exception:
         pass
 
@@ -7296,8 +7300,10 @@ async def my_stats(user: CurrentUser) -> dict:
 class FeaturedRoundUpdate(BaseModel):
     featured: dict | None = None
 
-# Card Vault (Cayden, 2026-12-11): frozen copies of a player's card
-# -- every foil auto-copied, a non-foil current card by hand -- with
+# Card Vault (Cayden, 2026-12-11; 118 combinations, same day):
+# frozen copies of a player's card -- the first obtained copy of
+# each base x foil x assigned-artwork combination, plus unlimited
+# manual pins -- with
 # one optionally selected to show on the profile. db.get_player_card
 # stays the live, authoritative card everywhere internally; only the
 # profile display paths below overlay a frozen entry, and only its
@@ -7351,6 +7357,17 @@ def _vault_card_json(entry: dict, live: dict) -> dict:
         "vault_source": entry.get("source"),
         "vault_pack_tier": entry.get("pack_tier"),
         "vault_saved_at": entry.get("saved_at"),
+        "vault_retention_reasons": list(
+            entry.get("retention_reasons") or []),
+        "vault_is_manual": bool(entry.get("is_manual")),
+        "vault_pull_art_kind": entry.get("pull_art_kind"),
+        "vault_pulled_at": entry.get("pulled_at"),
+        "artwork_kind": entry.get("artwork_kind"),
+        "artwork_scene": entry.get("artwork_scene"),
+        "combination_key": entry.get("combination_key"),
+        "vault_artwork_kind": entry.get("artwork_kind"),
+        "vault_artwork_scene": entry.get("artwork_scene"),
+        "vault_combination_key": entry.get("combination_key"),
     })
     view["rarity"] = cards.blended_rarity(view["base_rarity"],
                                           view["foil_tier"])
@@ -7397,6 +7414,13 @@ def _vault_entry_json(entry: dict, live: dict) -> dict:
         "pack_tier": entry.get("pack_tier"),
         "saved_at": entry.get("saved_at"),
         "is_displayed": live.get("displayed_vault_id") == entry["id"],
+        "retention_reasons": list(entry.get("retention_reasons") or []),
+        "is_manual": bool(entry.get("is_manual")),
+        "pull_art_kind": entry.get("pull_art_kind"),
+        "artwork_kind": entry.get("artwork_kind"),
+        "artwork_scene": entry.get("artwork_scene"),
+        "combination_key": entry.get("combination_key"),
+        "pulled_at": entry.get("pulled_at"),
         "card": cards.public_card_view(
             _vault_card_json(entry, live), True),
     }
@@ -7443,8 +7467,11 @@ async def get_my_card(user: CurrentUser) -> dict:
     # worker's own eligibility check still applies.
     if card.get("portrait_status") == "pending":
         await _trigger_portrait_generation(user["discord_id"])
+    # A bot mint/ladder state may have assigned pull art this process
+    # has never seen: start it if it has never been attempted.
+    await _trigger_pull_art_generation(user["discord_id"])
     # Vault (Cayden, 2026-12-11): the read backfills a pre-Vault
-    # foil current card + foil history and syncs same-pull
+    # current card + history, recalculates the collection, syncs same-pull
     # completions, fills the free re-pull count (1 per active
     # tournament registered in, no stacking -- Cayden, 2026-12-10
     # 10:39 MST), then shows the selected Vault card with live
@@ -7634,6 +7661,7 @@ async def get_player_card_route(discord_id: str,
     # reads it. Ready / failed / none never re-schedule here.
     if card.get("portrait_status") == "pending":
         await _trigger_portrait_generation(target)
+    await _trigger_pull_art_generation(target)
     sees_stats = True
     if target != user["discord_id"] and card.get("hide_stats"):
         crew = await fetch_crew_status(user["discord_id"])
@@ -7656,9 +7684,18 @@ async def get_my_card_vault(user: CurrentUser) -> dict:
     """The caller's Card Vault (Cayden, 2026-12-11), newest first,
     plus the live current card underneath and which entry (if any)
     is selected for the profile. The read runs the idempotent
-    backfill first: a pre-Vault foil current card and foil history
-    are imported, and the current state's copy is synced with
-    same-pull completions. 404 when the player has no card."""
+    backfill first: a pre-Vault current card and history are
+    imported and the 118-combination collection recalculated (first
+    copy of each base x foil x assigned artwork, plus unlimited
+    manual pins -- entries carry retention_reasons / is_manual /
+    artwork_kind / artwork_scene / combination_key), and the
+    current state's copy is synced with same-pull completions.
+    collection_count is the distinct automatic combinations held,
+    collection_total 118.
+    current_vault_entry_id is the retained entry for the exact live
+    state (null when it is outside retention) and
+    current_manual_saved whether that state is pinned. 404 when
+    the player has no card."""
     card = await _own_live_card(user["discord_id"])
     if card is None:
         raise HTTPException(
@@ -7668,21 +7705,35 @@ async def get_my_card_vault(user: CurrentUser) -> dict:
         )
     entries = await db.list_card_vault(DB_PATH, GUILD_ID,
                                        user["discord_id"])
+    current = next(
+        (e for e in entries
+         if e.get("state_version") is not None
+         and int(e["state_version"])
+         == int(card.get("state_version") or 1)), None)
     return {
         "entries": [_vault_entry_json(e, card) for e in entries],
         "displayed_vault_id": card.get("displayed_vault_id"),
         "current_card": cards.public_card_view(card, True),
+        "current_vault_entry_id": (int(current["id"])
+                                   if current else None),
+        "current_manual_saved": bool(current
+                                     and current.get("is_manual")),
+        "collection_count": len({
+            e["combination_key"] for e in entries
+            if "collection" in e.get("retention_reasons", [])
+            and e.get("combination_key")}),
+        "collection_total": cards.COLLECTION_TOTAL,
     }
 
 
 @app.post("/api/players/me/card/vault/save-current")
 async def save_my_current_card_to_vault(user: CurrentUser) -> dict:
     """Save the caller's live current card to the Vault by hand
-    (Cayden, 2026-12-11) -- the non-foil path; foils are already
-    auto-copied, so saving one returns its existing entry with
-    created=False instead of a duplicate. One copy per card state:
-    saving the same pull twice is one entry, a new pull is a new
-    one. 404 when the player has no card."""
+    (Cayden, 2026-12-11): an unlimited manual pin. A combination
+    first gains the pin on its existing entry (created=False, never
+    a duplicate); a hidden repeat/legacy exact state comes into the
+    Vault (created=True). One copy per card
+    state. 404 when the player has no card."""
     pid = user["discord_id"]
     card = await _own_live_card(pid)
     if card is None:
@@ -7746,8 +7797,10 @@ async def get_vault_card_portrait(discord_id: str, vault_id: int,
     froze no portrait, so the route never confirms what a player
     holds. "me" maps to the caller."""
     target = user["discord_id"] if discord_id == "me" else discord_id
+    # Recalculate first: a selection the collection dropped must not
+    # keep serving bytes, and hidden rows are unreachable below.
+    card = await db.ensure_card_vault(DB_PATH, GUILD_ID, target)
     if target != user["discord_id"]:
-        card = await db.get_player_card(DB_PATH, GUILD_ID, target)
         if card is None or card.get("displayed_vault_id") != vault_id:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -7826,26 +7879,46 @@ async def refresh_player_card(discord_id: str, user: CrewUser) -> dict:
     # Portrait steps never fail a refresh (same rule as mint).
     try:
         await _ensure_golfplus_likeness(pid, profile["golf_username"])
-        await _trigger_portrait_generation(pid)
+        await _trigger_portrait_generation(pid, retry_pull_failed=True)
     except Exception:
         pass
     return {"card": existing, "created": False}
 
 
+async def _stats_for_card_reroll(existing: dict, profile: dict):
+    """Stats for a re-pull/regen under the season lock (Cayden,
+    2026-12-11): a COMPLETE snapshot is returned as-is with NO
+    Golf+ fetch and no possible 503. Only a partial/faulty snapshot
+    fetches, as the one repair; Golf+ unreachable then is 503 and
+    the caller consumes/charges nothing."""
+    if not cards.is_partial(existing.get("stats")):
+        return existing["stats"]
+    payload = await fetch_golfplus_pro_stats(profile["golf_user_id"])
+    stats = cards.parse_pro_stats(payload) if payload is not None else None
+    if stats is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "golfplus_unavailable",
+                    "message": "Golf+ stats are unreachable right now "
+                               "— try again later."},
+        )
+    return stats
+
+
 @app.post("/api/players/{discord_id}/card/regenerate")
 async def regenerate_player_card(discord_id: str,
                                  user: CurrentUser) -> dict:
-    """Cayden only: fully regenerate one member's card in place
-    (same serial) — re-pull full Golf+ stats and recompute rarity
-    from current season points (Cayden, 2026-12-10).
+    """Cayden only: regenerate one member's card state in place
+    (same serial) — base rarity from current season points, foil
+    and assigned artwork only (Cayden, 2026-12-10; season stats
+    locked 2026-12-11).
 
-    A minted card is LOCKED, so this deliberate re-roll belongs to
-    Cayden alone — everyone else, crew included, gets 403. The
-    portrait is untouched: no reset, no regeneration, no eligibility
-    change, no archive change. 404 when the player has no gate
-    profile or no card; 503 when Golf+ is unreachable (stats cannot
-    be re-pulled, so nothing is rewritten and no regeneration is
-    consumed).
+    A complete stats snapshot is never fetched or refreshed; only a
+    partial/faulty one is repaired (503, nothing consumed, when
+    Golf+ cannot repair it). This deliberate re-roll belongs to
+    Cayden alone — everyone else, crew included, gets 403. The base
+    portrait and eligibility are untouched; an assigned T3/T4 state
+    starts its exact pull art. 404 when no gate profile or no card.
     Cost (Cayden, 2026-12-10 12:07 MST; free/paid rule 2026-12-10
     13:15 MST): the FIRST regeneration in a card season is free
     (included); each ADDITIONAL regeneration in the same season
@@ -7855,7 +7928,7 @@ async def regenerate_player_card(discord_id: str,
     regeneration and is recorded in wallet_ledger (type
     'card_regen'; a 0-credit row is still recorded). Insufficient
     balance on a paid regen returns 402 insufficient_credits and
-    consumes nothing; the 503 path charges nothing."""
+    consumes nothing; the partial-repair 503 charges nothing."""
     if user["discord_id"] != cards.CARD_REGEN_OWNER_ID:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -7901,23 +7974,15 @@ async def regenerate_player_card(discord_id: str,
                                    f"regenerate this card ({cost} "
                                    f"credits, balance {balance})."},
             )
-    payload = await fetch_golfplus_pro_stats(profile["golf_user_id"])
-    stats = (cards.parse_pro_stats(payload)
-             if payload is not None else None)
-    if stats is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"code": "golfplus_unavailable",
-                    "message": "Golf+ stats are unreachable right now "
-                               "— try again later."},
-        )
+    stats = await _stats_for_card_reroll(existing, profile)
     # History first (Cayden, 2026-12-10): the version BEFORE the
     # change is saved as its own copy, so the old card survives for
     # collections. Snapshot before the rewrite, never after.
     await db.snapshot_card_version(DB_PATH, GUILD_ID, pid, "card_regen")
-    # Vault: a foil regen auto-copies in with no pack tier (a regen
-    # rolls regular odds, it opens no pack). The response is the
-    # newly rolled LIVE card; any Vault selection stays selected.
+    # Vault: the regen state is frozen with no pack tier (a regen
+    # rolls regular odds, opens no pack, and can never win the
+    # re-pull championship bonus). The response is the LIVE card; a
+    # retained/manual selection stays selected.
     card = await db.regenerate_card_stats(
         DB_PATH, GUILD_ID, pid, stats, vault_source="regen",
         vault_pack_tier=None)
@@ -7926,12 +7991,14 @@ async def regenerate_player_card(discord_id: str,
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "card_not_found"},
         )
+    await _trigger_pull_art_generation(pid)
+    card = await db.get_player_card(DB_PATH, GUILD_ID, pid) or card
     # Record the regeneration (one row per regen, with what it
     # cost — 0 for the free one). No season cap any more, so this
     # cannot fail on a duplicate.
     await db.record_card_regeneration(DB_PATH, GUILD_ID, pid,
                                       cost_charged=cost)
-    # Charge only on success: the 503 path above raises before any
+    # Charge only on success: a repair 503 raises before any
     # rewrite, so a failed regen never costs credits or records a
     # regeneration. A 0-credit row is still recorded — the cost stays
     # visible in Wallet history and the path stays testable.
@@ -7971,9 +8038,11 @@ async def repull_my_card(user: CurrentUser,
                          body: CardRepullRequest | None = None) -> dict:
     """Re-pull the caller's OWN card in place (same serial) — the
     player-facing re-roll (Cayden, 2026-12-10 10:19 MST). Each
-    re-pull refreshes the stats from Golf+, recomputes rarity from
-    current season points, and re-rolls the foil tier; the portrait
-    is untouched by the re-pull itself (see the foil bonus below).
+    re-pull recomputes base rarity from current season points,
+    re-rolls the foil tier and assigns artwork ONLY: complete
+    season stats are locked, never fetched, and can never 503 the
+    pull (Cayden, 2026-12-11); a partial/faulty snapshot is the one
+    repair exception. The base portrait is untouched.
     The old version is snapshotted into history first
     (reason 'card_repull'), like the Cayden-only regen.
 
@@ -7987,8 +8056,8 @@ async def repull_my_card(user: CurrentUser,
     a successful re-pull and is recorded in wallet_ledger (type
     'card_repull'; a 0-credit row is still recorded). Insufficient
     balance on a paid re-pull returns 402 insufficient_credits
-    and consumes nothing; the 503 path charges nothing and consumes
-    no grant. 404 when the player has no gate profile or no card
+    and consumes nothing; a partial-repair 503 charges/consumes
+    nothing. 404 when the player has no gate profile or no card
     (a re-pull never mints).
 
     Pack tier (Cayden, 2026-12-10 23:01 + 23:04 MST): the re-pull
@@ -8012,16 +8081,15 @@ async def repull_my_card(user: CurrentUser,
     Unknown tiers 422. The response carries the EFFECTIVE tier actually opened
     (`pack_tier`), which is what the pack animation must show.
 
-    Foil portrait bonus (Cayden, 2026-12-10 10:19 MST): when the
-    re-pull lands a foil (new foil_tier >= 1), an additional 1-in-5
-    chance the portrait regenerates with the avatar on a green at
-    a championship venue, crowds cheering in the grandstands
-    (scene randomized). The bonus is scheduled in the background
-    and the response does NOT wait for it — the app's existing
-    pending-portrait polling picks it up. A bonus regeneration
-    does not consume the player's portrait budget and is not gated
-    by the portrait eligibility rules; placed portraits skip it,
-    and a player with nothing to generate from skips silently.
+    Assigned artwork (118 combinations): a foil re-pull has the
+    1-in-5 championship bonus (venue assigned and stored at the
+    pull, overriding everything); otherwise T3/T4 is assigned one
+    full-art scene and T0/T1/T2 is normal. Pull art is scheduled in
+    the background and the response does NOT wait for it. Pull art
+    consumes no portrait budget/8-month clock and is not
+    history-gated; placed or Golf+-blocked likenesses and
+    nothing-to-generate-from skip generation without losing the
+    combination.
 
     INTERPRETATION (flagged for Cayden — the one ambiguity):
     "1 free re-roll per tournament" is read as one free re-roll
@@ -8085,35 +8153,29 @@ async def repull_my_card(user: CurrentUser,
                                    f"re-pull this card ({cost} "
                                    f"credits, balance {balance})."},
             )
-    payload = await fetch_golfplus_pro_stats(profile["golf_user_id"])
-    stats = (cards.parse_pro_stats(payload)
-             if payload is not None else None)
-    if stats is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"code": "golfplus_unavailable",
-                    "message": "Golf+ stats are unreachable right now "
-                               "— try again later."},
-        )
+    stats = await _stats_for_card_reroll(existing, profile)
     # History first (Cayden, 2026-12-10): the version BEFORE the
     # change is saved as its own copy, so the old card survives for
     # collections. Snapshot before the rewrite, never after.
     await db.snapshot_card_version(DB_PATH, GUILD_ID, pid, "card_repull")
-    # Vault: a foil re-pull auto-copies in under the EFFECTIVE pack
-    # tier actually opened. The reveal below is the newly pulled
-    # LIVE card even when a Vault card is selected for the profile;
-    # the selection itself is preserved.
+    # The 1-in-5 bonus and its venue are rolled at pull time; the
+    # DB applies them only if the pull lands a foil and stores the
+    # assignment with the state (generation status never decides
+    # whether the combination was obtained).
+    bonus_scene = (cards.pick_championship_scene()
+                   if cards.roll_foil_portrait_bonus() else None)
     card = await db.regenerate_card_stats(
         DB_PATH, GUILD_ID, pid, stats,
         pack_multiplier=effective_tier["odds_multiplier"],
-        vault_source="repull", vault_pack_tier=effective_tier["id"])
+        vault_source="repull", vault_pack_tier=effective_tier["id"],
+        championship_scene=bonus_scene)
     if card is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "card_not_found"},
         )
-    # The grant is consumed only on a successful re-pull: the 503
-    # path above raises before any rewrite, so a failed re-pull
+    # The grant is consumed only on a successful re-pull: a repair
+    # 503 raises before any rewrite, so a failed re-pull
     # never costs a grant.
     if free:
         await db.consume_free_repull_grant(DB_PATH, GUILD_ID, pid)
@@ -8123,16 +8185,12 @@ async def repull_my_card(user: CurrentUser,
     await db.add_wallet_entry(
         DB_PATH, pid, -cost, "card_repull",
         description=f"Card re-pull — {card['serial']}")
-    # Foil portrait bonus: a foil pull gets a 1-in-5 shot at a
-    # bonus portrait regeneration at a championship venue. The
-    # response never waits on generation — it returns now and the
-    # app's pending-portrait polling picks the portrait up.
+    # Exact assigned pull art (championship or T3/T4 full art),
+    # in the background; normal states schedule nothing.
     foil_tier = int(card.get("foil_tier") or 0)
-    portrait_bonus = False
-    if foil_tier >= 1 and cards.roll_foil_portrait_bonus():
-        scene = cards.pick_championship_scene()
-        portrait_bonus = await _trigger_bonus_portrait_generation(
-            pid, scene)
+    scheduled = await _trigger_pull_art_generation(pid)
+    portrait_bonus = bool(
+        scheduled and card.get("artwork_kind") == "championship")
     # Re-read so the card JSON reflects a bonus generation that
     # just went pending (and the free re-pulls left after this
     # one, for the dialog's next cost).
@@ -8226,15 +8284,15 @@ async def _run_portrait_batch(discord_ids: list[str]) -> None:
     global _portrait_batch_running
     try:
         for did in discord_ids:
-            if did in _portrait_generation_inflight:
+            if f"{did}:base" in _portrait_generation_inflight:
                 continue
-            _portrait_generation_inflight.add(did)
+            _portrait_generation_inflight.add(f"{did}:base")
             try:
                 await _generate_portrait_for_player(GUILD_ID, did)
             except Exception:
                 pass  # worker records failures; never crash the batch
             finally:
-                _portrait_generation_inflight.discard(did)
+                _portrait_generation_inflight.discard(f"{did}:base")
     finally:
         _portrait_batch_running = False
 
@@ -8283,7 +8341,7 @@ async def process_portrait_queue(user: CrewUser) -> dict:
                         "next_eligible_at": None})
     for q in queue:
         did = q["discord_id"]
-        if did in _portrait_generation_inflight:
+        if f"{did}:base" in _portrait_generation_inflight:
             continue
         elig = await db.portrait_eligibility(DB_PATH, GUILD_ID, did)
         if not elig["allowed"]:
@@ -8485,6 +8543,10 @@ async def upload_my_card_photo(user: CurrentUser,
         await db.mark_portrait_pending(DB_PATH, GUILD_ID,
                                        user["discord_id"])
         _schedule_portrait_generation(user["discord_id"])
+        # A fresh likeness may complete a missing/failed assigned
+        # graphic; a ready frozen one is never touched.
+        await _trigger_pull_art_generation(
+            user["discord_id"], retry_failed=True)
     return {"stored": True, "has_card_photo": True,
             "content_type": content_type, "bytes": len(data),
             "placed": placed,
@@ -8573,6 +8635,10 @@ async def use_my_golfplus_avatar(user: CurrentUser) -> dict:
         await db.mark_portrait_pending(DB_PATH, GUILD_ID,
                                        user["discord_id"])
         _schedule_portrait_generation(user["discord_id"])
+        # A fresh likeness may complete a missing/failed assigned
+        # graphic; a ready frozen one is never touched.
+        await _trigger_pull_art_generation(
+            user["discord_id"], retry_failed=True)
     return {"stored": True, "has_card_photo": True,
             "avatar_source": "golfplus",
             "content_type": content_type, "bytes": len(data),
@@ -8913,13 +8979,15 @@ async def _backfill_portrait_archive() -> int:
 
 async def _mark_generation_failed(guild_id, did, state, special_kind,
                                   scene, reason,
-                                  count_attempt=True) -> None:
+                                  count_attempt=True,
+                                  origin=None) -> None:
     """Failure lands on the row that was generating: a special's own
     state row (never a base strike) or the base portrait."""
     if special_kind is not None:
         await db.mark_special_portrait_failed(
             DB_PATH, guild_id, did, state["card_season"],
-            state["state_version"], special_kind, reason, scene)
+            state["state_version"], special_kind, reason, scene,
+            origin=origin)
     else:
         await db.mark_portrait_failed(
             DB_PATH, guild_id, did, reason,
@@ -8937,20 +9005,21 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
     file, from the card's stored random features (HASKE23,
     2026-12-09 -- un-placed, remade with the fixed prompt).
 
-    ``bonus`` is the foil portrait bonus (Cayden, 2026-12-10): a
-    1-in-5 extra on a foil re-pull. A bonus generation bypasses
-    the portrait eligibility rules entirely (3-week grace / 3
-    regens / 8-month cooldown / needs-new-photo / Golf+ block do
-    not apply), runs even when a portrait is already ready, ignores
-    banked failure strikes, records failures without counting a
-    strike, and saves WITHOUT a portrait_generations history row --
-    so it never consumes the player's portrait budget and never
-    moves the 8-month clock. ``championship_scene`` names the
-    venue for the bonus prompt (avatar on the green, crowds in the
-    grandstands); it is only meaningful with bonus=True. A bonus
-    for a placed-portrait player is still skipped (placed portraits
-    never generate), and a bonus with no likeness and no stored
-    features to generate from is skipped silently.
+    ``bonus`` is pull-triggered exact artwork (the 1-in-5
+    championship bonus or assigned T3/T4 full art): it bypasses the
+    history gate (grace / regens / 8-month cooldown), ignores banked
+    strikes, records no strike and no portrait_generations row, so
+    it consumes no budget and moves no clock. It still respects a
+    placed portrait, a crew-blocked Golf+ likeness, a missing key
+    (failed special, combination kept) and nothing to generate
+    from; with no likeness it uses the stored features, exactly as
+    the championship bonus always has. A NORMAL photo/Golf+
+    generation is the base headshot only and never creates or
+    reclassifies a pull combination; callers may separately complete
+    a missing/failed assigned graphic, never a ready frozen one.
+    Crew force remakes the current exact assigned special when there
+    is one (same kind/scene), else the base -- a legacy unknown
+    T3/T4 crew graphic records no scene and earns no combination.
 
     Returns a short outcome ('ready' | 'failed' | 'failed_no_key' |
     'skipped_placed' | 'skipped_locked' | 'no_likeness' | 'no_card' |
@@ -8975,19 +9044,34 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
     card = await db.get_player_card(DB_PATH, guild_id, did)
     if card is None:
         return "no_card"
-    # Pull-specific art (Cayden, 2026-12-11): a championship bonus
-    # or T3/T4 full art belongs to the state captured when it was
-    # earned/started, stored separately from the base headshot. If
-    # a later re-pull changes the state mid-generation, the finished
-    # special updates only its own state's Vault entry -- the live
-    # card (new state) never shows it. Normal T0/T1/T2 generation is
-    # the base.
+    # Pull-specific art belongs to the state captured when it was
+    # obtained, stored separately from the base. A later re-pull
+    # mid-generation cannot redirect it: the finished special
+    # updates only its own state's Vault entry.
     state = captured_state or {
         "card_season": card["card_season"],
         "state_version": int(card.get("state_version") or 1),
-        "foil_tier": int(card.get("foil_tier") or 0)}
-    special_kind = ("championship" if bonus else
-                    "full_art" if state["foil_tier"] >= 3 else None)
+        "foil_tier": int(card.get("foil_tier") or 0),
+        "artwork_kind": card.get("artwork_kind"),
+        "artwork_scene": card.get("artwork_scene")}
+    assigned = state.get("artwork_kind")
+    scene = state.get("artwork_scene")
+    if bonus and championship_scene is not None:
+        special_kind, scene = "championship", championship_scene
+    elif bonus or (force and assigned in ("full_art", "championship")
+                   and scene):
+        special_kind = assigned if assigned in (
+            "full_art", "championship") else None
+    elif (force and state["foil_tier"] >= 3
+          and assigned in (None, "full_art") and not scene):
+        special_kind, scene = "full_art", None  # legacy, unrecorded
+    else:
+        special_kind, scene = None, None  # normal base headshot
+    if bonus and special_kind is None:
+        return "no_pull_art"
+    special_origin = (
+        "pull_bonus" if bonus and special_kind == "championship"
+        else "pull_full_art" if bonus else "normal")
     if photo is None and not force and not bonus:
         # Only a crew regenerate (force=True) may generate from
         # the card's stored features alone (HASKE23, 2026-12-09 --
@@ -9012,12 +9096,13 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
                     and photo.get("uploaded_at")
                     and portrait["updated_at"] >= photo["uploaded_at"]):
                 return "already_ready"
-    # The eligibility rules (grace window, 8-month cooldown, block)
-    # are checked here too, so a stale scheduled task can never
-    # generate a portrait the rules forbid — crew cannot bypass the
-    # lock, not even with force=True. The foil portrait bonus is
-    # the ONE exception (Cayden, 2026-12-10): a bonus is not gated
-    # by the portrait rules at all, so it skips this check.
+    # Crew cannot bypass the normal lock, not even with force=True.
+    # Pull art bypasses the history gate only: a crew-blocked Golf+
+    # likeness never generates in any mode.
+    if (photo is not None and (photo.get("source") or "") == "golfplus"
+            and await db.is_golfplus_portrait_blocked(
+                DB_PATH, guild_id, did)):
+        return "skipped_locked"
     if not bonus:
         elig = await db.portrait_eligibility(DB_PATH, guild_id, did)
         if not elig["allowed"]:
@@ -9032,17 +9117,18 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
         features, photo is not None,
         likeness_kind=(photo.get("source") or "upload")
         if photo is not None else "photo",
-        # Only Tier 3+ is full art (Cayden, 2026-12-11): the prompt asks for a full-body
-        # image on a course scene (Cayden, 2026-12-10 14:41 MST).
-        foil_tier=state["foil_tier"],
-        # Foil portrait bonus (Cayden, 2026-12-10): the avatar on
-        # the green at a championship venue, crowds cheering in
-        # the grandstands — overrides the Tier 3+ course scene.
-        championship_scene=championship_scene)
+        # A base generation is always the headshot, whatever tier
+        # the live state wears; a special uses its exact tier and
+        # ASSIGNED scene (never a prompt-time re-roll).
+        foil_tier=state["foil_tier"] if special_kind else 0,
+        championship_scene=scene if special_kind == "championship"
+        else None,
+        full_art_scene=scene if special_kind == "full_art" else None)
     if special_kind is not None:
         await db.mark_special_portrait_pending(
             DB_PATH, guild_id, did, state["card_season"],
-            state["state_version"], special_kind, championship_scene)
+            state["state_version"], special_kind, scene,
+            origin=special_origin)
     else:
         await db.mark_portrait_pending(DB_PATH, guild_id, did)
     api_key = os.environ.get("OPENAI_API_KEY") or ""
@@ -9051,8 +9137,9 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
         # record the failure WITHOUT counting a strike, so the player
         # is never forced to re-upload because the server had no key.
         await _mark_generation_failed(
-            guild_id, did, state, special_kind, championship_scene,
-            "openai_api_key_missing", count_attempt=False)
+            guild_id, did, state, special_kind, scene,
+            "openai_api_key_missing", count_attempt=False,
+            origin=special_origin)
         return "failed_no_key"
     # Strikes already banked against this likeness (0 on a fresh one)
     # leave fewer tries in this call: 3 consecutive failures total,
@@ -9081,7 +9168,7 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
                 await db.save_special_portrait(
                     DB_PATH, guild_id, did, state["card_season"],
                     state["state_version"], special_kind, image, mime,
-                    championship_scene)
+                    scene, origin=special_origin)
                 gen_id = 0
             else:
                 gen_id = await db.save_generated_portrait(
@@ -9103,23 +9190,25 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
         except PortraitGenerationError as e:
             await _mark_generation_failed(
                 guild_id, did, state, special_kind,
-                championship_scene, str(e)[:200],
+                scene, str(e)[:200],
                 # A failed bonus never counts a strike (Cayden,
                 # 2026-12-10): it must never push the player into
                 # needs-new-photo — the bonus is free, its failure
                 # costs the player nothing.
-                count_attempt=not bonus)
+                count_attempt=not bonus,
+                origin=special_origin)
         except Exception as e:  # never let a worker crash the loop
             await _mark_generation_failed(
                 guild_id, did, state, special_kind,
-                championship_scene, type(e).__name__,
-                count_attempt=not bonus)
+                scene, type(e).__name__,
+                count_attempt=not bonus, origin=special_origin)
             break
     return "failed"
 
 
-# In-flight generations, by Discord id — one generation per likeness
-# change: a second trigger while one is running is a no-op.
+# In-flight generations: one base per player plus one per exact
+# pull state, so a new likeness can make the base and complete its
+# assigned art without either duplicating the other.
 _portrait_generation_inflight: set[str] = set()
 
 
@@ -9137,6 +9226,9 @@ def _schedule_portrait_generation(discord_id: str, *,
     carry the foil portrait bonus (Cayden, 2026-12-10) through to
     the worker."""
     did = str(discord_id)
+    key = (f"{did}:pull:{captured_state.get('card_season')}:"
+           f"{captured_state.get('state_version')}"
+           if bonus and captured_state else f"{did}:base")
 
     async def _run():
         try:
@@ -9147,26 +9239,79 @@ def _schedule_portrait_generation(discord_id: str, *,
         except Exception:
             pass  # the worker records failures; never crash the loop
         finally:
-            _portrait_generation_inflight.discard(did)
+            _portrait_generation_inflight.discard(key)
 
-    if did in _portrait_generation_inflight:
+    if key in _portrait_generation_inflight:
         return False
-    _portrait_generation_inflight.add(did)
+    _portrait_generation_inflight.add(key)
     asyncio.create_task(_run())
     return True
 
 
-async def _trigger_portrait_generation(discord_id: str) -> bool:
-    """Schedule generation when the player has a likeness on file
-    (defensive trigger for the mint paths — normally a likeness only
-    exists after an upload, which already scheduled one). Skips
-    silently when the portrait rules forbid a generation (mint /
-    refresh must never fail because of portrait logic). Photo and
-    Golf+ likenesses BOTH auto-run (Cayden, 2026-12-10 — auto queue
-    and run, no crew review step: any likeness generates in the
-    background as soon as it lands).
-    """
+async def _trigger_pull_art_generation(
+        discord_id: str, *, retry_failed: bool = False) -> bool:
+    """Start the current state's EXACT assigned pull art if it has
+    never been attempted (or, with ``retry_failed``, failed).
+
+    Championship and T3/T4 full art only; normal/unknown states,
+    ready or pending graphics, placed portraits, a blocked Golf+
+    likeness, and no likeness + no stored features schedule nothing
+    -- the combination stays held with its fallback either way. A
+    ready frozen graphic is never overwritten by a later likeness.
+    Marked pending synchronously so polling sees it at once; the
+    in-flight guard is per exact state, so retries/races cannot
+    duplicate an OpenAI call for that state in this process."""
     did = str(discord_id)
+    if cards.avatar_asset_path(did) is not None:
+        return False
+    card = await db.get_player_card(DB_PATH, GUILD_ID, did)
+    if (card is None or not card.get("combination_key")
+            or card.get("artwork_kind")
+            not in ("full_art", "championship")):
+        return False
+    special = await db.get_special_portrait(
+        DB_PATH, GUILD_ID, did, card["card_season"],
+        int(card.get("state_version") or 1))
+    if special is not None and not (
+            retry_failed and special.get("status") == "failed"):
+        return False
+    photo = await db.get_card_photo(DB_PATH, GUILD_ID, did)
+    if photo is None and not (card.get("avatar_features") or {}):
+        return False
+    if (photo is not None and (photo.get("source") or "") == "golfplus"
+            and await db.is_golfplus_portrait_blocked(
+                DB_PATH, GUILD_ID, did)):
+        return False
+    state = {"card_season": card["card_season"],
+             "state_version": int(card.get("state_version") or 1),
+             "foil_tier": int(card.get("foil_tier") or 0),
+             "artwork_kind": card["artwork_kind"],
+             "artwork_scene": card["artwork_scene"]}
+    await db.mark_special_portrait_pending(
+        DB_PATH, GUILD_ID, did, state["card_season"],
+        state["state_version"], state["artwork_kind"],
+        state["artwork_scene"],
+        origin=("pull_bonus" if state["artwork_kind"] == "championship"
+                else "pull_full_art"))
+    return _schedule_portrait_generation(
+        did, bonus=True,
+        championship_scene=(state["artwork_scene"]
+                            if state["artwork_kind"] == "championship"
+                            else None),
+        captured_state=state)
+
+
+async def _trigger_portrait_generation(
+        discord_id: str, *, retry_pull_failed: bool = False) -> bool:
+    """Schedule the normal base generation when a likeness is on
+    file and eligible, and separately complete missing assigned
+    pull art. The base never creates/reclassifies a combination;
+    pull art is history-gate-free, so it is attempted even when the
+    base is locked or there is no likeness (stored features).
+    Returns whether the BASE was scheduled (existing callers)."""
+    did = str(discord_id)
+    await _trigger_pull_art_generation(
+        did, retry_failed=retry_pull_failed)
     elig = await db.portrait_eligibility(DB_PATH, GUILD_ID, did)
     if not elig["allowed"]:
         return False
@@ -9174,44 +9319,6 @@ async def _trigger_portrait_generation(discord_id: str) -> bool:
     if photo is None:
         return False
     return _schedule_portrait_generation(did)
-
-
-async def _trigger_bonus_portrait_generation(
-        discord_id: str, championship_scene: str) -> bool:
-    """Schedule a foil portrait bonus generation (Cayden,
-    2026-12-10): the 1-in-5 extra on a foil re-pull — the avatar on
-    a green at a championship venue, crowds cheering in the
-    grandstands.
-
-    A BONUS regeneration: it does not consume the player's portrait
-    budget and is not gated by the portrait eligibility rules (the
-    worker runs it with bonus=True). Placed portraits never
-    generate, so a placed player skips the bonus. A player with no
-    likeness on file and no stored features to generate from skips
-    silently — never fails the re-pull. The row is marked 'pending'
-    HERE (synchronously, like the photo upload) so the card JSON
-    reads 'pending' from the moment the re-pull lands and the app's
-    existing pending-portrait polling picks the finished portrait
-    up. Returns True when a bonus generation was scheduled."""
-    did = str(discord_id)
-    if cards.avatar_asset_path(did) is not None:
-        return False
-    photo = await db.get_card_photo(DB_PATH, GUILD_ID, did)
-    card = await db.get_player_card(DB_PATH, GUILD_ID, did)
-    if card is None:
-        return False
-    if photo is None and not (card.get("avatar_features") or {}):
-        return False
-    state = {"card_season": card["card_season"],
-             "state_version": int(card.get("state_version") or 1),
-             "foil_tier": int(card.get("foil_tier") or 0)}
-    await db.mark_special_portrait_pending(
-        DB_PATH, GUILD_ID, did, state["card_season"],
-        state["state_version"], "championship", championship_scene)
-    return _schedule_portrait_generation(
-        did, bonus=True, championship_scene=championship_scene,
-        captured_state=state)
-
 
 def _portrait_lock_message(reason: str | None,
                            next_eligible_at: str | None) -> str:
@@ -9370,13 +9477,24 @@ async def regenerate_player_card_portrait(discord_id: str,
                         reason, elig["next_eligible_at"])},
         )
     _card = await db.get_player_card(DB_PATH, GUILD_ID, discord_id)
-    if _card is None or int(_card.get("foil_tier") or 0) < 3:
-        await db.mark_portrait_pending(DB_PATH, GUILD_ID, discord_id)
-    else:
-        # T3/T4 crew remake is that state's full art; base preserved.
+    if (_card is not None and _card.get("artwork_kind")
+            in ("full_art", "championship")
+            and _card.get("artwork_scene")):
+        # Crew remake of the EXACT assigned graphic; same combo.
         await db.mark_special_portrait_pending(
             DB_PATH, GUILD_ID, discord_id, _card["card_season"],
-            int(_card.get("state_version") or 1), "full_art")
+            int(_card.get("state_version") or 1),
+            _card["artwork_kind"], _card["artwork_scene"],
+            origin="normal")
+    elif (_card is not None and int(_card.get("foil_tier") or 0) >= 3
+            and _card.get("artwork_kind") in (None, "full_art")
+            and not _card.get("artwork_scene")):
+        await db.mark_special_portrait_pending(
+            DB_PATH, GUILD_ID, discord_id, _card["card_season"],
+            int(_card.get("state_version") or 1), "full_art",
+            origin="normal")
+    else:
+        await db.mark_portrait_pending(DB_PATH, GUILD_ID, discord_id)
     _schedule_portrait_generation(discord_id, force=True)
     return {"scheduled": True, "discord_id": str(discord_id),
             "portrait_status": "pending"}

@@ -1,6 +1,6 @@
 // Player card re-pull (Cayden, 2026-12-10 10:19 / 10:39 MST): a
-// player re-pulls their OWN card — fresh Golf+ stats, rarity
-// recompute, foil re-roll, same serial, old version saved to
+// player re-pulls their OWN card — results rarity, foil and
+// pull artwork, locked season stats, same serial, old version saved to
 // history. 1 free re-roll per tournament, no stacking. The button
 // lives on Profile and, when viewing your own card, on the
 // player-profile screen; everyone sees it (not Cayden-only like
@@ -21,6 +21,7 @@ import 'dart:typed_data';
 import 'package:alpenglow_vgc/models/models.dart';
 import 'package:alpenglow_vgc/screens/player_profile_screen.dart';
 import 'package:alpenglow_vgc/services/api_client.dart';
+import 'package:alpenglow_vgc/widgets/repull_card_dialog.dart';
 import 'package:alpenglow_vgc/widgets/trading_card.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -236,6 +237,19 @@ void main() {
           find.textContaining(
               'Nothing is used or charged before you slice'),
           findsOneWidget);
+      expect(find.textContaining('complete stats stay locked'),
+          findsOneWidget);
+      expect(find.textContaining('118 combinations'), findsOneWidget);
+      expect(find.textContaining('first copy of a combination'),
+          findsOneWidget);
+      expect(find.textContaining('Repeats are not added automatically'),
+          findsOneWidget);
+      expect(find.textContaining('unlimited extras'), findsOneWidget);
+      expect(find.textContaining('1-in-5 chance of championship'),
+          findsOneWidget);
+      expect(find.textContaining('assigned full-art scene'),
+          findsOneWidget);
+      expect(find.textContaining('fresh Golf+ stats'), findsNothing);
       expect(api.repullCalls, 0);
 
       await tester.tap(find.widgetWithText(
@@ -469,6 +483,39 @@ void main() {
       expect(api.repullCalls, 1);
       expect(find.textContaining('Bonus portrait generating'),
           findsOneWidget);
+    });
+
+    testWidgets('shared Cayden regen dialog locks stats, own and player',
+        (tester) async {
+      for (final own in [true, false]) {
+        await tester.pumpWidget(MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: FilledButton(
+                onPressed: () => showRegenerateCardDialog(context,
+                    ownCard: own, cost: 250),
+                child: const Text('Open regen'),
+              ),
+            ),
+          ),
+        ));
+        await tester.tap(find.text('Open regen'));
+        await tester.pump();
+        expect(
+            find.text(own ? 'Regenerate your card?' : 'Regenerate this card?'),
+            findsOneWidget);
+        expect(find.textContaining('Cayden-only'), findsOneWidget);
+        expect(find.textContaining('foil and pull artwork only'),
+            findsOneWidget);
+        expect(find.textContaining('complete stats stay locked'),
+            findsOneWidget);
+        expect(find.textContaining('mint snapshot'), findsOneWidget);
+        expect(find.textContaining('saved to history'), findsOneWidget);
+        expect(find.textContaining('250 credits each'), findsOneWidget);
+        expect(find.textContaining('fresh Golf+ stats'), findsNothing);
+        await tester.tap(find.text('Cancel'));
+        await tester.pump(const Duration(milliseconds: 300));
+      }
     });
   });
 }

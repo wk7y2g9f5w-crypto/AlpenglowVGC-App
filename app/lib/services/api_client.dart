@@ -810,8 +810,8 @@ class ApiClient {
   /// Crew: refresh one member's card in place (POST
   /// /api/players/{discordId}/card/refresh) — the crew-side twin of
   /// the member's own Refresh card (Cayden, 2026-12-10): fills a
-  /// partial stats snapshot, recomputes rarity, and starts a pending
-  /// portrait generation when eligible. Throws ApiException with
+  /// partial/faulty stats snapshot and starts a pending portrait
+  /// generation when eligible; complete season stats stay locked. Throws ApiException with
   /// code "card_not_found" when the member has no card yet.
   Future<TradingCard> refreshTradingCard(String discordId) async {
     final body = await _post('/api/players/$discordId/card/refresh');
@@ -823,12 +823,11 @@ class ApiClient {
     return TradingCard.fromJson(card);
   }
 
-  /// Cayden only: fully regenerate one member's card in place
-  /// (POST /api/players/{discordId}/card/regenerate) — re-pulls
-  /// full Golf+ stats and recomputes rarity, same serial, once per
-  /// card season (Cayden, 2026-12-10). The server returns 403 for
-  /// anyone but Cayden and 429 once the season's regeneration is
-  /// used; the portrait is untouched. Throws ApiException with code
+  /// Cayden only: regenerate one member's card in place
+  /// (POST /api/players/{discordId}/card/regenerate) — rarity, foil
+  /// and pull artwork only, same serial; complete stats stay locked
+  /// to the season mint snapshot. The server returns 403 for anyone
+  /// but Cayden. Throws ApiException with code
   /// "card_not_found" when the member has no card yet.
   Future<TradingCard> regenerateTradingCard(String discordId) async {
     final body = await _post('/api/players/$discordId/card/regenerate');
@@ -842,12 +841,13 @@ class ApiClient {
 
   /// Re-pull the caller's OWN card in place (POST
   /// /api/players/me/card/repull, Cayden 2026-12-10 10:19 MST):
-  /// fresh Golf+ stats, rarity recompute, foil re-roll, same
-  /// serial — the old version is saved to history first. 1 free
+  /// results rarity, foil and pull artwork, locked season stats,
+  /// same serial — the old version is saved to history first. 1 free
   /// re-roll per tournament the player is registered in, no
   /// stacking; extra re-pulls cost the server-driven price (0 for
-  /// now). A foil pull gets a 1-in-5 shot at a bonus portrait
-  /// regeneration at a championship venue (scheduled in the
+  /// now). A foil re-pull has a 1-in-5 chance of championship
+  /// artwork; otherwise Tier 3/4 gets an assigned full-art scene
+  /// (generation scheduled in the
   /// background — the response never waits for it). [packTier] is
   /// the pack to open the re-pull from (Cayden, 2026-12-10 23:01
   /// MST; multipliers Cayden, 2026-12-11) — Bunker 1x, Rough
@@ -1020,10 +1020,9 @@ class ApiClient {
   }
 
   /// The caller's Card Vault (GET /api/players/me/card/vault):
-  /// frozen entries newest first, the selected entry (if any), and
-  /// the live current card underneath any selection. Foil cards are
-  /// vaulted automatically by the server; non-foil cards only when
-  /// the player saves one manually.
+  /// first copies of the season's 118 combinations, unlimited
+  /// manual extras, collection progress, the selected entry, and
+  /// the live current card. Repeats are never auto-duplicated.
   Future<CardVaultData> getCardVault() async {
     final body = await _get('/api/players/me/card/vault');
     if (body is! Map<String, dynamic>) {
@@ -1033,9 +1032,9 @@ class ApiClient {
   }
 
   /// Manually save the live current card to the Vault (POST
-  /// /api/players/me/card/vault/save-current). Idempotent for an
-  /// unchanged card: `created` is false when it was already vaulted
-  /// (including an automatic foil save).
+  /// /api/players/me/card/vault/save-current). Manual extras are
+  /// unlimited, including a repeat combination; created is false
+  /// only when this exact card already had an entry.
   Future<CardVaultSaveResult> saveCurrentCardToVault() async {
     final body = await _post('/api/players/me/card/vault/save-current');
     if (body is! Map<String, dynamic> || body['entry'] is! Map) {

@@ -61,14 +61,21 @@ class PortraitsApiTestCase(ApiTestCase):
         # No real key anywhere near these tests (this VM has none).
         self._orig_key = os.environ.pop("OPENAI_API_KEY", None)
         self.addCleanup(self._restore_key)
+        # Base-portrait tests must not randomly mint Tier 3/4 pull
+        # art, whose pending special correctly drives polling status.
+        foil_patcher = mock.patch.object(
+            cards, "roll_foil_tier", lambda *args, **kwargs: 0)
+        foil_patcher.start()
+        self.addCleanup(foil_patcher.stop)
         # By default the background scheduler is captured, not run:
         # tests assert scheduling happened, then drive the worker
         # directly so nothing depends on event-loop timing.
         self.scheduled = []
         self._orig_schedule = main._schedule_portrait_generation
 
-        def fake_schedule(discord_id, *, force=False):
-            self.scheduled.append((str(discord_id), force))
+        def fake_schedule(discord_id, *, force=False, **kw):
+            if not kw.get("bonus"):  # pull art has its own tests
+                self.scheduled.append((str(discord_id), force))
             return True
 
         main._schedule_portrait_generation = fake_schedule

@@ -1,6 +1,6 @@
 // Cayden-only "Regenerate card" button (Cayden, 2026-12-10): a
-// minted card is LOCKED, so the one full stats + rarity
-// regeneration per card season belongs to Cayden alone. On the
+// complete season stats are LOCKED; rarity / foil / artwork
+// regeneration belongs to Cayden alone. On the
 // player-profile screen only he sees the button; everyone else —
 // crew included — never does. Tapping it asks for confirmation
 // first (it rewrites the card), then regenerates and reloads.
@@ -109,6 +109,9 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       // Confirmation dialog first — nothing regenerates yet.
       expect(find.text('Regenerate this card?'), findsOneWidget);
+      expect(find.textContaining('complete stats stay locked'),
+          findsWidgets);
+      expect(find.textContaining('fresh Golf+ stats'), findsNothing);
       expect(api.regenerateCalls, 0);
 
       await tester.tap(find.widgetWithText(

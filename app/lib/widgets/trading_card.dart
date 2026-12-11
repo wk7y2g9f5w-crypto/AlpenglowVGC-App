@@ -1480,23 +1480,38 @@ String _initials(String name) {
 /// retries. No prefetching: bytes land here only when a card
 /// actually displays them.
 class GeneratedPortraitCache {
+  /// A Vault can hold as many manual saves as the owner wants, so
+  /// the bytes cache is bounded: the most recently used portraits
+  /// stay (a grid scroll back up is still instant) and older ones
+  /// simply refetch if they come back on screen.
+  static const maxEntries = 48;
+
   static final Map<String, Uint8List> _bytes = {};
   static final Map<String, Future<Uint8List?>> _inFlight = {};
 
-  static Uint8List? bytesFor(String key) => _bytes[key];
+  static Uint8List? bytesFor(String key) {
+    final bytes = _bytes.remove(key);
+    if (bytes != null) _bytes[key] = bytes; // most recently used
+    return bytes;
+  }
 
   static Future<Uint8List?> fetch(
     String key,
     Future<Uint8List?> Function() load,
   ) {
-    final cached = _bytes[key];
+    final cached = bytesFor(key);
     if (cached != null) return Future.value(cached);
     final pending = _inFlight[key];
     if (pending != null) return pending;
     final future = load().then(
       (bytes) {
         _inFlight.remove(key);
-        if (bytes != null && bytes.isNotEmpty) _bytes[key] = bytes;
+        if (bytes != null && bytes.isNotEmpty) {
+          _bytes[key] = bytes;
+          while (_bytes.length > maxEntries) {
+            _bytes.remove(_bytes.keys.first);
+          }
+        }
         return bytes;
       },
       onError: (Object e) {

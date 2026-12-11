@@ -3,10 +3,10 @@ import 'package:flutter/material.dart';
 /// Confirmation for a player re-pulling their own trading card.
 ///
 /// Shared by Profile and the player's own public-profile view so the
-/// rules cannot drift between the two entry points. The copy reflects
-/// the rarity/foil blend (Cayden, 2026-12-10 23:49 MST): results set
-/// the base rarity, the foil tier lifts the displayed rarity by that
-/// many rungs, and Mythic is the cap.
+/// rules cannot drift between the two entry points. Results set the
+/// base rarity, foil lifts the displayed rarity up to Mythic, and
+/// the pull assigns artwork; complete season stats stay locked to
+/// the mint snapshot.
 Future<bool?> showRepullCardDialog(
   BuildContext context, {
   required int freeCount,
@@ -57,10 +57,11 @@ Future<bool?> showRepullCardDialog(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'This pulls fresh Golf+ stats, recalculates your base '
-              'rarity from your Alpenglow results, and re-rolls your '
-              'foil, replacing what the card shows now. Your old card '
-              'is saved to history.',
+              'This recalculates your base rarity from your Alpenglow '
+              'results, re-rolls your foil, and assigns the pull '
+              'artwork. Your complete stats stay locked to this '
+              'season\'s mint snapshot. Your old card is saved to '
+              'history.',
             ),
             const SizedBox(height: 12),
             const Text(
@@ -79,9 +80,18 @@ Future<bool?> showRepullCardDialog(
             const SizedBox(height: 12),
             const Text(
               'Nothing is used or charged before you slice the pack '
-              'open. If you land a foil, there\'s a 1-in-5 chance '
-              'your portrait regenerates as a full-body shot at a '
-              'championship venue.',
+              'open. A foil re-pull has a 1-in-5 chance of '
+              'championship artwork. Otherwise Tier 3 and Tier 4 get '
+              'an assigned full-art scene, and the other pulls use '
+              'normal artwork.',
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'There are 118 combinations to collect this season. '
+              'The first copy of a combination is saved to your Vault '
+              'automatically. Repeats are not added automatically, '
+              'but you can save unlimited extras yourself, including '
+              'the same combination.',
             ),
           ],
         ),
@@ -94,6 +104,42 @@ Future<bool?> showRepullCardDialog(
         FilledButton(
           onPressed: () => Navigator.of(context).pop(true),
           child: const Text('Re-pull card'),
+        ),
+      ],
+    ),
+  );
+}
+
+/// Confirmation for Cayden's own-card and player-profile regeneration
+/// entry points, shared so the season stats lock cannot drift.
+Future<bool?> showRegenerateCardDialog(
+  BuildContext context, {
+  required bool ownCard,
+  required int cost,
+}) {
+  final who = ownCard ? 'your' : 'the player\'s';
+  return showDialog<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: Text(ownCard ? 'Regenerate your card?' : 'Regenerate this card?'),
+      content: Text(
+          'This Cayden-only regeneration recalculates $who base '
+          'rarity from ${ownCard ? 'your' : 'their'} Alpenglow results '
+          'and re-rolls the foil and pull artwork only. '
+          '${ownCard ? 'Your' : 'Their'} complete stats stay locked to '
+          'this season\'s mint snapshot. The displayed rarity is the '
+          'base rarity plus the foil tier, up to Mythic. The old card '
+          'is saved to history. The first regeneration each season is '
+          'free; additional regenerations cost '
+          '${cost == 0 ? '0 credits for now' : '$cost credits each'}.'),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(true),
+          child: const Text('Regenerate card'),
         ),
       ],
     ),

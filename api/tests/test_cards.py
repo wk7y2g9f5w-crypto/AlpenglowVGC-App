@@ -706,8 +706,9 @@ class CardsApiTestCase(ApiTestCase):
         scheduled = []
         orig_schedule = main._schedule_portrait_generation
 
-        def fake_schedule(discord_id, *, force=False):
-            scheduled.append((str(discord_id), force))
+        def fake_schedule(discord_id, *, force=False, **kw):
+            if not kw.get("bonus"):
+                scheduled.append((str(discord_id), force))
             return True
 
         main._schedule_portrait_generation = fake_schedule
@@ -756,14 +757,14 @@ class CardsApiTestCase(ApiTestCase):
         self.addCleanup(setattr, main.cards, "CARD_REGEN_COST_CREDITS",
                         orig)
 
-    def test_owner_regen_rewrites_stats_and_rarity_same_serial(self):
+    def test_owner_regen_locks_stats_recomputes_rarity_same_serial(self):
         self._seed_profile()
         self._fake_stats(RANKS_PAYLOAD)
         card = self._mint("123").json()["card"]
         self.assertEqual(card["base_rarity"], "common")
         self.assertEqual(card["stats"]["strokes_gained"], 8.26)
-        # Golf+ stats move and a win lands after mint: the regen
-        # rewrites the frozen snapshot AND recomputes rarity.
+        # Golf+ stats move and a win lands: rarity recomputes, the
+        # complete season snapshot stays locked (never fetched).
         changed = {**RANKS_PAYLOAD, "strokesGained": 5.5,
                    "handicap": -2.0}
         self._fake_stats(changed)
@@ -776,9 +777,9 @@ class CardsApiTestCase(ApiTestCase):
         self.assertFalse(r.json()["created"])
         regenerated = r.json()["card"]
         self.assertEqual(regenerated["serial"], "GGA-S1-0001")
-        self.assertEqual(regenerated["stats"]["strokes_gained"], 5.5)
+        self.assertEqual(regenerated["stats"]["strokes_gained"], 8.26)
         self.assertEqual(
-            regenerated["stats"]["pro_handicap_display"], "+2")
+            regenerated["stats"]["pro_handicap_display"], "+4.687")
         self.assertEqual(regenerated["base_rarity"], "rare")
 
     def test_regen_non_owner_403_including_crew(self):
@@ -839,7 +840,9 @@ class CardsApiTestCase(ApiTestCase):
         before = run(db.get_generated_portrait(self.db_path, GUILD,
                                                "123"))
         self.assertEqual(before["status"], "ready")
-        r = self._regen("123")
+        with mock.patch.object(db.cards, "roll_foil_tier",
+                               return_value=0):
+            r = self._regen("123")
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["card"]["portrait_status"], "ready")
         after = run(db.get_generated_portrait(self.db_path, GUILD,
@@ -873,7 +876,7 @@ class CardsApiTestCase(ApiTestCase):
         r = self._regen("123")
         self.assertEqual(r.status_code, 200, r.text)
         live = r.json()["card"]
-        self.assertEqual(live["stats"]["strokes_gained"], 5.5)
+        self.assertEqual(live["stats"]["strokes_gained"], 8.26)
         self.assertEqual(live["base_rarity"], "rare")
         versions = run(db.list_card_versions(self.db_path, GUILD,
                                              "123"))
@@ -893,7 +896,7 @@ class CardsApiTestCase(ApiTestCase):
         versions = run(db.list_card_versions(self.db_path, GUILD,
                                              "123"))
         self.assertEqual(len(versions), 2)
-        self.assertEqual(versions[1]["stats"]["strokes_gained"], 5.5)
+        self.assertEqual(versions[1]["stats"]["strokes_gained"], 8.26)
         self.assertEqual(versions[1]["rarity"], "rare")
 
     def test_regen_redetermines_foil_tier(self):
@@ -1056,41 +1059,48 @@ class CardsApiTestCase(ApiTestCase):
             run(db.get_wallet_balance(self.db_path, self.CAYDEN)),
             800)
 
-    def test_regen_503_charges_nothing(self):
-        # The Golf+ 503 path charges nothing and consumes no
-        # regeneration — same as today, now with the ledger proving
-        # it.
-        self._seed_profile()
-        self._fake_stats(RANKS_PAYLOAD)
-        self._mint("123")
-        self._fake_stats(None)  # Golf+ unreachable at regen time.
-        r = self._regen("123")
-        self.assertEqual(r.status_code, 503, r.text)
-        self.assertEqual(r.json()["code"], "golfplus_unavailable")
-        entries = run(db.get_wallet_entries(self.db_path, self.CAYDEN))
-        self.assertEqual(
-            [e for e in entries if e["type"] == "card_regen"], [])
-        self.assertEqual(run(db.count_card_regenerations_this_season(
-            self.db_path, GUILD, "123")), 0)
 
-    def test_regen_golfplus_unreachable_503_and_not_consumed(self):
+    def test_regen_complete_no_fetch_partial_503_charges_nothing(self):
         self._seed_profile()
         self._fake_stats(RANKS_PAYLOAD)
         self._mint("123")
-        self._fake_stats(None)  # Golf+ unreachable at regen time.
+        calls = []
+        orig = main.fetch_golfplus_pro_stats
+        async def boom(user_id):
+            calls.append(user_id)
+            return None
+        main.fetch_golfplus_pro_stats = boom
+        self.addCleanup(setattr, main, "fetch_golfplus_pro_stats", orig)
+        r = self._regen("123")  # complete: no fetch, no 503
+        self.assertEqual((r.status_code, calls), (200, []), r.text)
+        # Partial repair unreachable: 503, nothing consumed/charged.
+        self._seed_profile(uid="456", username="Plain",
+                           golf_user_id=999998)
+        self._fake_stats(None); self._mint("456")
+        r = self._regen("456")
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(run(db.count_card_regenerations_this_season(
+            self.db_path, GUILD, "456")), 0)
+        self._fake_stats(RANKS_PAYLOAD)  # repair, then locks
+        r = self._regen("456")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse(r.json()["card"]["stats"]["partial"])
+
+
+    def test_regen_partial_unreachable_not_consumed(self):
+        self._seed_profile()
+        self._fake_stats(None)
+        self._mint("123")
         r = self._regen("123")
         self.assertEqual(r.status_code, 503, r.text)
-        self.assertEqual(r.json()["code"], "golfplus_unavailable")
-        # The failed attempt did not consume the season's regen.
         self.assertEqual(run(db.count_card_regenerations_this_season(
             self.db_path, GUILD, "123")), 0)
         self._fake_stats(RANKS_PAYLOAD)
-        r = self._regen("123")
-        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self._regen("123").status_code, 200)
 
     # -- re-pull (Cayden, 2026-12-10 10:19 / 10:39 MST) ------------
-    # A player re-pulls their OWN card from Profile: fresh Golf+
-    # stats, rarity recompute, foil re-roll, old version snapshotted
+    # A player re-pulls their OWN card: locked season stats, rarity
+    # recompute, foil/artwork re-roll, old version snapshotted
     # into history. 1 free re-roll per tournament, no stacking; extra
     # re-pulls cost CARD_REPULL_COST_CREDITS each (0 for now). A foil
     # pull gets a 1-in-5 shot at a bonus championship-venue portrait.
@@ -1203,8 +1213,7 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(card["repull_cost_credits"], 0)
         self.assertEqual(card["free_repulls_available"], 0)
         self._register("123", self.t_open)
-        # Golf+ stats move and a win lands after mint: the re-pull
-        # rewrites the frozen snapshot AND recomputes rarity.
+        # A win lands: rarity recomputes, complete stats stay locked.
         changed = {**RANKS_PAYLOAD, "strokesGained": 5.5,
                    "handicap": -2.0}
         self._fake_stats(changed)
@@ -1223,9 +1232,9 @@ class CardsApiTestCase(ApiTestCase):
         self.assertFalse(body["portrait_bonus"])
         repulled = body["card"]
         self.assertEqual(repulled["serial"], "GGA-S1-0001")
-        self.assertEqual(repulled["stats"]["strokes_gained"], 5.5)
+        self.assertEqual(repulled["stats"]["strokes_gained"], 8.26)
         self.assertEqual(
-            repulled["stats"]["pro_handicap_display"], "+2")
+            repulled["stats"]["pro_handicap_display"], "+4.687")
         self.assertEqual(repulled["base_rarity"], "rare")
         # Blend: Rare base + mocked Tier 1 foil shows as Epic.
         self.assertEqual(repulled["rarity"], "epic")
@@ -1350,30 +1359,34 @@ class CardsApiTestCase(ApiTestCase):
         card = run(db.get_player_card(self.db_path, GUILD, "123"))
         self.assertEqual(card["stats"]["strokes_gained"], 8.26)
 
-    def test_repull_503_consumes_nothing(self):
-        # Golf+ unreachable: 503 — the free grant is NOT consumed,
-        # no snapshot, no ledger row, the card untouched; a retry
-        # once Golf+ is back goes through as the free re-pull.
+
+    def test_repull_complete_no_fetch_partial_503_consumes_nothing(self):
         self._seed_profile()
         self._fake_stats(RANKS_PAYLOAD)
         self._mint("123")
         self._register("123", self.t_open)
-        self._fake_stats(None)  # Golf+ unreachable at re-pull time.
-        r = self._repull("123")
-        self.assertEqual(r.status_code, 503, r.text)
-        self.assertEqual(r.json()["code"], "golfplus_unavailable")
-        self.assertEqual(run(db.count_free_repulls_available(
-            self.db_path, GUILD, "123")), 1)
-        self.assertEqual(run(db.list_card_versions(
-            self.db_path, GUILD, "123")), [])
-        entries = run(db.get_wallet_entries(self.db_path, "123"))
-        self.assertEqual(
-            [e for e in entries if e["type"] == "card_repull"], [])
-        card = run(db.get_player_card(self.db_path, GUILD, "123"))
-        self.assertEqual(card["stats"]["strokes_gained"], 8.26)
-        self._fake_stats(RANKS_PAYLOAD)
+        calls = []
+        orig = main.fetch_golfplus_pro_stats
+        async def boom(user_id):
+            calls.append(user_id)
+            return None
+        main.fetch_golfplus_pro_stats = boom
+        self.addCleanup(setattr, main, "fetch_golfplus_pro_stats", orig)
         self._fake_bonus_roll(False)
         r = self._repull("123")
+        self.assertEqual((r.status_code, calls), (200, []), r.text)
+        self._seed_profile(uid="456", username="Plain",
+                           golf_user_id=999998)
+        self._fake_stats(None); self._mint("456")
+        self._register("456", self.t_open)
+        r = self._repull("456")
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(run(db.count_free_repulls_available(
+            self.db_path, GUILD, "456")), 1)
+        self.assertEqual(run(db.list_card_versions(
+            self.db_path, GUILD, "456")), [])
+        self._fake_stats(RANKS_PAYLOAD)
+        r = self._repull("456")
         self.assertEqual(r.status_code, 200, r.text)
         self.assertTrue(r.json()["free"])
 
@@ -1569,7 +1582,7 @@ class CardsApiTestCase(ApiTestCase):
     def test_repull_cayden_free_ace_is_real_and_consumes_grant(self):
         # Cayden-only exception (2026-12-11): authenticated by his
         # Discord ID server-side, a free grant can open Ace for real
-        # at 20.25x. It still refreshes stats, snapshots history,
+        # at 20.25x. Stats stay locked; it snapshots history,
         # consumes the grant, and records the 0-credit ledger row.
         self._seed_profile(uid=self.CAYDEN)
         self._fake_stats(RANKS_PAYLOAD)
@@ -1584,7 +1597,7 @@ class CardsApiTestCase(ApiTestCase):
         self.assertTrue(body["free"])
         self.assertEqual(body["cost_charged"], 0)
         self.assertEqual(body["pack_tier"], "ace")
-        self.assertEqual(body["card"]["stats"]["strokes_gained"], 5.5)
+        self.assertEqual(body["card"]["stats"]["strokes_gained"], 8.26)
         self.assertEqual(
             mock_roll.call_args.kwargs.get("pack_multiplier"), 20.25)
         self.assertEqual(body["card"]["free_repulls_available"], 0)
