@@ -59,6 +59,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// charged, no cap — 2026-12-10 13:15 MST).
   bool _cardRegenerating = false;
 
+  /// True while the player's own card re-pull is running (Cayden,
+  /// 2026-12-10 10:19 MST; 1 free re-roll per tournament, no
+  /// stacking — 2026-12-10 10:39 MST).
+  bool _cardRepulling = false;
+
   /// Poll timer while a portrait is generating: re-fetches the card
   /// every few seconds so the finished portrait appears without a
   /// manual refresh (Cayden, 2026-12-10 — auto queue and run).
@@ -311,6 +316,70 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
   }
 
+  /// Player card re-pull (Cayden, 2026-12-10 10:19 MST): a
+  /// deliberate re-roll of your OWN card — fresh Golf+ stats,
+  /// rarity recompute, foil re-roll, same serial, old version
+  /// saved to history first. 1 free re-roll per tournament you are
+  /// registered in, no stacking (2026-12-10 10:39 MST); extra
+  /// re-pulls cost the server-driven price (0 for now). A foil
+  /// pull gets a 1-in-5 shot at a bonus portrait regeneration at
+  /// a championship venue. Confirmation first: this rewrites the
+  /// card.
+  Future<void> _repullCard() async {
+    final card = _card;
+    if (card == null) return;
+    final freeCount = card.freeRepullsAvailable;
+    final cost = card.repullCostCredits;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Re-pull your card?'),
+        content: Text(
+            'This re-pulls your Golf+ stats, recomputes rarity and '
+            're-rolls the foil, replacing what the card shows now. '
+            'Your old card is saved to history. '
+            '${freeCount > 0 ? 'This re-pull is free — you have $freeCount free re-roll${freeCount == 1 ? '' : 's'} left (1 per tournament you\'re in).' : 'This re-pull costs ${cost == 0 ? '0 credits for now' : '$cost credits'}.'} '
+            'If it lands a foil, there\'s a 1-in-5 chance your '
+            'portrait regenerates at a championship venue.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Re-pull card'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || _cardRepulling) return;
+    setState(() => _cardRepulling = true);
+    try {
+      final result = await _api.repullMyTradingCard();
+      if (!mounted) return;
+      setState(() {
+        _card = result.card;
+        _cardState = _CardState.ready;
+      });
+      _maybeStartPortraitPoll();
+      showSnack(
+          context,
+          result.portraitBonus
+              ? 'Card re-pulled. Bonus portrait generating — it will '
+                  'appear on the card when ready.'
+              : 'Card re-pulled.');
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
+    } catch (e) {
+      if (mounted) {
+        showSnack(context, 'Card re-pull failed: $e', error: true);
+      }
+    } finally {
+      if (mounted) setState(() => _cardRepulling = false);
+    }
+  }
+
   Widget _buildCardSection(PlayerMe me) {
     switch (_cardState) {
       case _CardState.loading:
@@ -374,6 +443,36 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 ),
               ),
             ],
+            // Re-pull your own card (Cayden, 2026-12-10 10:19
+            // MST): fresh Golf+ stats, rarity recompute, foil
+            // re-roll, same serial, old version saved to history.
+            // 1 free re-roll per tournament you are registered in,
+            // no stacking; extra re-pulls cost the server-driven
+            // price (0 for now). Available to every player, not
+            // just Cayden — the Cayden-only regen above is separate.
+            const SizedBox(height: 12),
+            Text(
+                card.freeRepullsAvailable > 0
+                    ? 'You have ${card.freeRepullsAvailable} free '
+                        'card re-roll${card.freeRepullsAvailable == 1 ? '' : 's'} '
+                        'left — 1 per tournament you\'re in.'
+                    : 'Re-pull your card for ${card.repullCostCredits == 0 ? '0 credits for now' : '${card.repullCostCredits} credits'}.',
+                style: const TextStyle(color: Colors.grey)),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                onPressed:
+                    _cardRepulling ? null : () => _repullCard(),
+                icon: _cardRepulling
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.casino, size: 18),
+                label: const Text('Re-pull my card'),
+              ),
+            ),
             const SizedBox(height: 12),
             _buildCardPhotoSection(card),
           ],

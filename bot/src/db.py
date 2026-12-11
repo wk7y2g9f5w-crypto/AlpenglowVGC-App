@@ -94,7 +94,8 @@ TEAM_SCORINGS = ("cumulative",)
 # _migrate. Never granted twice to the same player.
 WALLET_STARTING_BALANCE = 1000
 WALLET_ENTRY_TYPES = ("starting_balance", "purse_earning", "bet_stake",
-                      "bet_payout", "adjustment", "card_regen")
+                      "bet_payout", "adjustment", "card_regen",
+                      "card_repull")
 TEAM_SCORING_LABELS = {
     "cumulative": "Cumulative",
 }
@@ -377,13 +378,16 @@ CREATE TABLE IF NOT EXISTS tournament_leaders(
 -- 1,000-credit welcome grant), 'purse_earning' (tournament purse payout),
 -- 'bet_stake' / 'bet_payout' (reserved for betting — not built yet),
 -- 'adjustment' (crew correction), 'card_regen' (Cayden-only card
--- regeneration charge, Cayden 2026-12-10). Balance is SUM(amount) per player.
+-- regeneration charge, Cayden 2026-12-10), 'card_repull' (player
+-- card re-pull charge, Cayden 2026-12-10 — a different charge from
+-- the Cayden-only regen, different endpoint, different constant).
+-- Balance is SUM(amount) per player.
 CREATE TABLE IF NOT EXISTS wallet_ledger(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   player_discord_id TEXT NOT NULL,
   amount INTEGER NOT NULL,
   type TEXT NOT NULL CHECK(type IN ('starting_balance','purse_earning',
-    'bet_stake','bet_payout','adjustment','card_regen')),
+    'bet_stake','bet_payout','adjustment','card_regen','card_repull')),
   tournament_id INTEGER REFERENCES tournaments(id) ON DELETE SET NULL,
   round_id INTEGER,
   description TEXT,
@@ -779,6 +783,24 @@ CREATE TABLE IF NOT EXISTS card_regenerations(
   regenerated_at TEXT NOT NULL
 );
 
+-- Free card re-pull grants (Cayden, 2026-12-10 10:39 MST): 1 free
+-- re-roll per tournament, and they DO NOT stack (use it or lose
+-- it). One row per consumed free re-pull — a grant is "available"
+-- for every tournament the player is REGISTERED in while that
+-- tournament is still active (registration_open / in_progress)
+-- and no used grant row exists for it; an unused grant expires
+-- when its tournament ends (it was never banked anywhere — the
+-- row only exists once consumed, so nothing carries across
+-- tournaments). Extra re-pulls beyond the free one cost
+-- cards.CARD_REPULL_COST_CREDITS each (0 for now).
+CREATE TABLE IF NOT EXISTS card_repull_grants(
+  guild_id TEXT NOT NULL,
+  discord_id TEXT NOT NULL,
+  tournament_id INTEGER NOT NULL,
+  used_at TEXT,
+  PRIMARY KEY (guild_id, discord_id, tournament_id)
+);
+
 -- Card history (Cayden, 2026-12-10): every time a card changes, the
 -- version BEFORE the change is saved as its own copy — "all minted
 -- copies are saved prior to being changed" — so old-season cards
@@ -953,8 +975,10 @@ async def _migrate(db_path: str) -> None:
       casual_tee_time_id must be set (CHECK).
     - Rebuilds the wallet_ledger table when its type CHECK predates
       'card_regen' (Cayden-only card regeneration charge, Cayden
-      2026-12-10): SQLite can't ALTER a CHECK constraint, so the table
-      is copied into the new shape — all rows are preserved.
+      2026-12-10) or 'card_repull' (player card re-pull charge,
+      Cayden 2026-12-10): SQLite can't ALTER a CHECK constraint, so
+      the table is copied into the new shape — all rows are
+      preserved.
     - Adds casual_tee_times.format / matchplay_tee_time_id /
       altshot_tee_time_id when missing (casual formats).
     - Adds matchplay_tee_times.casual_tee_time_id and
@@ -1533,16 +1557,18 @@ async def _migrate(db_path: str) -> None:
         await con.commit()
 
         # wallet_ledger.type gains 'card_regen' (Cayden-only card
-        # regeneration charge, Cayden 2026-12-10). Rebuild with the new
-        # CHECK, preserving every row — the live DB predates the type,
-        # and SQLite can't ALTER a CHECK constraint.
+        # regeneration charge, Cayden 2026-12-10) and 'card_repull'
+        # (player card re-pull charge, Cayden 2026-12-10). Rebuild
+        # with the new CHECK, preserving every row — the live DB
+        # predates the types, and SQLite can't ALTER a CHECK
+        # constraint.
         cur = await con.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table'"
             " AND name = 'wallet_ledger'"
         )
         row = await cur.fetchone()
         wallet_sql = row[0] if row else ""
-        if "'card_regen'" not in wallet_sql:
+        if "'card_repull'" not in wallet_sql:
             await con.execute(
                 """CREATE TABLE wallet_ledger_new(
                   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1550,7 +1576,7 @@ async def _migrate(db_path: str) -> None:
                   amount INTEGER NOT NULL,
                   type TEXT NOT NULL CHECK(type IN ('starting_balance',
                     'purse_earning', 'bet_stake', 'bet_payout',
-                    'adjustment', 'card_regen')),
+                    'adjustment', 'card_regen', 'card_repull')),
                   tournament_id INTEGER REFERENCES tournaments(id)
                     ON DELETE SET NULL,
                   round_id INTEGER,
@@ -2292,6 +2318,18 @@ def card_to_json(row: dict | None) -> dict | None:
     # later by changing that one constant), so the app shows it in
     # the regen confirmation dialog without hard-coding it.
     row["regen_cost_credits"] = cards.CARD_REGEN_COST_CREDITS
+    # Cost of a player card re-pull, in Wallet credits (Cayden,
+    # 2026-12-10 10:19 MST): server-driven from
+    # cards.CARD_REPULL_COST_CREDITS (0 for now — free, updatable
+    # later by changing that one constant), so the app shows it in
+    # the re-pull confirmation dialog without hard-coding it. A
+    # different cost from the Cayden-only regen.
+    row["repull_cost_credits"] = cards.CARD_REPULL_COST_CREDITS
+    # Free re-pulls remaining (Cayden, 2026-12-10 10:39 MST): 1
+    # free re-roll per tournament the player is registered in,
+    # no stacking. The API fills in the real count on own-card
+    # reads (it needs a DB query); anything else reports 0.
+    row.setdefault("free_repulls_available", 0)
     return row
 
 
@@ -2549,13 +2587,20 @@ async def mark_portrait_pending(db_path, guild_id,
 
 
 async def save_generated_portrait(db_path, guild_id, discord_id: str,
-                                  image: bytes, content_type: str
+                                  image: bytes, content_type: str,
+                                  record_history: bool = True
                                   ) -> int:
     """Store a finished generated portrait ('ready').
 
     A success resets the failure cycle (attempts back to 0, the
-    needs-new-photo flag cleared) and is recorded in
-    portrait_generations — the history the eligibility rules read.
+    needs-new-photo flag cleared) and, unless ``record_history``
+    is False, is recorded in portrait_generations — the history
+    the eligibility rules read. The foil portrait bonus (Cayden,
+    2026-12-10) passes record_history=False: a bonus regeneration
+    must not consume the player's portrait budget or move the
+    8-month clock, so it leaves no history row — and the archive
+    filename then has no generation id (the caller skips the
+    archive step when this returns 0).
     """
     await _execute(
         db_path,
@@ -2572,6 +2617,8 @@ async def save_generated_portrait(db_path, guild_id, discord_id: str,
         (str(guild_id), discord_id, image, content_type,
          utcnow_iso(), utcnow_iso()),
     )
+    if not record_history:
+        return 0
     photo = await get_card_photo(db_path, guild_id, discord_id)
     return await record_portrait_generation(
         db_path, guild_id, discord_id,
@@ -3609,6 +3656,79 @@ async def record_card_regeneration(db_path, guild_id, discord_id: str,
          utcnow_iso()),
     )
     return True
+
+
+async def count_free_repulls_available(db_path, guild_id,
+                                       discord_id: str) -> int:
+    """How many free card re-pulls the player has right now
+    (Cayden, 2026-12-10 10:39 MST): 1 free re-roll per tournament,
+    no stacking.
+
+    A free re-roll is available for every tournament the player is
+    REGISTERED in while that tournament is still active
+    (registration_open / in_progress) and no used grant row exists
+    for it. An unused grant expires when its tournament ends — it
+    was never banked anywhere, so nothing carries across
+    tournaments and nothing accumulates: "use it or lose it".
+    Paid re-pulls (beyond the free one per tournament) are not
+    counted here — they cost cards.CARD_REPULL_COST_CREDITS each.
+    """
+    rows = await _fetchall(
+        db_path,
+        "SELECT t.id AS tid FROM tournaments t"
+        " JOIN registrations r ON r.tournament_id = t.id"
+        " WHERE t.guild_id = ? AND r.player_discord_id = ?"
+        " AND t.status IN ('registration_open', 'in_progress')"
+        " AND NOT EXISTS (SELECT 1 FROM card_repull_grants g"
+        "  WHERE g.guild_id = t.guild_id AND g.discord_id = ?"
+        "  AND g.tournament_id = t.id AND g.used_at IS NOT NULL)",
+        (str(guild_id), discord_id, discord_id),
+    )
+    return len(rows)
+
+
+async def consume_free_repull_grant(db_path, guild_id,
+                                    discord_id: str) -> int | None:
+    """Consume one free re-pull grant for the player — the lowest-id
+    active tournament they are registered in without a used grant
+    — and return that tournament id, or None when no free grant is
+    available. Runs in one BEGIN IMMEDIATE transaction, so two
+    concurrent re-pulls cannot consume the same grant. Call only
+    AFTER the re-pull has succeeded (a Golf+ failure consumes
+    nothing)."""
+    async with _connect(db_path) as con:
+        con.row_factory = aiosqlite.Row
+        await con.execute("BEGIN IMMEDIATE")
+        try:
+            async with con.execute(
+                "SELECT t.id AS tid FROM tournaments t"
+                " JOIN registrations r ON r.tournament_id = t.id"
+                " WHERE t.guild_id = ? AND r.player_discord_id = ?"
+                " AND t.status IN ('registration_open', 'in_progress')"
+                " AND NOT EXISTS (SELECT 1 FROM card_repull_grants g"
+                "  WHERE g.guild_id = t.guild_id AND g.discord_id = ?"
+                "  AND g.tournament_id = t.id AND g.used_at IS NOT NULL)"
+                " ORDER BY t.id ASC LIMIT 1",
+                (str(guild_id), discord_id, discord_id),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                await con.execute("ROLLBACK")
+                return None
+            tid = int(row["tid"])
+            await con.execute(
+                "INSERT INTO card_repull_grants"
+                " (guild_id, discord_id, tournament_id, used_at)"
+                " VALUES (?,?,?,?)"
+                " ON CONFLICT(guild_id, discord_id, tournament_id)"
+                " DO UPDATE SET used_at=excluded.used_at",
+                (str(guild_id), discord_id, tid, utcnow_iso()),
+            )
+            await con.commit()
+            return tid
+        except Exception:
+            await con.execute("ROLLBACK")
+            raise
 
 
 async def snapshot_card_version(db_path, guild_id, discord_id: str,

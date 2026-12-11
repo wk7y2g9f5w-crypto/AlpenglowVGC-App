@@ -197,6 +197,72 @@ class TestCardsPure(unittest.TestCase):
         # The default RNG works (an int tier 0-4).
         self.assertIn(cards.roll_foil_tier("common"), (0, 1, 2, 3, 4))
 
+    def test_roll_foil_portrait_bonus(self):
+        # Foil portrait bonus (Cayden, 2026-12-10 10:19 MST): when
+        # a foil is pulled, an additional 1-in-5 chance the
+        # portrait regenerates at a championship venue. Forced
+        # with a fake RNG, never statistics.
+        class FixedRoll:
+            def __init__(self, value):
+                self.value = value
+                self.calls = []
+
+            def randrange(self, n):
+                self.calls.append(n)
+                return self.value
+
+        self.assertTrue(cards.roll_foil_portrait_bonus(FixedRoll(0)))
+        self.assertFalse(cards.roll_foil_portrait_bonus(FixedRoll(1)))
+        self.assertFalse(cards.roll_foil_portrait_bonus(FixedRoll(4)))
+        self.assertEqual(cards.FOIL_PORTRAIT_BONUS_CHANCE, 5)
+        # The default RNG works (a bool).
+        self.assertIsInstance(cards.roll_foil_portrait_bonus(), bool)
+
+    def test_pick_championship_scene(self):
+        # One of the championship venues, picked at random.
+        self.assertIn(cards.pick_championship_scene(),
+                      cards.CHAMPIONSHIP_VENUE_SCENES)
+        self.assertEqual(len(cards.CHAMPIONSHIP_VENUE_SCENES), 4)
+
+        class FixedPick:
+            def choice(self, seq):
+                return seq[1]
+
+        self.assertEqual(
+            cards.pick_championship_scene(FixedPick()),
+            cards.CHAMPIONSHIP_VENUE_SCENES[1])
+
+    def test_championship_scene_prompt(self):
+        # The bonus prompt (Cayden, 2026-12-10 10:19 MST): the
+        # avatar on a green at a championship venue, crowds
+        # cheering in the grandstands — a full-body shot, even at
+        # Tier 1 (where the portrait would otherwise be a
+        # headshot).
+        features = cards.random_avatar_features()
+        prompt = cards.portrait_prompt(
+            features, False, championship_scene="Augusta National")
+        self.assertIn("Augusta National", prompt)
+        self.assertIn("crowds cheering in the grandstands", prompt)
+        self.assertIn("FULL-BODY", prompt)
+        self.assertIn("championship green", prompt)
+        # And it overrides the Tier 2+ course scene: no mountain
+        # / forest / flat-horizon scene line in a bonus prompt.
+        tier2 = cards.portrait_prompt(
+            features, False, foil_tier=2,
+            championship_scene="Pebble Beach")
+        self.assertIn("Pebble Beach", tier2)
+        self.assertIn("crowds cheering in the grandstands", tier2)
+        # No scene, no grandstands: the ordinary prompt is
+        # unchanged.
+        plain = cards.portrait_prompt(features, False)
+        self.assertNotIn("grandstands", plain)
+
+    def test_repull_cost_constant(self):
+        # Player re-pull (Cayden, 2026-12-10 10:19 MST): FREE for
+        # now (price 0, set later via this one constant) — and a
+        # DIFFERENT constant from the Cayden-only regen cost.
+        self.assertEqual(cards.CARD_REPULL_COST_CREDITS, 0)
+
     def test_parse_pro_stats_matches_stats_page(self):
         stats = cards.parse_pro_stats(RANKS_PAYLOAD)
         self.assertEqual(stats["pro_handicap"], -4.687)
@@ -906,6 +972,97 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
             self.db_path, GUILD, "111", other)
         self.assertFalse(was_filled2)
         self.assertEqual(same["stats"]["strokes_gained"], 8.26)
+
+    async def _open_tournament(self, name="Open"):
+        return await db.create_tournament(
+            self.db_path, GUILD, name, "stroke", 18,
+            "Pebble Beach Golf Links", "4,4,3,4,5,4,3,4,4,"
+            "4,3,4,5,4,3,4,5,4", "test", "1")
+
+    async def test_free_repull_grants(self):
+        # Free re-roll cap (Cayden, 2026-12-10 10:39 MST): 1 free
+        # re-roll per tournament, no stacking. A grant is available
+        # for every ACTIVE tournament the player is registered in.
+        self.assertEqual(await db.count_free_repulls_available(
+            self.db_path, GUILD, "111"), 0)
+        t1 = await self._open_tournament("One")
+        t2 = await self._open_tournament("Two")
+        # Not registered in either: no grants.
+        self.assertEqual(await db.count_free_repulls_available(
+            self.db_path, GUILD, "111"), 0)
+        await db.register_player(self.db_path, t1, "111")
+        self.assertEqual(await db.count_free_repulls_available(
+            self.db_path, GUILD, "111"), 1)
+        await db.register_player(self.db_path, t2, "111")
+        self.assertEqual(await db.count_free_repulls_available(
+            self.db_path, GUILD, "111"), 2)
+        # Consuming one grant spends it — the other tournament's
+        # grant is untouched (one free re-roll PER tournament).
+        used = await db.consume_free_repull_grant(
+            self.db_path, GUILD, "111")
+        self.assertEqual(used, t1)
+        self.assertEqual(await db.count_free_repulls_available(
+            self.db_path, GUILD, "111"), 1)
+        used = await db.consume_free_repull_grant(
+            self.db_path, GUILD, "111")
+        self.assertEqual(used, t2)
+        self.assertEqual(await db.count_free_repulls_available(
+            self.db_path, GUILD, "111"), 0)
+        self.assertIsNone(await db.consume_free_repull_grant(
+            self.db_path, GUILD, "111"))
+
+    async def test_free_repull_grant_expires_when_tournament_ends(self):
+        # Use it or lose it: an unused grant expires when its
+        # tournament ends — nothing banks across tournaments.
+        t1 = await self._open_tournament("One")
+        await db.register_player(self.db_path, t1, "111")
+        self.assertEqual(await db.count_free_repulls_available(
+            self.db_path, GUILD, "111"), 1)
+        await db.set_tournament_status(self.db_path, t1, "completed")
+        self.assertEqual(await db.count_free_repulls_available(
+            self.db_path, GUILD, "111"), 0)
+        self.assertIsNone(await db.consume_free_repull_grant(
+            self.db_path, GUILD, "111"))
+        # A tournament in progress still counts (not finalized).
+        t2 = await self._open_tournament("Two")
+        await db.register_player(self.db_path, t2, "111")
+        await db.set_tournament_status(self.db_path, t2, "in_progress")
+        self.assertEqual(await db.count_free_repulls_available(
+            self.db_path, GUILD, "111"), 1)
+
+    async def test_save_generated_portrait_bonus_skips_history(self):
+        # The foil portrait bonus (Cayden, 2026-12-10) must not
+        # consume the portrait budget or move the 8-month clock:
+        # a bonus save leaves NO row in portrait_generations.
+        await db.save_generated_portrait(
+            self.db_path, GUILD, "111", b"bonus-bytes", "image/png",
+            record_history=False)
+        portrait = await db.get_generated_portrait(
+            self.db_path, GUILD, "111")
+        self.assertEqual(portrait["status"], "ready")
+        self.assertEqual(portrait["image"], b"bonus-bytes")
+        self.assertEqual(await db.list_portrait_generations(
+            self.db_path, GUILD, "111"), [])
+        # A normal save records the generation (the budget/clock
+        # history) and returns its id.
+        gen_id = await db.save_generated_portrait(
+            self.db_path, GUILD, "111", b"normal-bytes", "image/png")
+        self.assertGreater(gen_id, 0)
+        self.assertEqual(len(await db.list_portrait_generations(
+            self.db_path, GUILD, "111")), 1)
+
+    async def test_wallet_ledger_accepts_card_repull(self):
+        # The 'card_repull' ledger type (Cayden, 2026-12-10) is in
+        # WALLET_ENTRY_TYPES and the wallet_ledger CHECK — a
+        # 0-credit re-pull row records like the card_regen one.
+        entry_id = await db.add_wallet_entry(
+            self.db_path, "111", 0, "card_repull",
+            description="Card re-pull — GGA-S1-0001")
+        self.assertGreater(entry_id, 0)
+        entries = await db.get_wallet_entries(self.db_path, "111")
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["type"], "card_repull")
+        self.assertEqual(entries[0]["amount"], 0)
 
 
 if __name__ == "__main__":

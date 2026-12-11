@@ -7326,7 +7326,15 @@ async def get_my_card(user: CurrentUser) -> dict:
     # worker's own eligibility check still applies.
     if card.get("portrait_status") == "pending":
         await _trigger_portrait_generation(user["discord_id"])
-    return {"card": cards.public_card_view(card, True)}
+    view = cards.public_card_view(card, True)
+    # Re-pull info (Cayden, 2026-12-10 10:39 MST): how many free
+    # re-rolls the player has left — 1 per active tournament they
+    # are registered in, no stacking — so the Profile dialog can
+    # say "free" vs "costs N credits" without hard-coding it.
+    view["free_repulls_available"] = (
+        await db.count_free_repulls_available(
+            DB_PATH, GUILD_ID, user["discord_id"]))
+    return {"card": view}
 
 
 @app.post("/api/players/me/card/mint")
@@ -7677,6 +7685,135 @@ async def regenerate_player_card(discord_id: str,
         description=f"Card regeneration — {card['serial']}")
     return {"card": card, "created": False, "cost_charged": cost,
             "free": free}
+
+
+@app.post("/api/players/me/card/repull")
+async def repull_my_card(user: CurrentUser) -> dict:
+    """Re-pull the caller's OWN card in place (same serial) — the
+    player-facing re-roll (Cayden, 2026-12-10 10:19 MST). Each
+    re-pull refreshes the stats from Golf+, recomputes rarity from
+    current season points, and re-rolls the foil tier; the portrait
+    is untouched by the re-pull itself (see the foil bonus below).
+    The old version is snapshotted into history first
+    (reason 'card_repull'), like the Cayden-only regen.
+
+    Free cap (Cayden, 2026-12-10 10:39 MST): 1 free re-roll per
+    tournament, no stacking — a free re-pull is available for every
+    tournament the player is REGISTERED in while that tournament is
+    still active; an unused grant expires when its tournament ends.
+    Extra re-pulls beyond the free one cost
+    cards.CARD_REPULL_COST_CREDITS Wallet credits (0 for now —
+    free, updatable later), with no cap. The charge lands only on
+    a successful re-pull and is recorded in wallet_ledger (type
+    'card_repull'; a 0-credit row is still recorded). Insufficient
+    balance on a paid re-pull returns 402 insufficient_credits
+    and consumes nothing; the 503 path charges nothing and consumes
+    no grant. 404 when the player has no gate profile or no card
+    (a re-pull never mints).
+
+    Foil portrait bonus (Cayden, 2026-12-10 10:19 MST): when the
+    re-pull lands a foil (new foil_tier >= 1), an additional 1-in-5
+    chance the portrait regenerates with the avatar on a green at
+    a championship venue, crowds cheering in the grandstands
+    (scene randomized). The bonus is scheduled in the background
+    and the response does NOT wait for it — the app's existing
+    pending-portrait polling picks it up. A bonus regeneration
+    does not consume the player's portrait budget and is not gated
+    by the portrait eligibility rules; placed portraits skip it,
+    and a player with nothing to generate from skips silently.
+
+    INTERPRETATION (flagged for Cayden — the one ambiguity):
+    "1 free re-roll per tournament" is read as one free re-roll
+    per tournament the player is REGISTERED in. A grant is usable
+    while that tournament is still active (not finalized/ended);
+    an unused grant expires when its tournament ends — that is
+    what "do not stack" means (no banking across tournaments).
+    """
+    pid = user["discord_id"]
+    profile = await db.get_gate_profile(DB_PATH, GUILD_ID, pid)
+    if profile is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "no_gate_profile",
+                    "message": "Verify your Golf+ account in Discord "
+                               "first."},
+        )
+    existing = await db.get_player_card(DB_PATH, GUILD_ID, pid)
+    if existing is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "card_not_found"},
+        )
+    # Free / paid: one free re-roll per active tournament the player
+    # is registered in (no stacking — an unused grant expires with
+    # its tournament). The charge lands only on success, but an
+    # unaffordable PAID re-pull is refused before any work happens
+    # — nothing is rewritten and no grant is consumed. The free
+    # re-pull never needs a balance check.
+    free_available = await db.count_free_repulls_available(
+        DB_PATH, GUILD_ID, pid)
+    free = free_available > 0
+    cost = 0 if free else cards.CARD_REPULL_COST_CREDITS
+    if cost > 0:
+        balance = await db.get_wallet_balance(DB_PATH, pid)
+        if balance < cost:
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail={"code": "insufficient_credits",
+                        "cost": cost, "balance": balance,
+                        "message": "Not enough Wallet credits to "
+                                   f"re-pull this card ({cost} "
+                                   f"credits, balance {balance})."},
+            )
+    payload = await fetch_golfplus_pro_stats(profile["golf_user_id"])
+    stats = (cards.parse_pro_stats(payload)
+             if payload is not None else None)
+    if stats is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "golfplus_unavailable",
+                    "message": "Golf+ stats are unreachable right now "
+                               "— try again later."},
+        )
+    # History first (Cayden, 2026-12-10): the version BEFORE the
+    # change is saved as its own copy, so the old card survives for
+    # collections. Snapshot before the rewrite, never after.
+    await db.snapshot_card_version(DB_PATH, GUILD_ID, pid, "card_repull")
+    card = await db.regenerate_card_stats(DB_PATH, GUILD_ID, pid, stats)
+    if card is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "card_not_found"},
+        )
+    # The grant is consumed only on a successful re-pull: the 503
+    # path above raises before any rewrite, so a failed re-pull
+    # never costs a grant.
+    if free:
+        await db.consume_free_repull_grant(DB_PATH, GUILD_ID, pid)
+    # Charge only on success: a 0-credit row is still recorded —
+    # the cost stays visible in Wallet history and the path stays
+    # testable.
+    await db.add_wallet_entry(
+        DB_PATH, pid, -cost, "card_repull",
+        description=f"Card re-pull — {card['serial']}")
+    # Foil portrait bonus: a foil pull gets a 1-in-5 shot at a
+    # bonus portrait regeneration at a championship venue. The
+    # response never waits on generation — it returns now and the
+    # app's pending-portrait polling picks the portrait up.
+    foil_tier = int(card.get("foil_tier") or 0)
+    portrait_bonus = False
+    if foil_tier >= 1 and cards.roll_foil_portrait_bonus():
+        scene = cards.pick_championship_scene()
+        portrait_bonus = await _trigger_bonus_portrait_generation(
+            pid, scene)
+    # Re-read so the card JSON reflects a bonus generation that
+    # just went pending (and the free re-pulls left after this
+    # one, for the dialog's next cost).
+    card = await db.get_player_card(DB_PATH, GUILD_ID, pid)
+    card["free_repulls_available"] = (
+        await db.count_free_repulls_available(DB_PATH, GUILD_ID, pid))
+    return {"card": card, "free": free, "cost_charged": cost,
+            "foil_tier": foil_tier, "portrait_bonus": portrait_bonus}
 
 
 @app.post("/api/players/{discord_id}/card/featured")
@@ -8429,11 +8566,29 @@ async def _backfill_portrait_archive() -> int:
 
 
 async def _generate_portrait_for_player(guild_id, discord_id: str, *,
-                                        force: bool = False) -> str:
+                                        force: bool = False,
+                                        bonus: bool = False,
+                                        championship_scene: str | None = None
+                                        ) -> str:
     """Generate one player's portrait from their likeness on file --
     or, for a crew regenerate (force=True) with no likeness on
     file, from the card's stored random features (HASKE23,
     2026-12-09 -- un-placed, remade with the fixed prompt).
+
+    ``bonus`` is the foil portrait bonus (Cayden, 2026-12-10): a
+    1-in-5 extra on a foil re-pull. A bonus generation bypasses
+    the portrait eligibility rules entirely (3-week grace / 3
+    regens / 8-month cooldown / needs-new-photo / Golf+ block do
+    not apply), runs even when a portrait is already ready, ignores
+    banked failure strikes, records failures without counting a
+    strike, and saves WITHOUT a portrait_generations history row --
+    so it never consumes the player's portrait budget and never
+    moves the 8-month clock. ``championship_scene`` names the
+    venue for the bonus prompt (avatar on the green, crowds in the
+    grandstands); it is only meaningful with bonus=True. A bonus
+    for a placed-portrait player is still skipped (placed portraits
+    never generate), and a bonus with no likeness and no stored
+    features to generate from is skipped silently.
 
     Returns a short outcome ('ready' | 'failed' | 'failed_no_key' |
     'skipped_placed' | 'skipped_locked' | 'no_likeness' | 'no_card' |
@@ -8458,13 +8613,21 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
     card = await db.get_player_card(DB_PATH, guild_id, did)
     if card is None:
         return "no_card"
-    if photo is None and not force:
+    if photo is None and not force and not bonus:
         # Only a crew regenerate (force=True) may generate from
         # the card's stored features alone (HASKE23, 2026-12-09 --
         # un-placed, remade with the fixed prompt). Every other
         # trigger needs a likeness on file.
         return "no_likeness"
-    if not force:
+    if photo is None and bonus:
+        # Bonus with no likeness: generate from the card's stored
+        # random features (like a crew force-regenerate) — but only
+        # when the card HAS a stored set. No likeness and no
+        # features means nothing to generate from: skip silently,
+        # never fail the re-pull.
+        if not (card.get("avatar_features") or {}):
+            return "no_likeness"
+    if not force and not bonus:
         status = await db.get_portrait_status(DB_PATH, guild_id, did)
         if status == "ready":
             portrait = await db.get_generated_portrait(
@@ -8474,9 +8637,16 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
                     and photo.get("uploaded_at")
                     and portrait["updated_at"] >= photo["uploaded_at"]):
                 return "already_ready"
-    elig = await db.portrait_eligibility(DB_PATH, guild_id, did)
-    if not elig["allowed"]:
-        return "skipped_locked"
+    # The eligibility rules (grace window, 8-month cooldown, block)
+    # are checked here too, so a stale scheduled task can never
+    # generate a portrait the rules forbid — crew cannot bypass the
+    # lock, not even with force=True. The foil portrait bonus is
+    # the ONE exception (Cayden, 2026-12-10): a bonus is not gated
+    # by the portrait rules at all, so it skips this check.
+    if not bonus:
+        elig = await db.portrait_eligibility(DB_PATH, guild_id, did)
+        if not elig["allowed"]:
+            return "skipped_locked"
     features = card.get("avatar_features") or {}
     if not cards.is_valid_avatar_features(features):
         # Old / partial stored set: keep the keys it already has and
@@ -8489,7 +8659,11 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
         if photo is not None else "photo",
         # Tier 2+ is full art: the prompt asks for a full-body
         # image on a course scene (Cayden, 2026-12-10 14:41 MST).
-        foil_tier=card.get("foil_tier") or 0)
+        foil_tier=card.get("foil_tier") or 0,
+        # Foil portrait bonus (Cayden, 2026-12-10): the avatar on
+        # the green at a championship venue, crowds cheering in
+        # the grandstands — overrides the Tier 2+ course scene.
+        championship_scene=championship_scene)
     await db.mark_portrait_pending(DB_PATH, guild_id, did)
     api_key = os.environ.get("OPENAI_API_KEY") or ""
     if not api_key:
@@ -8502,10 +8676,13 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
         return "failed_no_key"
     # Strikes already banked against this likeness (0 on a fresh one)
     # leave fewer tries in this call: 3 consecutive failures total,
-    # across triggers, is the limit.
+    # across triggers, is the limit. A bonus ignores banked strikes
+    # (it is not gated by the portrait rules at all): a full 3
+    # attempts, whatever the failure history says.
     row = await db.get_generated_portrait(DB_PATH, guild_id, did)
     banked = int(row.get("attempts") or 0) if row else 0
-    remaining = max(0, PORTRAIT_MAX_ATTEMPTS - banked)
+    remaining = (PORTRAIT_MAX_ATTEMPTS if bonus
+                 else max(0, PORTRAIT_MAX_ATTEMPTS - banked))
     for attempt in range(remaining):
         try:
             if photo is not None:
@@ -8519,24 +8696,37 @@ async def _generate_portrait_for_player(guild_id, discord_id: str, *,
                 image, mime = await generate_portrait_image_from_prompt(
                     prompt, api_key=api_key)
             gen_id = await db.save_generated_portrait(
-                DB_PATH, guild_id, did, image, mime)
+                DB_PATH, guild_id, did, image, mime,
+                # A bonus saves WITHOUT a history row (Cayden,
+                # 2026-12-10): it must not consume the portrait
+                # budget or move the 8-month clock.
+                record_history=not bonus)
             # Archive (Cayden, 2026-12-09): every successful
             # generation is also written to disk (future-season
             # placeholder material). A failed write never fails
-            # the generation -- the blob is the source of truth.
-            archived = _archive_portrait_file(
-                did, gen_id, datetime.now(timezone.utc).isoformat(),
-                image, mime)
-            if archived:
-                await db.set_portrait_generation_archive_path(
-                    DB_PATH, gen_id, archived)
+            # the generation -- the blob is the source of truth. A
+            # bonus has no history row, so no generation id — the
+            # archive step is skipped for it.
+            if gen_id:
+                archived = _archive_portrait_file(
+                    did, gen_id, datetime.now(timezone.utc).isoformat(),
+                    image, mime)
+                if archived:
+                    await db.set_portrait_generation_archive_path(
+                        DB_PATH, gen_id, archived)
             return "ready"
         except PortraitGenerationError as e:
             await db.mark_portrait_failed(
-                DB_PATH, guild_id, did, str(e)[:200])
+                DB_PATH, guild_id, did, str(e)[:200],
+                # A failed bonus never counts a strike (Cayden,
+                # 2026-12-10): it must never push the player into
+                # needs-new-photo — the bonus is free, its failure
+                # costs the player nothing.
+                count_attempt=not bonus)
         except Exception as e:  # never let a worker crash the loop
             await db.mark_portrait_failed(
-                DB_PATH, guild_id, did, type(e).__name__)
+                DB_PATH, guild_id, did, type(e).__name__,
+                count_attempt=not bonus)
             break
     return "failed"
 
@@ -8547,18 +8737,24 @@ _portrait_generation_inflight: set[str] = set()
 
 
 def _schedule_portrait_generation(discord_id: str, *,
-                                  force: bool = False) -> bool:
+                                  force: bool = False,
+                                  bonus: bool = False,
+                                  championship_scene: str | None = None
+                                  ) -> bool:
     """Kick off background generation for one player (never blocks
     the caller). Returns False when one is already running for them.
     The task runs on the server's event loop via asyncio.create_task
     — no await in the request handler, so the upload response is
-    never held up by OpenAI."""
+    never held up by OpenAI. ``bonus`` + ``championship_scene``
+    carry the foil portrait bonus (Cayden, 2026-12-10) through to
+    the worker."""
     did = str(discord_id)
 
     async def _run():
         try:
-            await _generate_portrait_for_player(GUILD_ID, did,
-                                                force=force)
+            await _generate_portrait_for_player(
+                GUILD_ID, did, force=force, bonus=bonus,
+                championship_scene=championship_scene)
         except Exception:
             pass  # the worker records failures; never crash the loop
         finally:
@@ -8589,6 +8785,37 @@ async def _trigger_portrait_generation(discord_id: str) -> bool:
     if photo is None:
         return False
     return _schedule_portrait_generation(did)
+
+
+async def _trigger_bonus_portrait_generation(
+        discord_id: str, championship_scene: str) -> bool:
+    """Schedule a foil portrait bonus generation (Cayden,
+    2026-12-10): the 1-in-5 extra on a foil re-pull — the avatar on
+    a green at a championship venue, crowds cheering in the
+    grandstands.
+
+    A BONUS regeneration: it does not consume the player's portrait
+    budget and is not gated by the portrait eligibility rules (the
+    worker runs it with bonus=True). Placed portraits never
+    generate, so a placed player skips the bonus. A player with no
+    likeness on file and no stored features to generate from skips
+    silently — never fails the re-pull. The row is marked 'pending'
+    HERE (synchronously, like the photo upload) so the card JSON
+    reads 'pending' from the moment the re-pull lands and the app's
+    existing pending-portrait polling picks the finished portrait
+    up. Returns True when a bonus generation was scheduled."""
+    did = str(discord_id)
+    if cards.avatar_asset_path(did) is not None:
+        return False
+    photo = await db.get_card_photo(DB_PATH, GUILD_ID, did)
+    card = await db.get_player_card(DB_PATH, GUILD_ID, did)
+    if card is None:
+        return False
+    if photo is None and not (card.get("avatar_features") or {}):
+        return False
+    await db.mark_portrait_pending(DB_PATH, GUILD_ID, did)
+    return _schedule_portrait_generation(
+        did, bonus=True, championship_scene=championship_scene)
 
 
 def _portrait_lock_message(reason: str | None,

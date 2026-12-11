@@ -402,6 +402,63 @@ CARD_REGEN_OWNER_ID = "636300639814549513"
 # Golf+ 503 path charges nothing and consumes no regeneration.
 CARD_REGEN_COST_CREDITS = 0
 
+# Cost of one player card re-pull (Cayden, 2026-12-10 10:19 MST):
+# a player re-pulls their OWN card from Profile using Wallet
+# earnings — FREE for now (0), set later by changing this one
+# constant, exactly like CARD_REGEN_COST_CREDITS. 1 free re-roll
+# per tournament, no stacking (2026-12-10 10:39 MST); extra
+# re-rolls cost this amount each. Charged on success only; a
+# 0-credit row is still recorded in wallet_ledger (type
+# 'card_repull') so the cost is visible in history and the path
+# is testable. This is a DIFFERENT cost from the Cayden-only
+# regen — different endpoint, different constant, different
+# ledger type. The card JSON carries repull_cost_credits so the
+# app shows the price without hard-coding it.
+CARD_REPULL_COST_CREDITS = 0
+
+# Foil portrait bonus (Cayden, 2026-12-10 10:19 MST): when a foil
+# is pulled on a re-pull, an additional 1-in-5 chance the portrait
+# regenerates with the avatar on a green at a championship venue,
+# crowds cheering in the grandstands. The scene is picked at
+# random from a few championship settings. This is a BONUS
+# regeneration: it does not consume the player's portrait budget
+# and is not gated by the 3-week / 8-month portrait eligibility
+# rules. Placed portraits never generate — a placed player skips
+# the bonus. A player with no likeness or stored features to
+# generate from skips silently (never fails the re-pull).
+FOIL_PORTRAIT_BONUS_CHANCE = 5
+
+# Championship-venue scenes for the foil portrait bonus — one is
+# picked at random per bonus generation (Cayden, 2026-12-10
+# 10:19 MST). The avatar stands on the green at the venue, crowds
+# cheering in the grandstands.
+CHAMPIONSHIP_VENUE_SCENES = (
+    "Augusta National",
+    "Pebble Beach",
+    "St Andrews",
+    "Pinehurst No. 2",
+)
+
+
+def roll_foil_portrait_bonus(rng=None) -> bool:
+    """The 1-in-5 foil portrait bonus roll (Cayden, 2026-12-10).
+
+    True when a foil pull also wins a bonus portrait regeneration
+    — the avatar on a green at a championship venue. ``rng`` is
+    injectable (a random.Random, or a fake with randrange) so tests
+    can force the roll without statistics; it defaults to the
+    ``random`` module, like roll_foil_tier."""
+    r = rng if rng is not None else random
+    return r.randrange(FOIL_PORTRAIT_BONUS_CHANCE) == 0
+
+
+def pick_championship_scene(rng=None) -> str:
+    """One championship-venue scene at random, for the foil
+    portrait bonus. ``rng`` is injectable so tests can force the
+    pick; it defaults to the ``random`` module."""
+    r = rng if rng is not None else random
+    return r.choice(CHAMPIONSHIP_VENUE_SCENES)
+
 
 def avatar_asset_path(discord_id) -> str | None:
     """Bundled portrait asset for a player, or None when they have
@@ -444,7 +501,7 @@ def generated_portrait_url(discord_id) -> str:
 
 
 def portrait_prompt(features, has_photo, likeness_kind="photo",
-                    foil_tier=0):
+                    foil_tier=0, championship_scene=None):
     """Exact image-generation prompt for one player's portrait.
 
     Moved here from bot/generate_avatar_portrait.py (2026-12-09, server
@@ -465,6 +522,13 @@ def portrait_prompt(features, has_photo, likeness_kind="photo",
     random per generation) instead of the head-and-shoulders shot.
     Tier 4 adds FULL TEXTURES throughout the image. Tier 1 keeps
     the headshot — only the Flutter frame is foil.
+
+    ``championship_scene`` is the foil portrait bonus (Cayden
+    2026-12-10 10:19 MST): when set, the portrait is a full-body
+    image of the avatar standing on the green at that championship
+    venue, crowds cheering in the grandstands — it overrides the
+    Tier 2+ course scene, and applies even at Tier 1 (a Tier 1
+    bonus portrait is still a full-body championship scene).
 
     Rules the prompt enforces (do not soften these): the head is
     ALWAYS a dimpled golf-ball head in its natural ball style — never
@@ -565,8 +629,22 @@ def portrait_prompt(features, has_photo, likeness_kind="photo",
     )
     # Full-art tiers (2+) turn the headshot into a full-body image
     # on a course scene; Tier 4 adds full textures throughout.
+    # The foil portrait bonus (championship_scene) overrides the
+    # scene: the avatar stands on the green at a championship
+    # venue, crowds cheering in the grandstands (Cayden,
+    # 2026-12-10 10:19 MST).
     tier = int(foil_tier or 0)
-    if tier >= 2:
+    if championship_scene is not None:
+        framing = (
+            "square FULL-BODY shot of a MALE golfer standing on a "
+            "championship green, full body visible head to toe. "
+        )
+        scene_line = (
+            f"Championship venue: the avatar stands on the green "
+            f"at {championship_scene}, crowds cheering in the "
+            f"grandstands behind the green. "
+        )
+    elif tier >= 2:
         scene = random.choice(FULL_ART_SCENES)
         framing = (
             "square FULL-BODY shot of a MALE golfer standing on a "

@@ -1057,6 +1057,429 @@ class CardsApiTestCase(ApiTestCase):
         r = self._regen("123")
         self.assertEqual(r.status_code, 200, r.text)
 
+    # -- re-pull (Cayden, 2026-12-10 10:19 / 10:39 MST) ------------
+    # A player re-pulls their OWN card from Profile: fresh Golf+
+    # stats, rarity recompute, foil re-roll, old version snapshotted
+    # into history. 1 free re-roll per tournament, no stacking; extra
+    # re-pulls cost CARD_REPULL_COST_CREDITS each (0 for now). A foil
+    # pull gets a 1-in-5 shot at a bonus championship-venue portrait.
+
+    def _repull(self, uid="123"):
+        return self.client.post("/api/players/me/card/repull",
+                                headers=self.h(uid))
+
+    def _patch_repull_cost(self, cost):
+        # Cost is server-driven (cards.CARD_REPULL_COST_CREDITS);
+        # patch the one constant, restore after the test.
+        orig = main.cards.CARD_REPULL_COST_CREDITS
+        main.cards.CARD_REPULL_COST_CREDITS = cost
+        self.addCleanup(setattr, main.cards, "CARD_REPULL_COST_CREDITS",
+                        orig)
+
+    def _register(self, uid, tournament):
+        run(db.register_player(self.db_path, tournament, uid))
+
+    def _fake_bonus_roll(self, value):
+        patcher = mock.patch.object(
+            main.cards, "roll_foil_portrait_bonus", return_value=value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _fake_foil_roll(self, value):
+        patcher = mock.patch.object(
+            db.cards, "roll_foil_tier", return_value=value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _capture_bonus_schedule(self):
+        # Capture background scheduling (never run it): tests assert
+        # scheduling happened, then drive the worker directly so
+        # nothing depends on event-loop timing.
+        self.scheduled = []
+        orig = main._schedule_portrait_generation
+
+        def fake_schedule(discord_id, *, force=False, bonus=False,
+                          championship_scene=None):
+            self.scheduled.append(
+                (str(discord_id), force, bonus, championship_scene))
+            return True
+
+        main._schedule_portrait_generation = fake_schedule
+        self.addCleanup(setattr, main, "_schedule_portrait_generation",
+                        orig)
+
+    def _fake_generate_from_prompt(self):
+        orig = main.generate_portrait_image_from_prompt
+        self.generate_from_prompt_calls = []
+
+        async def fake(prompt, *, api_key=None, model=None):
+            self.generate_from_prompt_calls.append({
+                "prompt": prompt, "api_key": api_key, "model": model})
+            return (b"bonus-portrait-bytes", "image/png")
+
+        main.generate_portrait_image_from_prompt = fake
+        self.addCleanup(setattr, main,
+                        "generate_portrait_image_from_prompt", orig)
+
+    def _set_fake_key(self, value="sk-test-fake"):
+        import os
+        os.environ["OPENAI_API_KEY"] = value
+        self.addCleanup(os.environ.pop, "OPENAI_API_KEY", None)
+
+    def test_repull_404_no_card_or_profile(self):
+        r = self._repull("999")
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "no_gate_profile")
+        # Gate profile but no card yet: nothing to re-pull.
+        self._seed_profile(uid="789", username="NoCard",
+                           golf_user_id=999999)
+        r = self._repull("789")
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["code"], "card_not_found")
+
+    def test_repull_free_with_grant_rewrites_card_same_serial(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        card = self._mint("123").json()["card"]
+        self.assertEqual(card["rarity"], "common")
+        self.assertEqual(card["stats"]["strokes_gained"], 8.26)
+        self.assertEqual(card["repull_cost_credits"], 0)
+        self.assertEqual(card["free_repulls_available"], 0)
+        self._register("123", self.t_open)
+        # Golf+ stats move and a win lands after mint: the re-pull
+        # rewrites the frozen snapshot AND recomputes rarity.
+        changed = {**RANKS_PAYLOAD, "strokesGained": 5.5,
+                   "handicap": -2.0}
+        self._fake_stats(changed)
+        sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
+                                   "123"))
+        run(db.record_season_points(self.db_path, sid, self.t_open,
+                                    [("123", 1, 20)]))
+        self._fake_foil_roll(1)
+        self._fake_bonus_roll(False)
+        r = self._repull("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertTrue(body["free"])
+        self.assertEqual(body["cost_charged"], 0)
+        self.assertEqual(body["foil_tier"], 1)
+        self.assertFalse(body["portrait_bonus"])
+        repulled = body["card"]
+        self.assertEqual(repulled["serial"], "GGA-S1-0001")
+        self.assertEqual(repulled["stats"]["strokes_gained"], 5.5)
+        self.assertEqual(
+            repulled["stats"]["pro_handicap_display"], "+2")
+        self.assertEqual(repulled["rarity"], "rare")
+        self.assertEqual(repulled["foil_tier"], 1)
+        # The free grant is consumed: none left for this player.
+        self.assertEqual(repulled["free_repulls_available"], 0)
+        self.assertEqual(run(db.count_free_repulls_available(
+            self.db_path, GUILD, "123")), 0)
+        # The pre-re-pull version is snapshotted into history.
+        versions = run(db.list_card_versions(self.db_path, GUILD,
+                                             "123"))
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(versions[0]["reason"], "card_repull")
+        self.assertEqual(versions[0]["stats"]["strokes_gained"], 8.26)
+        self.assertEqual(versions[0]["rarity"], "common")
+        # The 0-credit charge is still recorded in the ledger.
+        entries = run(db.get_wallet_entries(self.db_path, "123"))
+        charges = [e for e in entries if e["type"] == "card_repull"]
+        self.assertEqual(len(charges), 1)
+        self.assertEqual(charges[0]["amount"], 0)
+        self.assertIn("GGA-S1-0001", charges[0]["description"])
+
+    def test_repull_second_in_same_tournament_is_paid(self):
+        # 1 free re-roll per tournament, no stacking: the second
+        # re-pull for the SAME tournament is a paid one (0 credits
+        # while the price is 0; charged once the price is set).
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._register("123", self.t_open)
+        self._fake_bonus_roll(False)
+        r1 = self._repull("123")
+        self.assertEqual(r1.status_code, 200, r1.text)
+        self.assertTrue(r1.json()["free"])
+        r2 = self._repull("123")
+        self.assertEqual(r2.status_code, 200, r2.text)
+        self.assertFalse(r2.json()["free"])
+        self.assertEqual(r2.json()["cost_charged"], 0)
+        # With a real price, the paid re-pull charges the wallet.
+        run(db.ensure_starting_balance(self.db_path, "123"))
+        self._patch_repull_cost(500)
+        r3 = self._repull("123")
+        self.assertEqual(r3.status_code, 200, r3.text)
+        self.assertFalse(r3.json()["free"])
+        self.assertEqual(r3.json()["cost_charged"], 500)
+        self.assertEqual(
+            run(db.get_wallet_balance(self.db_path, "123")), 500)
+        entries = run(db.get_wallet_entries(self.db_path, "123"))
+        charges = [e for e in entries if e["type"] == "card_repull"]
+        self.assertEqual(sorted(c["amount"] for c in charges),
+                         [-500, 0, 0])
+
+    def test_repull_grants_are_per_tournament_no_stacking(self):
+        # Two active tournaments = two free re-rolls; using one
+        # leaves the other. They do not accumulate beyond the
+        # tournaments the player is in.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._register("123", self.t_open)
+        self._register("123", self.t_inprog)
+        self._fake_bonus_roll(False)
+        self.assertEqual(run(db.count_free_repulls_available(
+            self.db_path, GUILD, "123")), 2)
+        r1 = self._repull("123")
+        self.assertTrue(r1.json()["free"])
+        self.assertEqual(r1.json()["card"]["free_repulls_available"],
+                         1)
+        r2 = self._repull("123")
+        self.assertTrue(r2.json()["free"])
+        self.assertEqual(r2.json()["card"]["free_repulls_available"],
+                         0)
+        r3 = self._repull("123")
+        self.assertFalse(r3.json()["free"])
+
+    def test_repull_grant_expires_when_tournament_ends(self):
+        # Use it or lose it: an unused grant expires when its
+        # tournament ends — a completed tournament gives no free
+        # re-pull, and a second active tournament still does.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._register("123", self.t_open)
+        self._register("123", self.t_inprog)
+        run(db.set_tournament_status(self.db_path, self.t_open,
+                                     "completed"))
+        self.assertEqual(run(db.count_free_repulls_available(
+            self.db_path, GUILD, "123")), 1)
+        self._fake_bonus_roll(False)
+        r = self._repull("123")
+        self.assertTrue(r.json()["free"])
+        self.assertEqual(run(db.count_free_repulls_available(
+            self.db_path, GUILD, "123")), 0)
+        # The completed tournament's grant is gone for good.
+        run(db.set_tournament_status(self.db_path, self.t_inprog,
+                                     "completed"))
+        self.assertEqual(run(db.count_free_repulls_available(
+            self.db_path, GUILD, "123")), 0)
+        r = self._repull("123")
+        self.assertFalse(r.json()["free"])
+
+    def test_repull_insufficient_balance_402_consumes_nothing(self):
+        # No free grant (not registered anywhere) and a price above
+        # the balance: 402 — and nothing is consumed: no snapshot,
+        # no ledger row, the card untouched.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self.assertEqual(
+            run(db.get_wallet_balance(self.db_path, "123")), 1000)
+        self._patch_repull_cost(1500)
+        r = self._repull("123")
+        self.assertEqual(r.status_code, 402, r.text)
+        self.assertEqual(r.json()["code"], "insufficient_credits")
+        self.assertEqual(r.json()["cost"], 1500)
+        self.assertEqual(r.json()["balance"], 1000)
+        self.assertEqual(run(db.list_card_versions(
+            self.db_path, GUILD, "123")), [])
+        entries = run(db.get_wallet_entries(self.db_path, "123"))
+        self.assertEqual(
+            [e for e in entries if e["type"] == "card_repull"], [])
+        card = run(db.get_player_card(self.db_path, GUILD, "123"))
+        self.assertEqual(card["stats"]["strokes_gained"], 8.26)
+
+    def test_repull_503_consumes_nothing(self):
+        # Golf+ unreachable: 503 — the free grant is NOT consumed,
+        # no snapshot, no ledger row, the card untouched; a retry
+        # once Golf+ is back goes through as the free re-pull.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._register("123", self.t_open)
+        self._fake_stats(None)  # Golf+ unreachable at re-pull time.
+        r = self._repull("123")
+        self.assertEqual(r.status_code, 503, r.text)
+        self.assertEqual(r.json()["code"], "golfplus_unavailable")
+        self.assertEqual(run(db.count_free_repulls_available(
+            self.db_path, GUILD, "123")), 1)
+        self.assertEqual(run(db.list_card_versions(
+            self.db_path, GUILD, "123")), [])
+        entries = run(db.get_wallet_entries(self.db_path, "123"))
+        self.assertEqual(
+            [e for e in entries if e["type"] == "card_repull"], [])
+        card = run(db.get_player_card(self.db_path, GUILD, "123"))
+        self.assertEqual(card["stats"]["strokes_gained"], 8.26)
+        self._fake_stats(RANKS_PAYLOAD)
+        self._fake_bonus_roll(False)
+        r = self._repull("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["free"])
+
+    def test_repull_foil_bonus_triggers_and_ignores_budget(self):
+        # Foil portrait bonus (Cayden, 2026-12-10): a foil pull
+        # with a won 1-in-5 roll schedules a bonus portrait
+        # regeneration at a championship venue — and the bonus does
+        # NOT consume the portrait budget: the player here has
+        # already used all 3 grace-window regens (locked for a
+        # normal generation), yet the bonus still runs, and the
+        # generation history count does not move.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._register("123", self.t_open)
+        # 4 successful generations inside the 3-week window = all
+        # 3 grace regens used: a normal generation is locked now.
+        for i in range(4):
+            run(db.save_generated_portrait(
+                self.db_path, GUILD, "123", b"old-bytes", "image/png"))
+        self.assertEqual(len(run(db.list_portrait_generations(
+            self.db_path, GUILD, "123"))), 4)
+        elig = run(db.portrait_eligibility(self.db_path, GUILD, "123"))
+        self.assertFalse(elig["allowed"])
+        self._fake_foil_roll(1)
+        self._fake_bonus_roll(True)
+        self._capture_bonus_schedule()
+        self._fake_generate_from_prompt()
+        self._set_fake_key()
+        r = self._repull("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(body["foil_tier"], 1)
+        self.assertTrue(body["portrait_bonus"])
+        # The card JSON already reads 'pending' — marked
+        # synchronously by the trigger, so the app's polling picks
+        # it up.
+        self.assertEqual(body["card"]["portrait_status"], "pending")
+        # The bonus was scheduled (not a normal generation).
+        self.assertEqual(len(self.scheduled), 1)
+        did, force, bonus, scene = self.scheduled[0]
+        self.assertEqual(did, "123")
+        self.assertFalse(force)
+        self.assertTrue(bonus)
+        self.assertIn(scene, main.cards.CHAMPIONSHIP_VENUE_SCENES)
+        # Drive the worker directly: it runs DESPITE the lock.
+        outcome = run(main._generate_portrait_for_player(
+            main.GUILD_ID, "123", bonus=True,
+            championship_scene=scene))
+        self.assertEqual(outcome, "ready")
+        # The prompt is the championship-venue scene.
+        self.assertEqual(len(self.generate_from_prompt_calls), 1)
+        prompt = self.generate_from_prompt_calls[0]["prompt"]
+        self.assertIn(scene, prompt)
+        self.assertIn("crowds cheering in the grandstands", prompt)
+        self.assertIn("FULL-BODY", prompt)
+        # Budget untouched: the history count did not move, and the
+        # portrait itself is the new bonus image.
+        self.assertEqual(len(run(db.list_portrait_generations(
+            self.db_path, GUILD, "123"))), 4)
+        portrait = run(db.get_generated_portrait(
+            self.db_path, GUILD, "123"))
+        self.assertEqual(portrait["status"], "ready")
+        self.assertEqual(portrait["image"], b"bonus-portrait-bytes")
+
+    def test_repull_foil_bonus_failure_counts_no_strike(self):
+        # A failed bonus never counts a strike toward the 3-in-a-row
+        # limit: the bonus is free, its failure costs nothing.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._set_fake_key()
+        orig = main.generate_portrait_image_from_prompt
+
+        async def failing(prompt, *, api_key=None, model=None):
+            raise RuntimeError("boom")
+
+        main.generate_portrait_image_from_prompt = failing
+        self.addCleanup(setattr, main,
+                        "generate_portrait_image_from_prompt", orig)
+        outcome = run(main._generate_portrait_for_player(
+            main.GUILD_ID, "123", bonus=True,
+            championship_scene="Augusta National"))
+        self.assertEqual(outcome, "failed")
+        portrait = run(db.get_generated_portrait(
+            self.db_path, GUILD, "123"))
+        self.assertEqual(portrait["status"], "failed")
+        self.assertEqual(portrait["attempts"], 0)
+        self.assertFalse(portrait["needs_new_photo"])
+
+    def test_repull_foil_bonus_skipped_for_placed_portrait(self):
+        # Placed portraits never generate — a placed player skips
+        # the bonus even when the foil + 1-in-5 both hit.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._register("123", self.t_open)
+        self._fake_foil_roll(1)
+        self._fake_bonus_roll(True)
+        self._capture_bonus_schedule()
+        with mock.patch.object(main.cards, "AVATAR_PORTRAITS",
+                               frozenset({"123"})):
+            r = self._repull("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["foil_tier"], 1)
+        self.assertFalse(r.json()["portrait_bonus"])
+        self.assertEqual(self.scheduled, [])
+
+    def test_repull_no_bonus_without_foil(self):
+        # No foil, no bonus roll: a 1-in-5 win means nothing when
+        # the re-pull did not land a foil.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._register("123", self.t_open)
+        self._fake_foil_roll(0)
+        self._fake_bonus_roll(True)
+        self._capture_bonus_schedule()
+        r = self._repull("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["foil_tier"], 0)
+        self.assertFalse(r.json()["portrait_bonus"])
+        self.assertEqual(self.scheduled, [])
+
+    def test_repull_bonus_skipped_with_nothing_to_generate_from(self):
+        # No likeness on file and no stored features: the bonus
+        # skips silently — the re-pull itself still succeeds.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._register("123", self.t_open)
+        run(db._execute(
+            self.db_path,
+            "UPDATE player_cards SET avatar_features_json = '{}'"
+            " WHERE discord_id = '123'"))
+        self._fake_foil_roll(1)
+        self._fake_bonus_roll(True)
+        self._capture_bonus_schedule()
+        r = self._repull("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["foil_tier"], 1)
+        self.assertFalse(r.json()["portrait_bonus"])
+        self.assertEqual(self.scheduled, [])
+
+    def test_get_my_card_carries_free_repulls(self):
+        # The card JSON carries the server-driven re-pull cost and
+        # the free re-pulls remaining, so the Profile dialog can say
+        # "free" vs "costs N credits".
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._register("123", self.t_open)
+        r = self.client.get("/api/players/me/card",
+                            headers=self.h("123"))
+        self.assertEqual(r.status_code, 200, r.text)
+        card = r.json()["card"]
+        self.assertEqual(card["repull_cost_credits"], 0)
+        self.assertEqual(card["free_repulls_available"], 1)
+        self._fake_bonus_roll(False)
+        self._repull("123")
+        r = self.client.get("/api/players/me/card",
+                            headers=self.h("123"))
+        self.assertEqual(r.json()["card"]["free_repulls_available"],
+                         0)
+
     def test_old_schema_migrates_card_regenerations(self):
         # Cayden, 2026-12-10 13:15 MST: card_regenerations gains an
         # autoincrement id + cost_charged (one row per regen — the
@@ -1110,6 +1533,68 @@ class CardsApiTestCase(ApiTestCase):
             legacy, GUILD, "123", cost_charged=250)))
         self.assertEqual(run(db.count_card_regenerations_this_season(
             legacy, GUILD, "123")), 2)
+
+    def test_old_schema_migrates_wallet_ledger_card_repull(self):
+        # The wallet_ledger type CHECK gains 'card_repull'
+        # (Cayden, 2026-12-10): a live DB predates the type — the
+        # CHECK bit the regen build before, so init_db must rebuild
+        # the table, preserving every row, and a 'card_repull'
+        # entry must then record.
+        import os
+        import tempfile
+
+        import aiosqlite
+
+        async def build_legacy():
+            fd, legacy = tempfile.mkstemp(suffix=".db")
+            os.close(fd)
+            async with aiosqlite.connect(legacy) as con:
+                await con.execute(
+                    """CREATE TABLE wallet_ledger(
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      player_discord_id TEXT NOT NULL,
+                      amount INTEGER NOT NULL,
+                      type TEXT NOT NULL CHECK(type IN
+                        ('starting_balance', 'purse_earning',
+                         'bet_stake', 'bet_payout', 'adjustment',
+                         'card_regen')),
+                      tournament_id INTEGER,
+                      round_id INTEGER,
+                      description TEXT,
+                      created_at TEXT NOT NULL
+                    )"""
+                )
+                await con.execute(
+                    "INSERT INTO wallet_ledger (player_discord_id,"
+                    " amount, type, description, created_at)"
+                    " VALUES ('123', 1000, 'starting_balance',"
+                    " 'Welcome bonus', '2026-12-10T10:00:00')")
+                await con.execute(
+                    "INSERT INTO wallet_ledger (player_discord_id,"
+                    " amount, type, description, created_at)"
+                    " VALUES ('123', 0, 'card_regen',"
+                    " 'Card regeneration — GGA-S1-0001',"
+                    " '2026-12-10T11:00:00')")
+                await con.commit()
+            return legacy
+
+        legacy = run(build_legacy())
+        self.addCleanup(os.remove, legacy)
+        run(db.init_db(legacy))  # must migrate, not lose rows
+        entries = run(db.get_wallet_entries(legacy, "123"))
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(
+            sorted(e["type"] for e in entries),
+            ["card_regen", "starting_balance"])
+        # And a 'card_repull' entry records on the migrated table.
+        entry_id = run(db.add_wallet_entry(
+            legacy, "123", 0, "card_repull",
+            description="Card re-pull — GGA-S1-0001"))
+        self.assertGreater(entry_id, 0)
+        entries = run(db.get_wallet_entries(legacy, "123"))
+        self.assertEqual(
+            [e for e in entries if e["type"] == "card_repull"][0]
+            ["amount"], 0)
 
     def test_old_schema_migrates_foil_tier_columns(self):
         # Foil tiers (Cayden, 2026-12-10 14:41 MST):

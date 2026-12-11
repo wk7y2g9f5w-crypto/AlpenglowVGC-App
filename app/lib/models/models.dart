@@ -1915,6 +1915,24 @@ class TradingCard {
   /// regen confirmation dialog; defaults to 0 on older responses.
   final int regenCostCredits;
 
+  /// Cost of a player card re-pull, in Wallet credits, from the
+  /// card JSON (`repull_cost_credits`, Cayden 2026-12-10 10:19
+  /// MST): 0 for now — free — server-driven so raising it later is
+  /// one constant on the server. Shown in the re-pull confirmation
+  /// dialog; defaults to 0 on older responses. A different cost
+  /// from the Cayden-only regen.
+  final int repullCostCredits;
+
+  /// Free card re-pulls remaining, from the card JSON
+  /// (`free_repulls_available`, Cayden 2026-12-10 10:39 MST): 1
+  /// free re-roll per tournament the player is registered in,
+  /// no stacking — an unused grant expires when its tournament
+  /// ends. The Profile dialog says "free" when this is above 0,
+  /// otherwise it shows the re-pull cost. Defaults to 0 on older
+  /// responses (and on other players' cards, where it is not
+  /// shown).
+  final int freeRepullsAvailable;
+
   /// Foil tier (Cayden, 2026-12-10 14:41 MST): 0 = no foil,
   /// 1 = basic holo, 2 = Full art holo (full-body portrait on a
   /// course scene), 3 = Tier 2 with rainbow foil, 4 = full art
@@ -1961,6 +1979,8 @@ class TradingCard {
     this.hasCardPhoto = false,
     this.avatarSource,
     this.regenCostCredits = 0,
+    this.repullCostCredits = 0,
+    this.freeRepullsAvailable = 0,
     this.foilTier = 0,
     this.hideStats = false,
     this.statsHidden = false,
@@ -2021,6 +2041,9 @@ class TradingCard {
               ? (j['avatar_source'] as String).trim()
               : null,
       regenCostCredits: (j['regen_cost_credits'] as num?)?.toInt() ?? 0,
+      repullCostCredits: (j['repull_cost_credits'] as num?)?.toInt() ?? 0,
+      freeRepullsAvailable:
+          (j['free_repulls_available'] as num?)?.toInt() ?? 0,
       foilTier: (j['foil_tier'] as num?)?.toInt() ?? 0,
       hideStats: j['hide_stats'] == true,
       statsHidden: j['stats_hidden'] == true,
@@ -2055,6 +2078,41 @@ class TradingCard {
   /// [nextPortraitEligibleAt]. The Profile photo section shows
   /// 'Your portrait is set until' plus the date in this state.
   bool get portraitLocked => nextPortraitEligibleAt != null;
+}
+
+/// Result of re-pulling your own card (POST
+/// /api/players/me/card/repull, Cayden 2026-12-10 10:19 MST):
+/// the re-pulled card, whether it used a free grant, what it cost,
+/// the foil tier it landed, and whether a foil portrait bonus was
+/// scheduled (avatar on a green at a championship venue — the
+/// portrait itself arrives later, via the pending-portrait poll).
+class CardRepullResult {
+  final TradingCard card;
+  final bool free;
+  final int costCharged;
+  final int foilTier;
+  final bool portraitBonus;
+
+  const CardRepullResult({
+    required this.card,
+    required this.free,
+    required this.costCharged,
+    required this.foilTier,
+    required this.portraitBonus,
+  });
+
+  factory CardRepullResult.fromJson(Map<String, dynamic> j) {
+    final cardRaw = j['card'];
+    return CardRepullResult(
+      card: cardRaw is Map<String, dynamic>
+          ? TradingCard.fromJson(cardRaw)
+          : TradingCard.fromJson(<String, dynamic>{}),
+      free: j['free'] == true,
+      costCharged: (j['cost_charged'] as num?)?.toInt() ?? 0,
+      foilTier: (j['foil_tier'] as num?)?.toInt() ?? 0,
+      portraitBonus: j['portrait_bonus'] == true,
+    );
+  }
 }
 
 /// The crew portrait queue from GET /api/cards/portrait-queue:

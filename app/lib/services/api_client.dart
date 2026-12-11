@@ -840,6 +840,28 @@ class ApiClient {
     return TradingCard.fromJson(card);
   }
 
+  /// Re-pull the caller's OWN card in place (POST
+  /// /api/players/me/card/repull, Cayden 2026-12-10 10:19 MST):
+  /// fresh Golf+ stats, rarity recompute, foil re-roll, same
+  /// serial — the old version is saved to history first. 1 free
+  /// re-roll per tournament the player is registered in, no
+  /// stacking; extra re-pulls cost the server-driven price (0 for
+  /// now). A foil pull gets a 1-in-5 shot at a bonus portrait
+  /// regeneration at a championship venue (scheduled in the
+  /// background — the response never waits for it). Throws
+  /// ApiException with code "card_not_found" (no card yet),
+  /// "insufficient_credits" (402, paid re-pull unaffordable) or
+  /// "golfplus_unavailable" (503, Golf+ unreachable — nothing
+  /// consumed).
+  Future<CardRepullResult> repullMyTradingCard() async {
+    final body = await _post('/api/players/me/card/repull');
+    if (body is! Map<String, dynamic>) {
+      throw ApiException('Card re-pull returned no card',
+          statusCode: 200);
+    }
+    return CardRepullResult.fromJson(body);
+  }
+
   /// Mint the caller's card from a Golf+ username typed in the app
   /// (POST /api/players/me/card/mint-by-username). Cayden
   /// (2026-12-09): being in the Discord server plus a Golf+ username
