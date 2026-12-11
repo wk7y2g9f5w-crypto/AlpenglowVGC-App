@@ -918,8 +918,7 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                 style: const TextStyle(
                     color: Colors.white70, fontSize: 14)),
             Text(formatDateRange(t.startDate, t.endDate),
-                style: const TextStyle(
-                    color: Colors.white70, fontSize: 14)),
+                style: courseArtDateStyle(14)),
             Text(
                 t.season != null
                     ? '🏆 Season: ${t.season!.name}'
@@ -945,15 +944,28 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
               const SizedBox(height: 8),
               ...t.rounds.map((r) => Padding(
                     padding: const EdgeInsets.only(top: 2),
-                    child: Text(
-                      [
-                        'Round ${r.roundNumber}',
-                        if (r.course != null) r.course!,
-                        if (r.settingsSummary.isNotEmpty) r.settingsSummary,
-                        if (r.datesSummary.isNotEmpty) r.datesSummary,
-                      ].join(' · '),
-                      style: const TextStyle(
-                          color: Colors.white70, fontSize: 13),
+                    child: Text.rich(
+                      TextSpan(
+                        style: const TextStyle(
+                            color: Colors.white70, fontSize: 13),
+                        children: [
+                          TextSpan(
+                            text: [
+                              'Round ${r.roundNumber}',
+                              if (r.course != null) r.course!,
+                              if (r.settingsSummary.isNotEmpty)
+                                r.settingsSummary,
+                            ].join(' · '),
+                          ),
+                          if (r.datesSummary.isNotEmpty) ...[
+                            const TextSpan(text: ' · '),
+                            TextSpan(
+                              text: r.datesSummary,
+                              style: courseArtDateStyle(13),
+                            ),
+                          ],
+                        ],
+                      ),
                     ),
                   )),
             ],

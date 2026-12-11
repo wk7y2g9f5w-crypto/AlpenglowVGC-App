@@ -75,6 +75,19 @@ const courseArtOverlay = LinearGradient(
   ],
 );
 
+/// Tournament dates over course art (Cayden, 2026-12-11): bright
+/// gold instead of muted white, bold with a dark shadow so the dates
+/// stay easy to pick out over sky, sand, and sunset cover photos.
+TextStyle courseArtDateStyle(double fontSize) => TextStyle(
+      color: const Color(0xFFFFD54F),
+      fontSize: fontSize,
+      fontWeight: FontWeight.w700,
+      shadows: const [
+        Shadow(color: Colors.black, blurRadius: 4, offset: Offset(0, 1)),
+        Shadow(color: Colors.black54, blurRadius: 8),
+      ],
+    );
+
 /// Fallback gradient for courses with no bundled artwork.
 const courseArtFallback = LinearGradient(
   begin: Alignment.topLeft,

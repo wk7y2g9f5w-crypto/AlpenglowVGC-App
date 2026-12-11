@@ -233,11 +233,23 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
                                         fontSize: 17,
                                         color: Colors.white)),
                                 const SizedBox(height: 4),
-                                Text(
-                                    '${t.course ?? 'Course TBD'} · ${formatDateRange(t.startDate, t.endDate)}',
+                                Text.rich(
+                                  TextSpan(
                                     style: const TextStyle(
                                         color: Colors.white70,
-                                        fontSize: 13)),
+                                        fontSize: 13),
+                                    children: [
+                                      TextSpan(
+                                          text:
+                                              '${t.course ?? 'Course TBD'} · '),
+                                      TextSpan(
+                                        text: formatDateRange(
+                                            t.startDate, t.endDate),
+                                        style: courseArtDateStyle(13),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                                 const SizedBox(height: 8),
                                 Row(
                                   children: [
