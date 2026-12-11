@@ -60,6 +60,14 @@ class TempDbTest(unittest.IsolatedAsyncioTestCase):
         await db.add_team_member(self.db_path, team_id, creator)
         return team_id
 
+    async def _raw_placeholder(self, team_id, name):
+        # Simulate a roster seeded before existing players were swept.
+        await db._execute(
+            self.db_path,
+            "INSERT INTO team_placeholders"
+            " (team_id, placeholder_name, created_at) VALUES (?,?,?)",
+            (team_id, name, db.utcnow_iso()))
+
 
 class TestPlaceholders(TempDbTest):
     async def test_add_and_list_placeholders(self):
@@ -137,18 +145,20 @@ class TestPlaceholders(TempDbTest):
         self.assertEqual(
             len([m for m in members if m["discord_id"] == "99"]), 1)
 
-    async def test_claim_noop_when_already_real_member(self):
+    async def test_claim_cleans_redundant_placeholder_for_real_member(self):
         tid = await self._gga_tournament()
         team_id = await self._team(tid)
         await db.add_team_member(self.db_path, team_id, "99")
-        # A placeholder under the same handle is left alone when the
-        # player is already a real member of that team.
+        # A redundant placeholder beside the real member is removed
+        # and the member's registration is ensured.
         await db.add_team_placeholder(self.db_path, team_id, "GhostPlayer")
         self.assertEqual(
-            await db.claim_placeholders(self.db_path, "99", "GhostPlayer"),
-            [])
+            len(await db.claim_placeholders(
+                self.db_path, "99", "GhostPlayer")),
+            1)
         self.assertEqual(
-            len(await db.get_team_placeholders(self.db_path, team_id)), 1)
+            await db.get_team_placeholders(self.db_path, team_id), [])
+        self.assertTrue(await db.is_registered(self.db_path, tid, "99"))
 
     async def test_claim_empty_handle_noop(self):
         tid = await self._gga_tournament()
@@ -269,6 +279,181 @@ class TestWaitlist(TempDbTest):
         self.assertEqual(entries[0]["display_name"], "Fifty Five")
         # The player's current handle wins over the join-time snapshot.
         self.assertEqual(entries[0]["golfplus_handle"], "LiveHandle")
+
+
+
+
+class TestExistingPlayerPlaceholders(TempDbTest):
+    async def test_init_db_sweeps_existing_player_across_tournaments(self):
+        await db.upsert_player(self.db_path, "99", "Cayden")
+        await db.set_golfplus_handle(self.db_path, "99", "Alumec")
+        teams = []
+        for creator in ("1", "3"):
+            tid = await self._gga_tournament()
+            team_id = await self._team(tid, name="Raiders", creator=creator)
+            await self._raw_placeholder(team_id, "alumec")
+            teams.append((tid, team_id))
+        await db.init_db(self.db_path)
+        for tid, team_id in teams:
+            self.assertEqual(
+                await db.get_team_placeholders(self.db_path, team_id), [])
+            self.assertTrue(
+                await db.is_real_team_member(self.db_path, tid, "99"))
+            self.assertTrue(await db.is_registered(self.db_path, tid, "99"))
+
+    async def test_adding_placeholder_places_existing_real_player(self):
+        await db.upsert_player(self.db_path, "99", "Cayden")
+        await db.set_golfplus_handle(self.db_path, "99", "Alumec")
+        tid = await self._gga_tournament()
+        team_id = await self._team(tid, name="Raiders")
+        self.assertTrue(
+            await db.add_team_placeholder(self.db_path, team_id, "ALUMEC"))
+        self.assertEqual(
+            await db.get_team_placeholders(self.db_path, team_id), [])
+        self.assertTrue(await db.is_real_team_member(self.db_path, tid, "99"))
+        self.assertTrue(await db.is_registered(self.db_path, tid, "99"))
+        self.assertFalse(
+            await db.add_team_placeholder(self.db_path, team_id, "Alumec"))
+
+    async def test_non_gga_placeholder_stays_name_only(self):
+        await db.upsert_player(self.db_path, "99", "Cayden")
+        await db.set_golfplus_handle(self.db_path, "99", "Alumec")
+        tid = await self._pro_tournament()
+        team_id = await self._team(tid)
+        self.assertTrue(
+            await db.add_team_placeholder(self.db_path, team_id, "Alumec"))
+        self.assertEqual(
+            len(await db.get_team_placeholders(self.db_path, team_id)), 1)
+        self.assertFalse(
+            await db.is_real_team_member(self.db_path, tid, "99"))
+
+    async def test_set_golfplus_handle_claims_for_every_caller(self):
+        # App profile, in-app verification, Discord gate/onboarding and
+        # /link_golfplus all funnel through set_golfplus_handle.
+        tid = await self._gga_tournament()
+        team_id = await self._team(tid, name="Raiders")
+        await db.add_team_placeholder(self.db_path, team_id, "NewPlayer")
+        await db.upsert_player(self.db_path, "99", "New")
+        await db.set_golfplus_handle(self.db_path, "99", "newplayer")
+        self.assertEqual(
+            await db.get_team_placeholders(self.db_path, team_id), [])
+        self.assertTrue(await db.is_real_team_member(self.db_path, tid, "99"))
+        self.assertTrue(await db.is_registered(self.db_path, tid, "99"))
+
+    async def test_verified_duplicate_wins_over_unverified_handle(self):
+        await db.upsert_player(self.db_path, "88", "Verified")
+        await db.set_golfplus_handle(self.db_path, "88", "GhostPlayer")
+        await db.save_gate_profile(
+            self.db_path, "guild1", "88", "GhostPlayer", 123, None, [])
+        tid = await self._gga_tournament()
+        team_id = await self._team(tid, name="Raiders")
+        await self._raw_placeholder(team_id, "GhostPlayer")
+        await db.upsert_player(self.db_path, "77", "Duplicate")
+        await db.set_golfplus_handle(self.db_path, "77", "ghostplayer")
+        self.assertEqual(
+            len(await db.get_team_placeholders(self.db_path, team_id)), 1)
+        claimed = await db.claim_placeholders_for_existing_players(
+            self.db_path)
+        self.assertEqual([c["discord_id"] for c in claimed], ["88"])
+        self.assertTrue(await db.is_real_team_member(self.db_path, tid, "88"))
+        self.assertFalse(await db.is_real_team_member(self.db_path, tid, "77"))
+
+    async def test_production_repair_script_hulk_and_idempotence(self):
+        import importlib.util
+        from pathlib import Path
+
+        tools = Path(__file__).resolve().parents[2] / "tools"
+
+        def load(name):
+            spec = importlib.util.spec_from_file_location(
+                name, tools / f"{name}.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        self.assertEqual(
+            load("create_gga_teams_season1").TEAMS["Cowboys"],
+            ["Storey", "Bdog420.2022", "Hulk0331"])
+        repair_script = load("repair_gga_teams_placeholders")
+
+        for uid, handle in (("99", "Alumec"), ("98", "Hulk0331")):
+            await db.upsert_player(self.db_path, uid, handle)
+            await db.set_golfplus_handle(self.db_path, uid, handle)
+        for creator, conflict in (("1", False), ("3", True)):
+            tid = await self._gga_tournament()
+            raiders = await self._team(tid, name="Raiders", creator=creator)
+            cowboys = await db.create_team(
+                self.db_path, tid, "Cowboys", creator)
+            await self._raw_placeholder(raiders, "Alumec")
+            await self._raw_placeholder(cowboys, "Hulk31")
+            if conflict:
+                await self._raw_placeholder(cowboys, "Hulk0331")
+
+        first = await repair_script.repair(self.db_path, guild_id="guild1")
+        self.assertEqual(first["hulk_renamed"], 1)
+        self.assertEqual(first["hulk_duplicates_removed"], 1)
+        self.assertEqual(first["claimed_this_run"], 4)
+        self.assertEqual(first["alumec_raiders_memberships"], 2)
+        self.assertEqual(first["alumec_placeholders_remaining"], 0)
+        self.assertEqual(first["hulk31_cowboys_placeholders"], 0)
+        self.assertEqual(first["hulk0331_cowboys_placeholders"], 0)
+        self.assertEqual(first["hulk0331_cowboys_memberships"], 2)
+        second = await repair_script.repair(self.db_path, guild_id="guild1")
+        self.assertEqual(second["claimed_this_run"], 0)
+        self.assertEqual(second["hulk_renamed"], 0)
+
+    async def test_automatic_league_registrations(self):
+        async def event(name, league):
+            return await db.create_tournament(
+                self.db_path, "guild1", name, "stroke", 18,
+                "Pebble Beach Golf Links", PARS_18, "", "admin",
+                league=league)
+        pro = await event("Pro", "protour")
+        accessible = await event("Accessible", "ggaccessible")
+        completed = await event("Old Accessible", "ggaccessible")
+        await db.upsert_player(self.db_path, "old", "Old")
+        await db.register_player(self.db_path, completed, "old")
+        await db.set_tournament_status(self.db_path, completed, "completed")
+
+        await db.upsert_player(self.db_path, "10", "Accessible")
+        await db.set_golfplus_handle(self.db_path, "10", "AccessibleOnly")
+        await db.upsert_player(self.db_path, "11", "Alumec")
+        await db.set_golfplus_handle(self.db_path, "11", "Alumec")
+        await db.save_gate_profile(
+            self.db_path, "guild1", "11", "Alumec", 123, -5.9,
+            ["protour", "ggaccessible"])
+        await db.upsert_player(self.db_path, "12", "No Handle")
+        self.assertTrue(await db.is_registered(self.db_path, accessible, "10"))
+        self.assertFalse(await db.is_registered(self.db_path, pro, "10"))
+        self.assertTrue(await db.is_registered(self.db_path, accessible, "11"))
+        self.assertTrue(await db.is_registered(self.db_path, pro, "11"))
+        self.assertFalse(await db.is_registered(self.db_path, accessible, "12"))
+
+        # Handicap worsening never loses ProTour.
+        await db.save_gate_profile(
+            self.db_path, "guild1", "11", "Alumec", 123, 12,
+            ["ggaccessible"])
+        self.assertTrue(await db.is_registered(self.db_path, pro, "11"))
+
+        # New events pull everyone eligible; league edits re-sync.
+        new_pro = await event("New Pro", "protour")
+        editable = await event("Editable", "ggaccessible")
+        self.assertTrue(await db.is_registered(self.db_path, new_pro, "11"))
+        self.assertTrue(await db.is_registered(self.db_path, editable, "10"))
+        await db.update_tournament(self.db_path, editable, league="protour")
+        self.assertFalse(await db.is_registered(self.db_path, editable, "10"))
+        self.assertTrue(await db.is_registered(self.db_path, editable, "11"))
+
+        # Teams is roster-only, and completed history is untouched.
+        teams = await self._gga_tournament()
+        team = await db.create_team(self.db_path, teams, "Raiders", "admin")
+        await db.add_team_member(self.db_path, team, "11")
+        await db.register_player(self.db_path, teams, "10")
+        await db.sync_automatic_registrations(self.db_path)
+        self.assertTrue(await db.is_registered(self.db_path, teams, "11"))
+        self.assertFalse(await db.is_registered(self.db_path, teams, "10"))
+        self.assertTrue(await db.is_registered(self.db_path, completed, "old"))
+        self.assertFalse(await db.is_registered(self.db_path, completed, "11"))
 
 
 if __name__ == "__main__":

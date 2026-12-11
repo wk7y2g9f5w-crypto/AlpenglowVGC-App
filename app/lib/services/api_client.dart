@@ -272,14 +272,6 @@ class ApiClient {
         .toList();
   }
 
-  Future<Map<String, dynamic>> register(String tournamentId) async {
-    final body = await _post('/api/tournaments/$tournamentId/register');
-    return (body as Map<String, dynamic>? ?? {});
-  }
-
-  Future<void> unregister(String tournamentId) async {
-    await _delete('/api/tournaments/$tournamentId/register');
-  }
 
   /// Edit tournament details (crew). Only include keys that changed.
   Future<Tournament> editTournament(
@@ -406,12 +398,13 @@ class ApiClient {
   }
 
   // --- GGA Teams: placeholders + waitlist (Cayden 2026-12-10) -----------
-  // GGA Teams squads are admin-managed. Placeholders are invited names
+  // GGA Teams squads are admin-managed. Placeholders are Golf+ names
   // (not real players): a member row with a null discord_id and
   // is_placeholder true. The waitlist is where unteamed players wait
   // for an admin to place them.
 
-  /// Add an invited placeholder to a team (admin only). Returns the
+  /// Add a player by Golf+ name (real member if already in the app,
+  /// otherwise a placeholder) to a team (admin only). Returns the
   /// updated team JSON.
   Future<Map<String, dynamic>> addTeamPlaceholder(
       String tournamentId, int teamId, String placeholderName) async {
@@ -421,7 +414,7 @@ class ApiClient {
     return (body as Map<String, dynamic>?) ?? {};
   }
 
-  /// Remove an invited placeholder from a team (admin only). Returns
+  /// Remove a placeholder from a team (admin only). Returns
   /// the updated team JSON.
   Future<Map<String, dynamic>> removeTeamPlaceholder(
       String tournamentId, int teamId, String placeholderName) async {
@@ -436,6 +429,23 @@ class ApiClient {
       String tournamentId, int teamId, String discordId) async {
     final body = await _delete(
         '/api/tournaments/$tournamentId/teams/$teamId/members/${Uri.encodeComponent(discordId)}');
+    return (body as Map<String, dynamic>?) ?? {};
+  }
+
+  /// Admin Manage roster data for a GGA Teams team: season scope,
+  /// submitted-card warning, every app player, and move destinations.
+  Future<Map<String, dynamic>> getGgaRosterAdmin(
+      String tournamentId, int teamId) async {
+    final body =
+        await _get('/api/tournaments/$tournamentId/teams/$teamId/roster-admin');
+    return (body as Map<String, dynamic>?) ?? {};
+  }
+
+  /// One admin roster correction across every event in the season.
+  Future<Map<String, dynamic>> changeGgaRoster(
+      String tournamentId, int teamId, Map<String, dynamic> change) async {
+    final body = await _post(
+        '/api/tournaments/$tournamentId/teams/$teamId/roster-admin', change);
     return (body as Map<String, dynamic>?) ?? {};
   }
 

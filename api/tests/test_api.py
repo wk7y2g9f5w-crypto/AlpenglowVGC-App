@@ -201,30 +201,37 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(by_name["API Open"]["green_speed"], "pro")
         self.assertEqual(by_name["API Open"]["holes"], 18)
 
+    def _place_protour(self, uid, handle="ProPlayer"):
+        run(db.set_golfplus_handle(self.db_path, uid, handle))
+        run(db.save_gate_profile(
+            self.db_path, GUILD, uid, handle, 123, -5.9,
+            ["protour", "ggaccessible"]))
+
     def test_register_happy(self):
         self.with_tz("123")
+        self._place_protour("123")
+        # No button/manual step: placement already put them in.
+        self.assertTrue(run(db.is_registered(self.db_path, self.t_open, "123")))
         r = self.client.post(f"/api/tournaments/{self.t_open}/register",
                              headers=self.h("123"))
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json(), {"registered": True, "already": False})
-        self.assertTrue(run(db.is_registered(self.db_path, self.t_open, "123")))
+        self.assertEqual(r.json(), {"registered": True, "already": True})
 
     def test_register_sets_registered_flag(self):
         self.with_tz("123")
-        self.client.post(f"/api/tournaments/{self.t_open}/register",
-                         headers=self.h("123"))
+        self._place_protour("123")
         r = self.client.get("/api/tournaments", headers=self.h("123"))
         by_name = {t["name"]: t for t in r.json()}
         self.assertTrue(by_name["API Open"]["registered"])
 
     def test_register_already(self):
         self.with_tz("123")
-        self.client.post(f"/api/tournaments/{self.t_open}/register",
-                         headers=self.h("123"))
+        # A Golf+ name alone does not prove ProTour placement.
+        run(db.set_golfplus_handle(self.db_path, "123", "AccessibleOnly"))
         r = self.client.post(f"/api/tournaments/{self.t_open}/register",
                              headers=self.h("123"))
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json(), {"registered": True, "already": True})
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(r.json()["code"], "not_eligible")
 
     def test_register_404_foreign_guild(self):
         self.with_tz("123")
@@ -240,36 +247,33 @@ class ApiTestCase(unittest.TestCase):
 
     def test_register_409_closed(self):
         self.with_tz("123")
+        run(db.set_tournament_status(
+            self.db_path, self.t_inprog, "completed"))
         r = self.client.post(f"/api/tournaments/{self.t_inprog}/register",
                              headers=self.h("123"))
         self.assertEqual(r.status_code, 409)
         self.assertEqual(r.json()["code"], "registration_closed")
 
     def test_register_no_timezone_ok(self):
-        # Fresh user 888 never set a timezone — registration is not
-        # gated on it anymore (Cayden 2026-10-12; unset defaults to
-        # Eastern wherever a timezone is needed).
-        r = self.client.post(f"/api/tournaments/{self.t_open}/register",
-                             headers=self.h("888"))
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json(), {"registered": True, "already": False})
+        self.client.get("/api/players/me", headers=self.h("888"))
+        self._place_protour("888", "NoTimezonePro")
+        self.assertTrue(run(db.is_registered(
+            self.db_path, self.t_open, "888")))
 
     def test_unregister(self):
         self.with_tz("123")
-        self.client.post(f"/api/tournaments/{self.t_open}/register",
-                         headers=self.h("123"))
+        self._place_protour("123")
         r = self.client.delete(f"/api/tournaments/{self.t_open}/register",
                                headers=self.h("123"))
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json(), {"registered": False})
-        self.assertFalse(run(db.is_registered(self.db_path, self.t_open, "123")))
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["code"], "automatic_registration")
+        self.assertTrue(run(db.is_registered(self.db_path, self.t_open, "123")))
 
     def test_unregister_idempotent(self):
         self.with_tz("123")
         r = self.client.delete(f"/api/tournaments/{self.t_open}/register",
                                headers=self.h("123"))
-        self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json(), {"registered": False})
+        self.assertEqual(r.status_code, 409)
 
     # -- tee times ----------------------------------------------------
     def _create(self, uid, **kw):
@@ -534,8 +538,7 @@ class ApiTestCase(unittest.TestCase):
     def test_approve_adds_player(self):
         self.with_tz("123")
         self.with_tz("456")
-        self.client.post(f"/api/tournaments/{self.t_open}/register",
-                         headers=self.h("456"))
+        run(db.register_player(self.db_path, self.t_open, "456"))
         tt_id = self._create("123").json()["id"]
         self.client.post(f"/api/tee-times/{tt_id}/request", headers=self.h("456"))
         req_id = self._pending_request_id(tt_id)

@@ -257,7 +257,7 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
                                     if (t.registered) ...[
                                       const SizedBox(width: 8),
                                       const Chip(
-                                        label: Text('REGISTERED',
+                                        label: Text("YOU'RE IN",
                                             style: TextStyle(
                                                 fontSize: 11,
                                                 fontWeight:

@@ -63,10 +63,7 @@ class WitnessRuleTestCase(ApiTestCase):
             self.db_path, GUILD, f"Witness {fmt}", fmt, 18,
             "Pebble Beach Golf Links", PARS_18, "witness", "1"))
         for uid in ["1", "2", "3", "4"]:
-            r = self.client.post(
-                f"/api/tournaments/{self.tid}/register",
-                headers=self.h(uid))
-            self.assertEqual(r.status_code, 200, r.text)
+            run(db.register_player(self.db_path, self.tid, uid))
         return self.tid
 
     def _tt(self, uid="1", **kw):

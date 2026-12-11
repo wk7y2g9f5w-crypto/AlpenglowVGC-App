@@ -9,10 +9,10 @@ import '../widgets/common.dart';
 import '../widgets/course_art.dart';
 import '../widgets/player_name.dart';
 import '../widgets/season_standings_view.dart';
-import 'profile_screen.dart';
+import 'teams_roster_admin.dart';
 import 'tee_time_detail_screen.dart';
 
-/// Tournament detail: header info, register/unregister, tabs for
+/// Tournament detail: header info, automatic eligibility, tabs for
 /// Tee Times and Leaderboard.
 class TournamentDetailScreen extends StatefulWidget {
   final AuthService auth;
@@ -32,7 +32,6 @@ class TournamentDetailScreen extends StatefulWidget {
 
 class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
   late Tournament _tournament;
-  bool _busy = false;
   bool _isCrew = false;
   bool _isAdmin = false;
 
@@ -57,75 +56,6 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
       }
     } catch (_) {
       // Flags stay false — crew actions just stay hidden.
-    }
-  }
-
-  Tournament _withRegistered(bool registered) => Tournament(
-        id: _tournament.id,
-        name: _tournament.name,
-        format: _tournament.format,
-        league: _tournament.league,
-        teamScoring: _tournament.teamScoring,
-        holes: _tournament.holes,
-        course: _tournament.course,
-        status: _tournament.status,
-        startDate: _tournament.startDate,
-        endDate: _tournament.endDate,
-        teePosition: _tournament.teePosition,
-        pinPosition: _tournament.pinPosition,
-        windStrength: _tournament.windStrength,
-        greenSpeed: _tournament.greenSpeed,
-        registered: registered,
-        pars: _tournament.pars,
-        numRounds: _tournament.numRounds,
-        rounds: _tournament.rounds,
-        myCompletedRounds: _tournament.myCompletedRounds,
-        seasons: _tournament.seasons,
-      );
-
-  Future<void> _register() async {
-    setState(() => _busy = true);
-    try {
-      final res = await _api.register(_tournament.id);
-      final already = res['already'] == true;
-      setState(() => _tournament = _withRegistered(true));
-      if (mounted) {
-        showSnack(
-            context,
-            already
-                ? 'Already registered.'
-                : 'Registered. Good luck out there!');
-      }
-    } on ApiException catch (e) {
-      if (!mounted) return;
-      if (e.code == 'timezone_required') {
-        showSnack(context, friendlyApiMessage(e), error: true);
-        Navigator.of(context).push(MaterialPageRoute(
-          builder: (_) =>
-              ProfileScreen(auth: widget.auth, settings: widget.settings),
-        ));
-      } else {
-        showSnack(context, friendlyApiMessage(e), error: true);
-      }
-    } catch (e) {
-      if (mounted) showSnack(context, 'Registration failed: $e', error: true);
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  Future<void> _unregister() async {
-    setState(() => _busy = true);
-    try {
-      await _api.unregister(_tournament.id);
-      setState(() => _tournament = _withRegistered(false));
-      if (mounted) showSnack(context, 'Unregistered.');
-    } on ApiException catch (e) {
-      if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
-    } catch (e) {
-      if (mounted) showSnack(context, 'Failed: $e', error: true);
-    } finally {
-      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -495,7 +425,6 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
       return;
     }
 
-    setState(() => _busy = true);
     try {
       if (fields.isNotEmpty) {
         final updated = await _api.editTournament(_tournament.id, fields);
@@ -514,8 +443,6 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
       if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
     } catch (e) {
       if (mounted) showSnack(context, 'Update failed: $e', error: true);
-    } finally {
-      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -695,7 +622,6 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
     );
     if (saved != true || !mounted) return;
 
-    setState(() => _busy = true);
     try {
       Tournament? latest;
       for (var i = 0; i < rounds.length; i++) {
@@ -736,8 +662,6 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
       if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
     } catch (e) {
       if (mounted) showSnack(context, 'Update failed: $e', error: true);
-    } finally {
-      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -765,7 +689,6 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
       ),
     );
     if (ok != true || !mounted) return;
-    setState(() => _busy = true);
     try {
       await run();
       if (mounted) {
@@ -776,8 +699,6 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
       if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
     } catch (e) {
       if (mounted) showSnack(context, 'Failed: $e', error: true);
-    } finally {
-      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -825,7 +746,6 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
       ),
     );
     if (ok != true || !mounted) return;
-    setState(() => _busy = true);
     try {
       await _api.deleteTournament(_tournament.id);
       if (mounted) {
@@ -836,8 +756,6 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
       if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
     } catch (e) {
       if (mounted) showSnack(context, 'Delete failed: $e', error: true);
-    } finally {
-      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -970,42 +888,17 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                   )),
             ],
             const SizedBox(height: 12),
-            // GGA Teams events are admin-managed: no self-registration
-            // (the API refuses it with teams_admin_only). Players join
-            // the waitlist from the Teams tab instead.
-            if (t.league == 'gga_teams')
-              const Text(
-                'Admin-managed — teams are set by an admin.',
-                style: TextStyle(color: Colors.white, fontSize: 14),
-              )
-            else
-              SizedBox(
-                width: double.infinity,
-                child: t.registered
-                    ? OutlinedButton(
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.white,
-                        side: const BorderSide(color: Colors.white70),
-                      ),
-                      onPressed: _busy ? null : _unregister,
-                      child: _busy
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                  strokeWidth: 2, color: Colors.white))
-                          : const Text('Unregister'),
-                    )
-                  : ElevatedButton(
-                      onPressed: _busy ? null : _register,
-                      child: _busy
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child:
-                                  CircularProgressIndicator(strokeWidth: 2))
-                          : const Text('Register'),
-                    ),
+            Text(
+              t.league == 'gga_teams'
+                  ? (t.registered
+                      ? "You're on a team and in automatically."
+                      : 'Admin-managed — rostered players are in automatically.')
+                  : t.registered
+                      ? "You're in automatically."
+                      : t.league == 'protour'
+                          ? 'ProTour players are added automatically.'
+                          : 'Add your Golf+ name to be added automatically.',
+              style: const TextStyle(color: Colors.white, fontSize: 14),
             ),
           ],
         ),
@@ -1760,7 +1653,7 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
 }
 
 /// Players tab: read-only list of every account with a Golf+ username,
-/// grouped into registered vs not registered for this tournament.
+/// grouped by automatic eligibility for this tournament.
 class _PlayersTab extends StatefulWidget {
   final AuthService auth;
   final SettingsService settings;
@@ -1819,10 +1712,10 @@ class _PlayersTabState extends State<_PlayersTab> {
           padding: const EdgeInsets.symmetric(vertical: 8),
           children: [
             _sectionHeader(
-                'Registered', registered.length, Colors.green.shade700),
+                'In this event', registered.length, Colors.green.shade700),
             for (final p in registered) _playerTile(p),
             _sectionHeader(
-                'Not registered', unregistered.length, Colors.grey.shade600),
+                'Not in this event', unregistered.length, Colors.grey.shade600),
             for (final p in unregistered) _playerTile(p),
           ],
         );
@@ -1867,7 +1760,7 @@ class _PlayersTabState extends State<_PlayersTab> {
       ),
       trailing: p.registered
           ? Chip(
-              label: const Text('Registered'),
+              label: const Text('In'),
               labelStyle: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.bold,
@@ -1876,7 +1769,7 @@ class _PlayersTabState extends State<_PlayersTab> {
               visualDensity: VisualDensity.compact,
             )
           : const Chip(
-              label: Text('Not registered'),
+              label: Text('Not in'),
               labelStyle:
                   TextStyle(fontSize: 12, color: Colors.grey),
               backgroundColor: Color(0xFFF0F0F0),
@@ -1992,26 +1885,28 @@ class _TeamsTabState extends State<_TeamsTab> {
     }
   }
 
-  /// Admin: add an invited placeholder name to a team (GGA Teams).
-  Future<void> _addPlaceholder(GgaTeam team, String name) async {
-    try {
-      await _api.addTeamPlaceholder(
-          widget.tournament.id, team.id, name);
-      if (!mounted) return;
-      showSnack(context, 'Invited "$name" to ${team.name}.');
-      await _refresh();
-    } on ApiException catch (e) {
-      if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
-    }
+  Future<void> _manageRoster(GgaTeam team) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => TeamsRosterAdminSheet(
+        api: _api,
+        tournamentId: widget.tournament.id,
+        teamId: team.id,
+        onChanged: _refresh,
+      ),
+    );
+    if (mounted) await _refresh();
   }
 
-  /// Admin: remove an invited placeholder from a team.
+  /// Admin: remove a placeholder from a team.
   Future<void> _removePlaceholder(
       GgaTeam team, GgaTeamMember member) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Remove invited player?'),
+        title: const Text('Remove placeholder?'),
         content: Text(
             'Remove "${member.displayName}" from ${team.name}?'),
         actions: [
@@ -2032,7 +1927,7 @@ class _TeamsTabState extends State<_TeamsTab> {
       await _api.removeTeamPlaceholder(
           widget.tournament.id, team.id, member.displayName);
       if (!mounted) return;
-      showSnack(context, 'Invited player removed.');
+      showSnack(context, 'Placeholder removed.');
       await _refresh();
     } on ApiException catch (e) {
       if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
@@ -2171,7 +2066,10 @@ class _TeamsTabState extends State<_TeamsTab> {
                     : widget.tournament.format == 'alt_shot'
                         ? 2
                         : 4;
-                final canAdd = canDelete && team.members.length < cap;
+                final canAdd = canDelete &&
+                    team.members.length < cap &&
+                    !(_isAdmin &&
+                        widget.tournament.league == 'gga_teams');
                 return Card(
                   margin: const EdgeInsets.symmetric(vertical: 6),
                   child: Padding(
@@ -2209,14 +2107,18 @@ class _TeamsTabState extends State<_TeamsTab> {
                             .map((m) => _memberRow(team, m, canDelete)),
                         // Legacy typed partner name (pre-placeholder
                         // flow): a typed name, not a real player — same
-                        // Invited label, no profile behind it.
+                        // Placeholder label, no profile behind it.
                         if (team.partnerName != null)
-                          _nameLine(team.partnerName!, invited: true),
+                          _nameLine(team.partnerName!, placeholder: true),
                         if (_isAdmin &&
                             widget.tournament.league == 'gga_teams')
-                          _AddPlaceholderRow(
-                            onAdd: (name) =>
-                                _addPlaceholder(team, name),
+                          Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: FilledButton.icon(
+                              onPressed: () => _manageRoster(team),
+                              icon: const Icon(Icons.manage_accounts),
+                              label: const Text('Manage roster'),
+                            ),
                           ),
                       ],
                     ),
@@ -2231,30 +2133,38 @@ class _TeamsTabState extends State<_TeamsTab> {
   }
 
   /// One member row. Placeholders render distinctly — name + a small
-  /// "Invited" chip, never as a real player (no profile link). Real
+  /// "Placeholder" chip, never as a real player (no profile link).
+  /// There is no invitation or acceptance step: a matching Golf+
+  /// handle takes the slot automatically. Real
   /// members get a remove button for the creator/admin; placeholders
   /// get one for admins only.
   Widget _memberRow(GgaTeam team, GgaTeamMember m, bool canManage) {
-    final canRemove = m.isPlaceholder ? _isAdmin : canManage;
+    // Admin GGA Teams corrections go through Manage roster so they
+    // apply to the remaining season, never completed history.
+    final canRemove = _isAdmin && widget.tournament.league == 'gga_teams'
+        ? false
+        : m.isPlaceholder
+            ? _isAdmin
+            : canManage;
     return _nameLine(
       m.label,
       discordId: m.isRealMember ? m.discordId : null,
-      invited: m.isPlaceholder,
+      placeholder: m.isPlaceholder,
       onRemove: canRemove
           ? () => m.isPlaceholder
               ? _removePlaceholder(team, m)
               : _removeMember(team, m)
           : null,
       removeTooltip:
-          m.isPlaceholder ? 'Remove invited player' : 'Remove teammate',
+          m.isPlaceholder ? 'Remove placeholder' : 'Remove teammate',
     );
   }
 
-  /// A name line, optionally with the "Invited" chip and a remove
+  /// A name line, optionally with the "Placeholder" chip and a remove
   /// button.
   Widget _nameLine(String label,
       {String? discordId,
-      bool invited = false,
+      bool placeholder = false,
       VoidCallback? onRemove,
       String? removeTooltip}) {
     return Padding(
@@ -2274,10 +2184,10 @@ class _TeamsTabState extends State<_TeamsTab> {
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
-                if (invited) ...[
+                if (placeholder) ...[
                   const SizedBox(width: 6),
                   const Chip(
-                    label: Text('Invited',
+                    label: Text('Placeholder',
                         style: TextStyle(fontSize: 11)),
                     visualDensity: VisualDensity.compact,
                     padding: EdgeInsets.zero,
@@ -2294,64 +2204,6 @@ class _TeamsTabState extends State<_TeamsTab> {
               visualDensity: VisualDensity.compact,
               onPressed: onRemove,
             ),
-        ],
-      ),
-    );
-  }
-}
-
-/// Admin row on a team card: type an invited name and add it as a
-/// placeholder member (GGA Teams, admin only).
-class _AddPlaceholderRow extends StatefulWidget {
-  final ValueChanged<String> onAdd;
-
-  const _AddPlaceholderRow({required this.onAdd});
-
-  @override
-  State<_AddPlaceholderRow> createState() => _AddPlaceholderRowState();
-}
-
-class _AddPlaceholderRowState extends State<_AddPlaceholderRow> {
-  final _ctrl = TextEditingController();
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    final name = _ctrl.text.trim();
-    if (name.isEmpty) return;
-    _ctrl.clear();
-    widget.onAdd(name);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(left: 32, top: 6),
-      child: Row(
-        children: [
-          Expanded(
-            child: TextField(
-              controller: _ctrl,
-              textCapitalization: TextCapitalization.words,
-              decoration: const InputDecoration(
-                labelText: 'Invite a player by name',
-                hintText: 'e.g. Alex',
-                border: OutlineInputBorder(),
-                isDense: true,
-              ),
-              onSubmitted: (_) => _submit(),
-            ),
-          ),
-          const SizedBox(width: 8),
-          IconButton(
-            tooltip: 'Add placeholder',
-            icon: const Icon(Icons.person_add, color: Colors.green),
-            onPressed: _submit,
-          ),
         ],
       ),
     );

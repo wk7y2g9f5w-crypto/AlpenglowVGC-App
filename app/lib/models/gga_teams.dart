@@ -1,5 +1,5 @@
 /// GGA Teams league models (Cayden 2026-12-10): tournament teams with
-/// placeholder ("invited") members, and the Join Teams waitlist.
+/// placeholder members, and the Join Teams waitlist.
 ///
 /// These parse the raw team maps the API already returns from
 /// GET /api/tournaments/{id}/teams — members carry `discord_id` (null
@@ -82,7 +82,7 @@ class GgaTeam {
   List<GgaTeamMember> get realMembers =>
       members.where((m) => m.isRealMember).toList();
 
-  /// Placeholder ("invited") members only.
+  /// Placeholder members only.
   List<GgaTeamMember> get placeholders =>
       members.where((m) => m.isPlaceholder).toList();
 }

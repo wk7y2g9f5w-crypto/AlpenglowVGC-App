@@ -1417,6 +1417,14 @@ async def lifespan(app: FastAPI):
     if "players" not in tables:
         raise RuntimeError(f"{DB_PATH} is missing the players table")
 
+    # GGA Teams placeholders (Cayden, 2026-12-11): players already in
+    # the app when rosters were seeded take their matching slots on
+    # startup too, not only when the bot's init_db runs. Idempotent.
+    if {"teams", "team_members", "team_placeholders", "tournaments",
+            "registrations", "gate_profiles"} <= tables:
+        await db.claim_placeholders_for_existing_players(DB_PATH)
+        await db.sync_automatic_registrations(DB_PATH)
+
     # Portrait archive backfill (Cayden, 2026-12-09): ready
     # portraits generated before the archive shipped (Baron +
     # Goodknight) get their file on startup. Best effort -- a
@@ -2240,36 +2248,32 @@ async def create_tournament(body: TournamentCreate, user: CrewUser) -> dict:
     t = await db.get_tournament(DB_PATH, tid)
     rounds = await db.list_rounds(DB_PATH, tid)
     return _tournament_json(
-        t, registered=False, rounds=rounds,
+        t, registered=await db.is_registered(
+            DB_PATH, tid, user["discord_id"]), rounds=rounds,
         seasons=[picked_season] if picked_season else [])
 
 
 @app.post("/api/tournaments/{tournament_id}/register")
 async def register(tournament_id: int, user: CurrentUser) -> dict:
+    """Compatibility endpoint: registration is automatic now.
+
+    The app has no Register button. This only re-syncs the caller's
+    eligibility; it cannot manually add an ineligible player.
+    """
     t = await _tournament_or_404(tournament_id)
-    if t["status"] != "registration_open":
+    if t["status"] == "completed":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail={"code": "registration_closed"},
-        )
-    # GGA Teams tournaments are admin-managed (Cayden 2026-12-10): no
-    # self-registration — players join via their team's placeholder or
-    # the Join Teams waitlist.
-    if t["league"] == "gga_teams":
+            detail={"code": "registration_closed"})
+    already = await db.is_registered(DB_PATH, t["id"], user["discord_id"])
+    await db.sync_automatic_registrations(
+        DB_PATH, discord_id=user["discord_id"], tournament_id=t["id"])
+    if not await db.is_registered(DB_PATH, t["id"], user["discord_id"]):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "code": "teams_admin_only",
-                "message": "GGA Teams tournaments are admin-managed — "
-                           "join via your team's placeholder or the "
-                           "Join Teams waitlist.",
-            },
-        )
-    # No timezone gate (Cayden 2026-10-12, mirrors the bot): an unset
-    # timezone defaults to Eastern wherever times are parsed or shown.
-    # Discord role assignment skipped: bot-only side effect.
-    new = await db.register_player(DB_PATH, t["id"], user["discord_id"])
-    return {"registered": True, "already": not new}
+            detail={"code": "not_eligible",
+                    "message": "Registration is automatic for eligible players."})
+    return {"registered": True, "already": already}
 
 
 @app.post("/api/tournaments/{tournament_id}/register/{discord_id}")
@@ -2279,7 +2283,7 @@ async def register_player_admin(tournament_id: int, discord_id: str,
     are admin-managed, so this is the only way onto a GGA Teams event
     besides a placeholder claim)."""
     t = await _tournament_or_404(tournament_id)
-    if t["status"] != "registration_open":
+    if t["status"] == "completed":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "registration_closed"},
@@ -2296,19 +2300,24 @@ async def register_player_admin(tournament_id: int, discord_id: str,
             detail={"code": "admin_only",
                     "message": "Only admins can register other players."},
         )
-    new = await db.register_player(DB_PATH, t["id"], discord_id)
-    return {"registered": True, "already": not new}
+    already = await db.is_registered(DB_PATH, t["id"], discord_id)
+    await db.sync_automatic_registrations(
+        DB_PATH, discord_id=discord_id, tournament_id=t["id"])
+    if not await db.is_registered(DB_PATH, t["id"], discord_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "not_eligible",
+                    "message": "Registration is automatic; place Teams players on a roster."})
+    return {"registered": True, "already": already}
 
 
 @app.delete("/api/tournaments/{tournament_id}/register")
 async def unregister(tournament_id: int, user: CurrentUser) -> dict:
-    t = await _tournament_or_404(tournament_id)
-    await db.unregister_player(DB_PATH, t["id"], user["discord_id"])
-    # Mirror the bot: also drop them from all their tee times for this
-    # tournament.
-    await db.leave_all_tee_times(DB_PATH, t["id"], user["discord_id"])
-    return {"registered": False}
-
+    await _tournament_or_404(tournament_id)
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={"code": "automatic_registration",
+                "message": "Registration is automatic and cannot be removed manually."})
 
 # --------------------------------------------------------------------------
 # Tournament teams (alt-shot / best ball / scramble)
@@ -2723,6 +2732,89 @@ async def add_team_member(tournament_id: int, team_id: int,
         )
     await db.add_team_member(DB_PATH, team_id, pid)
     return await _team_json(await db.get_team(DB_PATH, team_id))
+
+
+
+class GgaRosterChange(BaseModel):
+    action: str
+    discord_id: str | None = None
+    placeholder_name: str | None = None
+    new_placeholder_name: str | None = None
+    destination_team_id: int | None = None
+
+
+async def _gga_roster_admin(tournament_id: int, team_id: int, user: dict):
+    t = await _tournament_or_404(tournament_id)
+    _require_team_format(t)
+    if t.get("league") != "gga_teams":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "not_gga_teams",
+                    "message": "Season roster management is for GGA Teams."})
+    is_admin = await fetch_admin_status(user["discord_id"])
+    if is_admin is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not verify admin status — try again shortly.")
+    if not is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "admin_only",
+                    "message": "Only admins can manage Teams rosters."})
+    team = await db.get_team(DB_PATH, team_id)
+    if team is None or team["tournament_id"] != t["id"]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "team_not_found"})
+    return t, team
+
+
+@app.get("/api/tournaments/{tournament_id}/teams/{team_id}/roster-admin")
+async def gga_roster_admin(tournament_id: int, team_id: int,
+                           user: CurrentUser) -> dict:
+    """Everything the admin Manage roster sheet needs: season scope,
+    submitted-card warning, every app player, and move destinations."""
+    t, team = await _gga_roster_admin(tournament_id, team_id, user)
+    try:
+        scope = await db.gga_roster_admin_scope(DB_PATH, t["id"], team_id)
+    except db.RosterError as e:
+        raise HTTPException(status_code=e.status,
+                            detail={"code": e.code, "message": e.message})
+    shown_team = team
+    shown_tournament_id = t["id"]
+    if scope.get("representative_team_id"):
+        shown_team = await db.get_team(
+            DB_PATH, scope["representative_team_id"]) or team
+        shown_tournament_id = scope["representative_tournament_id"]
+    return {
+        "team": await _team_json(shown_team),
+        "scope": scope,
+        "teams": [await _team_json(x) for x in await db.get_teams(
+            DB_PATH, shown_tournament_id)],
+        "players": await db.list_players(DB_PATH),
+    }
+
+
+@app.post("/api/tournaments/{tournament_id}/teams/{team_id}/roster-admin")
+async def change_gga_roster(tournament_id: int, team_id: int,
+                            body: GgaRosterChange,
+                            user: CurrentUser) -> dict:
+    """Admin roster correction for the remaining GGA Teams season.
+    Completed history and submitted scorecards are never
+    deleted; there is no invitation or acceptance step."""
+    t, team = await _gga_roster_admin(tournament_id, team_id, user)
+    try:
+        result = await db.admin_gga_roster_change(
+            DB_PATH, t["id"], team_id, body.action,
+            discord_id=(body.discord_id or "").strip() or None,
+            placeholder_name=body.placeholder_name,
+            new_placeholder_name=body.new_placeholder_name,
+            destination_team_id=body.destination_team_id)
+    except db.RosterError as e:
+        raise HTTPException(status_code=e.status,
+                            detail={"code": e.code, "message": e.message})
+    return {"team": await _team_json(await db.get_team(DB_PATH, team_id)),
+            "result": result}
 
 
 @app.get("/api/tournaments/{tournament_id}/players")
@@ -7116,14 +7208,9 @@ async def update_me(body: PlayerUpdate, user: CurrentUser) -> dict:
     if body.golfplus_handle is not None:
         handle = body.golfplus_handle.strip()
         # Empty string -> NULL (unlink), like the bot's /unlink_golfplus.
+        # set_golfplus_handle also claims any matching GGA Teams
+        # placeholder, for every handle-setting path.
         await db.set_golfplus_handle(DB_PATH, pid, handle or None)
-        if handle:
-            # A new handle may claim a GGA Teams placeholder held under
-            # that name — a claim failure never fails the profile update.
-            try:
-                await db.claim_placeholders(DB_PATH, pid, handle)
-            except Exception as e:
-                print(f"placeholder claim failed for {pid}: {e}")
     if body.stats_private is not None:
         await db.set_stats_private(DB_PATH, pid, body.stats_private)
     return _profile_json(await db.get_player(DB_PATH, pid))
@@ -7501,13 +7588,9 @@ async def mint_my_card_by_username(user: CurrentUser,
     handicap = stats["pro_handicap"] if stats is not None else None
     await db.upsert_player(DB_PATH, pid,
                            user.get("display_name") or username)
+    # set_golfplus_handle also claims any matching GGA Teams
+    # placeholder, for every handle-setting path.
     await db.set_golfplus_handle(DB_PATH, pid, golf_user["username"])
-    # A verified handle may claim a GGA Teams placeholder held under
-    # that name — a claim failure never fails the verification.
-    try:
-        await db.claim_placeholders(DB_PATH, pid, golf_user["username"])
-    except Exception as e:
-        print(f"placeholder claim failed for {pid}: {e}")
     await db.save_gate_profile(
         DB_PATH, GUILD_ID, pid, golf_user["username"], golf_user_id,
         handicap, _tours_for_handicap(handicap))

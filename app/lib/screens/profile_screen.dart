@@ -1094,12 +1094,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
               const SizedBox(height: 8),
               _statsCard(data.stats),
               const SizedBox(height: 24),
-              const Text('My registrations',
+              const Text('My events',
                   style:
                       TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
               const SizedBox(height: 8),
               if (data.registrations.isEmpty)
-                const Text('Not registered for anything yet.',
+                const Text('No events yet.',
                     style: TextStyle(color: Colors.grey)),
               ...data.registrations.map((t) => ListTile(
                     contentPadding: EdgeInsets.zero,

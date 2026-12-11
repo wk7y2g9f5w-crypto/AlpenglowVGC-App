@@ -1,7 +1,7 @@
 """GGA Teams league backend (Cayden 2026-12-10): admin-managed rosters.
 
-- Self-registration is refused for gga_teams tournaments (403
-  teams_admin_only); admins register players via the admin endpoint.
+- Registration is automatic: only real GGA Teams roster members are
+  in Teams events; manual endpoints cannot bypass eligibility.
 - Teams hold roster slots by name (placeholders) until the player sets
   their Golf+ handle; the claim hook then promotes the placeholder
   into a real member + registration.
@@ -122,39 +122,40 @@ class GgaTeamsApiTestCase(ApiTestCase):
         r = self.client.post(f"/api/tournaments/{self.tid}/register",
                              headers=self.h("7"))
         self.assertEqual(r.status_code, 403)
-        self.assertEqual(r.json()["code"], "teams_admin_only")
-        # The same player CAN self-register for a ProTour tournament.
+        self.assertEqual(r.json()["code"], "not_eligible")
+        # A Golf+ name without ProTour placement is not ProTour either.
         r = self.client.post(f"/api/tournaments/{self.t_open}/register",
                              headers=self.h("7"))
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertTrue(r.json()["registered"])
+        self.assertEqual(r.status_code, 403, r.text)
 
     def test_admin_register_endpoint(self):
         self._ensure_gga()
         self._admin_only("7")
+        team = run(db.create_team(self.db_path, self.tid, "Raiders", "7"))
+        run(db.add_team_member(self.db_path, team, "1"))
+        run(db.unregister_player(self.db_path, self.tid, "1"))
         r = self.client.post(
-            f"/api/tournaments/{self.tid}/register/8",
+            f"/api/tournaments/{self.tid}/register/1",
             headers=self.h("7"))
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json(), {"registered": True, "already": False})
+        # An admin still cannot manually add a non-roster player.
         r = self.client.post(
             f"/api/tournaments/{self.tid}/register/8",
             headers=self.h("7"))
-        self.assertEqual(r.json(), {"registered": True, "already": True})
-        # Non-admins can't register others.
+        self.assertEqual(r.status_code, 403)
         r = self.client.post(
             f"/api/tournaments/{self.tid}/register/9",
             headers=self.h("1"))
         self.assertEqual(r.status_code, 403)
         self.assertEqual(r.json()["code"], "admin_only")
-        # Missing tournament -> 404.
         r = self.client.post("/api/tournaments/9999/register/8",
                              headers=self.h("7"))
         self.assertEqual(r.status_code, 404)
 
     def test_admin_register_refused_when_closed(self):
         self._ensure_gga()
-        run(db.set_tournament_status(self.db_path, self.tid, "in_progress"))
+        run(db.set_tournament_status(self.db_path, self.tid, "completed"))
         self._admin_only("7")
         r = self.client.post(
             f"/api/tournaments/{self.tid}/register/8",
@@ -214,6 +215,18 @@ class GgaTeamsApiTestCase(ApiTestCase):
         r = self._add_placeholder(team["id"], "alpha")
         self.assertEqual(r.status_code, 409)
         self.assertEqual(r.json()["code"], "already_on_team")
+
+    def test_placeholder_for_existing_player_places_real_member(self):
+        team = self._mk_team("1", "2")
+        self._admin_only("7")
+        # Charlie is player 3's existing Golf+ handle.
+        r = self._add_placeholder(team["id"], "charlie")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(
+            [m for m in r.json()["members"] if m.get("is_placeholder")], [])
+        self.assertEqual(
+            {m["discord_id"] for m in r.json()["members"]},
+            {"1", "2", "3"})
 
     def test_placeholder_team_full_counts_placeholders(self):
         team = self._mk_squad("1", "2", "3")  # 3 real members = full
@@ -526,6 +539,194 @@ class GgaTeamsApiTestCase(ApiTestCase):
                              json={"team_id": team["id"]})
         self.assertEqual(r.status_code, 403)
         self.assertEqual(r.json()["code"], "not_on_team")
+
+    # -- admin season roster management --------------------------------
+    def _season_teams(self, count=3, missing_last=False):
+        season_id = run(db.create_season(
+            self.db_path, GUILD, "GGA Teams Season 1", "7",
+            league="gga_teams"))
+        events = []
+        for i in range(count):
+            tid = run(db.create_tournament(
+                self.db_path, GUILD, f"Teams {i + 1}", "mixed", 18,
+                "Pebble Beach Golf Links", PARS_18, "gga", "7",
+                league="gga_teams", team_scoring="cumulative",
+                rounds=[{"format": "scramble"}, {"format": "strokeplay"}]))
+            run(db.add_tournament_to_season(self.db_path, season_id, tid))
+            raiders = cowboys = None
+            if not (missing_last and i == count - 1):
+                raiders = run(db.create_team(
+                    self.db_path, tid, "Raiders", "7"))
+                run(db.add_team_member(self.db_path, raiders, "1"))
+            cowboys = run(db.create_team(self.db_path, tid, "Cowboys", "7"))
+            run(db.add_team_member(self.db_path, cowboys, "2"))
+            events.append((tid, raiders, cowboys))
+        return season_id, events
+
+    def _roster_change(self, tid, team_id, body, uid="7"):
+        return self.client.post(
+            f"/api/tournaments/{tid}/teams/{team_id}/roster-admin",
+            headers=self.h(uid), json=body)
+
+    def test_admin_roster_changes_apply_to_remaining_season_only(self):
+        self._admin_only("7")
+        _, events = self._season_teams(count=5)
+        # Two played, three remaining. Opening Manage roster from a
+        # completed card still edits only the remainder.
+        for done_tid, _, _ in events[:2]:
+            run(db.set_tournament_status(
+                self.db_path, done_tid, "completed"))
+            run(db.register_player(self.db_path, done_tid, "1"))
+        tid, raiders, cowboys = events[0]
+        current_tid, current_raiders, _ = events[2]
+        # Another season's Raiders must never be touched.
+        other_season = run(db.create_season(
+            self.db_path, GUILD, "Later", "7", league="gga_teams"))
+        other_tid = run(db.create_tournament(
+            self.db_path, GUILD, "Later Teams", "mixed", 18,
+            "Pebble Beach Golf Links", PARS_18, "gga", "7",
+            league="gga_teams", team_scoring="cumulative",
+            rounds=[{"format": "scramble"}, {"format": "strokeplay"}]))
+        run(db.add_tournament_to_season(
+            self.db_path, other_season, other_tid))
+        other_team = run(db.create_team(
+            self.db_path, other_tid, "Raiders", "7"))
+        run(db._execute(
+            self.db_path,
+            "INSERT INTO team_placeholders"
+            " (team_id, placeholder_name, created_at) VALUES (?,?,?)",
+            (other_team, "Ghost", db.utcnow_iso())))
+        # A submitted card stays with the team through every correction.
+        run(db._execute(
+            self.db_path,
+            "INSERT INTO scorecards (tournament_id, round_number, team_id,"
+            " holes_json, total, status, submitted_at)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (current_tid, 1, current_raiders, "[4]", 4, "verified",
+             db.utcnow_iso())))
+        run(db.add_to_teams_waitlist(self.db_path, GUILD, "3", "Charlie"))
+
+        r = self.client.get(
+            f"/api/tournaments/{tid}/teams/{raiders}/roster-admin",
+            headers=self.h("7"))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["scope"]["tournament_count"], 3)
+        self.assertEqual(r.json()["scope"]["submitted_cards"], 1)
+        self.assertIn("3", {p["discord_id"] for p in r.json()["players"]})
+        self.assertEqual(self._roster_change(
+            tid, raiders, {"action": "add_player", "discord_id": "3"},
+            uid="1").status_code, 403)
+
+        # Any app player, auto-registered everywhere and off the waitlist.
+        r = self._roster_change(
+            tid, raiders, {"action": "add_player", "discord_id": "3"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(r.json()["result"]["changed_tournament_ids"]), 3)
+        self.assertFalse(run(db.is_on_teams_waitlist(
+            self.db_path, GUILD, "3")))
+        for event_tid, event_raiders, _ in events[2:]:
+            self.assertTrue(run(db.is_registered(
+                self.db_path, event_tid, "3")))
+            self.assertTrue(run(db.is_real_team_member(
+                self.db_path, event_tid, "3")))
+        for event_tid, event_raiders, _ in events[:2]:
+            self.assertFalse(run(db.is_real_team_member(
+                self.db_path, event_tid, "3")))
+            self.assertFalse(run(db.is_registered(
+                self.db_path, event_tid, "3")))
+
+        r = self._roster_change(tid, raiders, {
+            "action": "add_placeholder", "placeholder_name": "Ghost"})
+        self.assertEqual(r.status_code, 200, r.text)
+        # Exactly 3 slots.
+        r = self._roster_change(
+            tid, raiders, {"action": "add_player", "discord_id": "5"})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["code"], "team_full")
+        r = self._roster_change(tid, raiders, {
+            "action": "rename_placeholder", "placeholder_name": "Ghost",
+            "new_placeholder_name": "Specter"})
+        self.assertEqual(r.status_code, 200, r.text)
+        r = self._roster_change(tid, raiders, {
+            "action": "replace_placeholder",
+            "placeholder_name": "Specter", "discord_id": "4"})
+        self.assertEqual(r.status_code, 200, r.text)
+        r = self._roster_change(tid, raiders, {
+            "action": "move_player", "discord_id": "4",
+            "destination_team_id": cowboys})
+        self.assertEqual(r.status_code, 200, r.text)
+        for event_tid, event_raiders, event_cowboys in events[2:]:
+            self.assertNotIn("4", {m["discord_id"] for m in run(
+                db.get_team_members(self.db_path, event_raiders))})
+            self.assertIn("4", {m["discord_id"] for m in run(
+                db.get_team_members(self.db_path, event_cowboys))})
+        # One team per player in the season.
+        r = self._roster_change(
+            tid, raiders, {"action": "add_player", "discord_id": "4"})
+        self.assertEqual(r.json()["code"], "player_on_other_team")
+
+        r = self._roster_change(
+            tid, raiders, {"action": "remove_player", "discord_id": "3"})
+        self.assertEqual(r.status_code, 200, r.text)
+        r = self._roster_change(tid, raiders, {
+            "action": "add_placeholder", "placeholder_name": "Late"})
+        self.assertEqual(r.status_code, 200, r.text)
+        r = self._roster_change(tid, raiders, {
+            "action": "remove_placeholder", "placeholder_name": "Late"})
+        self.assertEqual(r.status_code, 200, r.text)
+        for event_tid, event_raiders, _ in events[2:]:
+            self.assertEqual(
+                {m["discord_id"] for m in run(db.get_team_members(
+                    self.db_path, event_raiders))}, {"1"})
+            self.assertEqual(run(db.get_team_placeholders(
+                self.db_path, event_raiders)), [])
+            # Remove syncs registration; rostered Cowboys stay in.
+            self.assertFalse(run(db.is_registered(
+                self.db_path, event_tid, "3")))
+            self.assertTrue(run(db.is_registered(
+                self.db_path, event_tid, "4")))
+        for event_tid, event_raiders, event_cowboys in events[:2]:
+            self.assertEqual(
+                {m["discord_id"] for m in run(db.get_team_members(
+                    self.db_path, event_raiders))}, {"1"})
+            self.assertEqual(
+                {m["discord_id"] for m in run(db.get_team_members(
+                    self.db_path, event_cowboys))}, {"2"})
+            self.assertTrue(run(db.is_registered(
+                self.db_path, event_tid, "1")))
+        self.assertTrue(run(db.team_has_submitted_cards(
+            self.db_path, current_raiders)))
+        self.assertEqual(
+            [p["placeholder_name"] for p in run(db.get_team_placeholders(
+                self.db_path, other_team))], ["Ghost"])
+
+    def test_admin_roster_missing_team_and_no_season_are_safe(self):
+        self._admin_only("7")
+        _, events = self._season_teams(missing_last=True)
+        tid, raiders, _ = events[0]
+        r = self.client.get(
+            f"/api/tournaments/{tid}/teams/{raiders}/roster-admin",
+            headers=self.h("7"))
+        self.assertEqual(
+            r.json()["scope"]["missing_tournament_ids"], [events[-1][0]])
+        r = self._roster_change(tid, raiders, {
+            "action": "add_placeholder", "placeholder_name": "Ghost"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(len(r.json()["result"]["changed_tournament_ids"]), 2)
+
+        solo_tid = run(db.create_tournament(
+            self.db_path, GUILD, "Solo Teams", "mixed", 18,
+            "Pebble Beach Golf Links", PARS_18, "gga", "7",
+            league="gga_teams", team_scoring="cumulative",
+            rounds=[{"format": "scramble"}, {"format": "strokeplay"}]))
+        solo_team = run(db.create_team(
+            self.db_path, solo_tid, "Raiders", "7"))
+        r = self._roster_change(
+            solo_tid, solo_team,
+            {"action": "add_player", "discord_id": "5"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIsNone(r.json()["result"]["season_id"])
+        self.assertEqual(r.json()["result"]["tournament_count"], 1)
 
 
 del ApiTestCase

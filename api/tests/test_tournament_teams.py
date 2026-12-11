@@ -42,9 +42,7 @@ class TournamentTeamsApiTestCase(ApiTestCase):
         self.with_tz(uid)
         if handle:
             run(db.set_golfplus_handle(self.db_path, uid, handle))
-        r = self.client.post(f"/api/tournaments/{self.tid}/register",
-                             headers=self.h(uid))
-        self.assertEqual(r.status_code, 200, r.text)
+        run(db.register_player(self.db_path, self.tid, uid))
 
     def _team(self, uid, **kw):
         self._ensure_alt()
@@ -85,10 +83,7 @@ class TournamentTeamsApiTestCase(ApiTestCase):
         if self.tid is None:
             self.tid = self._alt()
             for uid in ["1", "2", "3", "4", "5", "6", "7"]:
-                r = self.client.post(
-                    f"/api/tournaments/{self.tid}/register",
-                    headers=self.h(uid))
-                self.assertEqual(r.status_code, 200, r.text)
+                run(db.register_player(self.db_path, self.tid, uid))
         return self.tid
 
     # -- team creation ------------------------------------------------
@@ -530,9 +525,7 @@ class TournamentTeamsApiTestCase(ApiTestCase):
             )
         )
         for uid in ("1", "2"):
-            r = self.client.post(f"/api/tournaments/{tid}/register",
-                                 headers=self.h(uid))
-            self.assertEqual(r.status_code, 200, r.text)
+            run(db.register_player(self.db_path, tid, uid))
         r = self.client.post(f"/api/tournaments/{tid}/teams",
                              headers=self.h("1"),
                              json={"partner_discord_id": "2"})

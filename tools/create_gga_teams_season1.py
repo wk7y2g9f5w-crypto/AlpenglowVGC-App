@@ -110,14 +110,17 @@ TOURNAMENTS = [
 # Week 2 GGA Team League rosters (3 players each, A/B/C pots, exactly 3,
 # no alternates). Squabbit/Golf+ usernames. "Banana Man" (Colts) and
 # "Mike Roberts" (Packers) are the correct Squabbit names — NOT the
-# graphic names HwSvEnY10 / BigDawgMike.
+# graphic names HwSvEnY10 / BigDawgMike. Hulk0331 is the Cowboys'
+# third player (Cayden, 2026-12-11) — not Hulk31, a different account.
+# Existing app players are placed as real members by
+# db.add_team_placeholder instead of being left as placeholders.
 TEAMS = {
     "49ers": ["Eggsiethered", "Bill Whitacre", "Fullerbigjay"],
     "Bears": ["Dislord", "Mkey44", "Tom Hiensch"],
     "Bills": ["Almost Neo", "Deetz", "Ephraim Israel"],
     "Browns": ["GoofyNr1", "therick1313", "Phenominon Skies"],
     "Colts": ["Big O NC", "Banana Man", "MayorNX"],
-    "Cowboys": ["Storey", "Bdog420.2022", "Hulk31"],
+    "Cowboys": ["Storey", "Bdog420.2022", "Hulk0331"],
     "Dolphins": ["theTank1027", "P_Lottery", "Rappinrabai89"],
     "Packers": ["Bushido", "gazpotts1035", "Mike Roberts"],
     "Raiders": ["Alumec", "Azmonsoon", "Gtimes2"],

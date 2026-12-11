@@ -929,8 +929,8 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    'The bot picks it up within a minute: Register button '
-                    'attached and the Tee Sheet board refreshed.',
+                    'Eligible players are added automatically. The bot '
+                    'refreshes the Tee Sheet board within a minute.',
                     style: TextStyle(color: Colors.grey, fontSize: 12),
                     textAlign: TextAlign.center,
                   ),

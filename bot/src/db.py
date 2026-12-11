@@ -638,6 +638,16 @@ CREATE TABLE IF NOT EXISTS gate_profiles(
   first_verified_at TEXT,
   PRIMARY KEY (guild_id, discord_id)
 );
+-- Durable ProTour placement (Cayden, 2026-12-11): once a gate
+-- verification places a player in ProTour, a later handicap change
+-- never takes it away. gate_profiles.tours is overwritten on
+-- re-verify, so automatic registration reads this table instead.
+CREATE TABLE IF NOT EXISTS protour_eligibility(
+  guild_id TEXT NOT NULL,
+  discord_id TEXT NOT NULL,
+  granted_at TEXT NOT NULL,
+  PRIMARY KEY (guild_id, discord_id)
+);
 CREATE TABLE IF NOT EXISTS gate_board(
   guild_id TEXT PRIMARY KEY,
   channel_id TEXT NOT NULL,
@@ -1060,6 +1070,11 @@ async def init_db(db_path: str) -> None:
         await con.executescript(SCHEMA)
         await con.commit()
     await _migrate(db_path)
+    # Players who were already in the app when GGA Teams placeholders
+    # were seeded never passed through a handle-setting claim hook.
+    # Repair them on every startup; the sweep is idempotent.
+    await claim_placeholders_for_existing_players(db_path)
+    await sync_automatic_registrations(db_path)
 
 
 async def _migrate(db_path: str) -> None:
@@ -2077,6 +2092,7 @@ async def create_tournament(db_path, guild_id, name, format, holes, course,
             pars=r.get("pars") or pars,
             format=r.get("format"),
         )
+    await sync_automatic_registrations(db_path, tournament_id=lastrowid)
     return lastrowid
 
 
@@ -2316,12 +2332,122 @@ def display_name_of(player_row: dict | None, discord_id: str) -> str:
 
 
 async def set_golfplus_handle(db_path, discord_id: str, handle: str | None) -> None:
-    """Link (or, with None, unlink) a player's Golf+ username."""
-    await _execute(
+    """Link (or, with None, unlink) a player's Golf+ username.
+
+    This is the one handle-setting path used by the app profile,
+    in-app verification, Discord gate/onboarding, and /link_golfplus,
+    so the GGA Teams placeholder claim lives here rather than in each
+    caller. A missing player row claims nothing.
+    """
+    _, rowcount = await _execute(
         db_path,
         "UPDATE players SET golfplus_handle = ? WHERE discord_id = ?",
         (handle, discord_id),
     )
+    if rowcount:
+        if (handle or "").strip():
+            await claim_placeholders(db_path, discord_id, handle)
+        await sync_automatic_registrations(db_path, discord_id=discord_id)
+
+
+async def sync_automatic_registrations(db_path, discord_id=None,
+                                       tournament_id=None) -> dict:
+    """Sync internal registrations to Cayden's automatic leagues.
+
+    Completed tournaments are history and never touched. For every
+    current/future event: GGAccessible gets every app player with a
+    Golf+ name; ProTour gets players with durable gate placement
+    (handicap 5 or better at verification, never lost later); GGA
+    Teams gets only real roster members. Ineligible registrations in
+    the requested scope are removed, but scorecards and tee times are
+    never deleted. Optional discord_id/tournament_id narrow the work
+    for signup and tournament creation/edit paths.
+    """
+    added = removed = 0
+    async with _connect(db_path) as con:
+        con.row_factory = aiosqlite.Row
+        await con.execute(
+            "CREATE TABLE IF NOT EXISTS protour_eligibility("
+            " guild_id TEXT NOT NULL, discord_id TEXT NOT NULL,"
+            " granted_at TEXT NOT NULL,"
+            " PRIMARY KEY (guild_id, discord_id))")
+        await con.execute("BEGIN IMMEDIATE")
+        try:
+            # Backfill placements already on file before this table
+            # existed. JSON tours are written by us, so the quoted
+            # value check is exact enough; handicap is authoritative
+            # too in case an old tours list is incomplete.
+            await con.execute(
+                "INSERT OR IGNORE INTO protour_eligibility"
+                " (guild_id, discord_id, granted_at)"
+                " SELECT guild_id, discord_id, verified_at"
+                " FROM gate_profiles"
+                " WHERE pro_handicap <= 5 OR tours LIKE '%\"protour\"%'")
+            sql = ("SELECT * FROM tournaments"
+                   " WHERE status != 'completed'")
+            params = []
+            if tournament_id is not None:
+                sql += " AND id = ?"; params.append(tournament_id)
+            cur = await con.execute(sql, tuple(params))
+            tournaments = [dict(r) for r in await cur.fetchall()]
+            sql = "SELECT * FROM players"; params = []
+            if discord_id is not None:
+                sql += " WHERE discord_id = ?"; params.append(str(discord_id))
+            cur = await con.execute(sql, tuple(params))
+            players = [dict(r) for r in await cur.fetchall()]
+            player_ids = {p["discord_id"] for p in players}
+            for tour in tournaments:
+                if tour["league"] == "gga_teams":
+                    cur = await con.execute(
+                        "SELECT DISTINCT tm.player_discord_id AS discord_id"
+                        " FROM team_members tm"
+                        " JOIN teams t ON t.id = tm.team_id"
+                        " WHERE t.tournament_id = ?", (tour["id"],))
+                    eligible = {r["discord_id"] for r in await cur.fetchall()}
+                    # Admins may roster an app player without a handle;
+                    # a member row for a missing player is not invented
+                    # into a registration.
+                    eligible &= player_ids
+                elif tour["league"] == "protour":
+                    cur = await con.execute(
+                        "SELECT discord_id FROM protour_eligibility"
+                        " WHERE guild_id = ?", (tour["guild_id"],))
+                    placed = {r["discord_id"] for r in await cur.fetchall()}
+                    eligible = {
+                        p["discord_id"] for p in players
+                        if p["discord_id"] in placed
+                        and (p.get("golfplus_handle") or "").strip()}
+                else:  # ggaccessible
+                    eligible = {
+                        p["discord_id"] for p in players
+                        if (p.get("golfplus_handle") or "").strip()}
+                cur = await con.execute(
+                    "SELECT player_discord_id FROM registrations"
+                    " WHERE tournament_id = ?", (tour["id"],))
+                existing = {r["player_discord_id"]
+                            for r in await cur.fetchall()}
+                scoped_existing = (existing & player_ids
+                                   if discord_id is not None else existing)
+                for player_id in sorted(eligible - existing):
+                    await con.execute(
+                        "INSERT OR IGNORE INTO registrations"
+                        " (tournament_id, player_discord_id, registered_at)"
+                        " VALUES (?,?,?)",
+                        (tour["id"], player_id, utcnow_iso()))
+                    added += 1
+                for player_id in sorted(scoped_existing - eligible):
+                    await con.execute(
+                        "DELETE FROM registrations"
+                        " WHERE tournament_id = ?"
+                        " AND player_discord_id = ?",
+                        (tour["id"], player_id))
+                    removed += 1
+            await con.commit()
+        except Exception:
+            await con.rollback()
+            raise
+    return {"added": added, "removed": removed,
+            "tournaments": len(tournaments)}
 
 
 # ------------------------------------------------------------ gate profiles
@@ -2363,6 +2489,21 @@ async def save_gate_profile(db_path, guild_id, discord_id: str,
          pro_handicap, json.dumps(list(tours)), heard_from, age, timezone,
          now, now),
     )
+    if "protour" in list(tours) or (pro_handicap is not None
+                                    and pro_handicap <= 5):
+        await _execute(
+            db_path,
+            "CREATE TABLE IF NOT EXISTS protour_eligibility("
+            " guild_id TEXT NOT NULL, discord_id TEXT NOT NULL,"
+            " granted_at TEXT NOT NULL,"
+            " PRIMARY KEY (guild_id, discord_id))")
+        await _execute(
+            db_path,
+            "INSERT OR IGNORE INTO protour_eligibility"
+            " (guild_id, discord_id, granted_at) VALUES (?,?,?)",
+            (str(guild_id), discord_id, now))
+    if await get_player(db_path, discord_id) is not None:
+        await sync_automatic_registrations(db_path, discord_id=discord_id)
 
 
 async def get_gate_profile(db_path, guild_id, discord_id: str) -> dict | None:
@@ -4788,9 +4929,102 @@ async def has_completed_round_team_card(db_path, tournament_id, team_id,
 
 
 # ------------------------------------------------- team placeholders (GGA)
+async def correct_gga_teams_hulk_placeholder(db_path) -> dict:
+    """Rename the seeded Cowboys Hulk31 placeholder to Hulk0331.
+
+    Cayden ruled on 2026-12-11 that Hulk0331 is the Cowboys' third
+    player from now on; the Season 1 seed still said Hulk31, a
+    different Golf+ account. This runs before placeholder claims so a
+    startup sweep can never give the slot to Hulk31. Idempotent: when
+    Hulk0331 already holds the same team's placeholder, the stale
+    Hulk31 row is removed instead of violating the unique slot.
+    """
+    renamed = duplicates_removed = 0
+    async with _connect(db_path) as con:
+        con.row_factory = aiosqlite.Row
+        cur = await con.execute(
+            "SELECT tp.id, tp.team_id FROM team_placeholders tp"
+            " JOIN teams t ON t.id = tp.team_id"
+            " JOIN tournaments tour ON tour.id = t.tournament_id"
+            " WHERE tour.league = 'gga_teams'"
+            " AND t.name = 'Cowboys' COLLATE NOCASE"
+            " AND tp.placeholder_name = 'Hulk31' COLLATE NOCASE"
+            " ORDER BY tp.id ASC")
+        rows = [dict(r) for r in await cur.fetchall()]
+        for row in rows:
+            cur = await con.execute(
+                "SELECT 1 FROM team_placeholders WHERE team_id = ?"
+                " AND placeholder_name = 'Hulk0331' COLLATE NOCASE",
+                (row["team_id"],))
+            if await cur.fetchone() is not None:
+                await con.execute(
+                    "DELETE FROM team_placeholders WHERE id = ?",
+                    (row["id"],))
+                duplicates_removed += 1
+            else:
+                await con.execute(
+                    "UPDATE team_placeholders"
+                    " SET placeholder_name = 'Hulk0331' WHERE id = ?",
+                    (row["id"],))
+                renamed += 1
+        await con.commit()
+    return {"renamed": renamed, "duplicates_removed": duplicates_removed}
+
+
+async def _matching_placeholder_players(db_path, handle,
+                                        guild_id=None) -> list[dict]:
+    """App players whose Golf+ handle exactly matches (case-insensitive).
+
+    A gate-verified identity for that username sorts ahead of an
+    unverified duplicate typed handle; discord_id makes the remaining
+    order deterministic. Display names are never consulted.
+    """
+    return await _fetchall(
+        db_path,
+        "SELECT p.discord_id, p.golfplus_handle,"
+        " EXISTS (SELECT 1 FROM gate_profiles gp"
+        "  WHERE gp.discord_id = p.discord_id"
+        "  AND TRIM(gp.golf_username) = TRIM(p.golfplus_handle)"
+        "      COLLATE NOCASE"
+        "  AND (? IS NULL OR gp.guild_id = ?)) AS verified"
+        " FROM players p"
+        " WHERE TRIM(p.golfplus_handle) = ? COLLATE NOCASE"
+        " ORDER BY verified DESC, p.discord_id ASC",
+        (guild_id, guild_id, (handle or "").strip()),
+    )
+
+
 async def add_team_placeholder(db_path, team_id, placeholder_name) -> bool:
-    """Hold a roster slot by name. True when inserted, False when the
-    name (case-insensitive) is already a placeholder on the team."""
+    """Hold a roster slot by name, or fill it with the real player.
+
+    On a GGA Teams tournament, a name matching an existing app
+    player's Golf+ handle never becomes a placeholder: that player
+    (gate-verified identity first on duplicates) joins the team and
+    is registered instead. True when the slot was newly filled,
+    whether by a placeholder or the real player; False when the
+    placeholder already exists or the player is already a member.
+    Non-GGA placeholders keep the original name-only behavior.
+    """
+    name = (placeholder_name or "").strip()
+    team = await _fetchone(
+        db_path,
+        "SELECT t.id, t.tournament_id, tour.league, tour.guild_id"
+        " FROM teams t JOIN tournaments tour ON tour.id = t.tournament_id"
+        " WHERE t.id = ?",
+        (team_id,),
+    )
+    if team is not None and team["league"] == "gga_teams" and name:
+        players = await _matching_placeholder_players(
+            db_path, name, guild_id=team["guild_id"])
+        if players:
+            discord_id = players[0]["discord_id"]
+            # A stale placeholder under the same name must not sit
+            # beside the real member.
+            await remove_team_placeholder(db_path, team_id, name)
+            added = await add_team_member(db_path, team_id, discord_id)
+            await register_player(
+                db_path, team["tournament_id"], discord_id)
+            return added
     _, rowcount = await _execute(
         db_path,
         "INSERT OR IGNORE INTO team_placeholders"
@@ -4827,8 +5061,8 @@ async def team_slot_count(db_path, team_id) -> int:
     applies to."""
     row = await _fetchone(
         db_path,
-        "SELECT (SELECT COUNT(*) FROM team_members WHERE team_id = ?)"
-        " + (SELECT COUNT(*) FROM team_placeholders WHERE team_id = ?)"
+        "SELECT (SELECT COUNT(*) FROM team_members WHERE team_id = ?) "
+        " + (SELECT COUNT(*) FROM team_placeholders WHERE team_id = ?) "
         " AS c",
         (team_id, team_id),
     )
@@ -4849,18 +5083,23 @@ async def claim_placeholders(db_path, discord_id,
     registered for the tournament so they can play. Returns the list
     of claimed {team_id, tournament_id, placeholder_name} dicts.
 
-    Idempotent: a second claim is a no-op (the placeholders are gone),
-    and a player already a real member of a matching team is not
-    re-claimed there. An empty handle claims nothing. A placeholder
-    on a DIFFERENTLY-named team is left alone (a player is on one
-    team); only the first team name's matches are claimed.
+    Idempotent: a second claim is a no-op (the placeholders are gone).
+    A redundant placeholder beside an existing real member is removed
+    and that member's registration is ensured. An empty handle claims
+    nothing. A placeholder on a DIFFERENTLY-named team is left alone
+    (a player is on one team); only the first team name's matches are
+    claimed. When another account gate-verified this username in a
+    matching tournament's guild, an unverified duplicate cannot take
+    the slots.
     """
     if not (golfplus_handle or "").strip():
         return []
+    await correct_gga_teams_hulk_placeholder(db_path)
     rows = await _fetchall(
         db_path,
         "SELECT tp.id, tp.team_id, tp.placeholder_name,"
-        " t.tournament_id, t.name AS team_name FROM team_placeholders tp"
+        " t.tournament_id, t.name AS team_name, tour.guild_id"
+        " FROM team_placeholders tp"
         " JOIN teams t ON t.id = tp.team_id"
         " JOIN tournaments tour ON tour.id = t.tournament_id"
         " WHERE tour.league = 'gga_teams'"
@@ -4870,13 +5109,23 @@ async def claim_placeholders(db_path, discord_id,
     )
     if not rows:
         return []
+    guild_ids = {str(r["guild_id"]) for r in rows}
+    verified = {
+        r["discord_id"]
+        for r in await _fetchall(
+            db_path,
+            "SELECT guild_id, discord_id FROM gate_profiles"
+            " WHERE TRIM(golf_username) = ? COLLATE NOCASE",
+            (golfplus_handle.strip(),),
+        )
+        if str(r["guild_id"]) in guild_ids
+    }
+    if verified and discord_id not in verified:
+        return []
     team_name = (rows[0]["team_name"] or "").strip().lower()
     claimed = []
     for row in rows:
         if (row["team_name"] or "").strip().lower() != team_name:
-            continue
-        members = await get_team_members(db_path, row["team_id"])
-        if any(m["discord_id"] == discord_id for m in members):
             continue
         await _execute(
             db_path,
@@ -4891,6 +5140,485 @@ async def claim_placeholders(db_path, discord_id,
             "placeholder_name": row["placeholder_name"],
         })
     return claimed
+
+
+async def claim_placeholders_for_existing_players(db_path) -> list[dict]:
+    """Sweep GGA Teams placeholders against players already in the app.
+
+    This repairs rosters seeded after a player had already set their
+    Golf+ handle (Alumec/Raiders, Cayden 2026-12-11) and runs from
+    init_db and the API lifespan. Exact case-insensitive Golf+ handle
+    only; on duplicates the gate-verified identity wins. Returns the
+    claimed rows, each with discord_id and golfplus_handle added.
+    """
+    await correct_gga_teams_hulk_placeholder(db_path)
+    rows = await _fetchall(
+        db_path,
+        "SELECT DISTINCT tp.placeholder_name FROM team_placeholders tp"
+        " JOIN teams t ON t.id = tp.team_id"
+        " JOIN tournaments tour ON tour.id = t.tournament_id"
+        " WHERE tour.league = 'gga_teams'"
+        " ORDER BY tp.placeholder_name COLLATE NOCASE ASC",
+    )
+    claimed = []
+    seen = set()
+    for row in rows:
+        handle = (row["placeholder_name"] or "").strip()
+        if not handle or handle.lower() in seen:
+            continue
+        seen.add(handle.lower())
+        players = await _matching_placeholder_players(db_path, handle)
+        if not players:
+            continue
+        player = players[0]
+        for claim in await claim_placeholders(
+                db_path, player["discord_id"], handle):
+            claimed.append({
+                **claim,
+                "discord_id": player["discord_id"],
+                "golfplus_handle": player["golfplus_handle"],
+            })
+    return claimed
+
+
+
+class RosterError(Exception):
+    """Admin GGA Teams roster correction refused, with an API code."""
+
+    def __init__(self, code, message, status=409):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+async def _con_fetchall(con, sql, params=()):
+    con.row_factory = aiosqlite.Row
+    cur = await con.execute(sql, params)
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def _con_fetchone(con, sql, params=()):
+    rows = await _con_fetchall(con, sql, params)
+    return rows[0] if rows else None
+
+
+async def _gga_roster_scope(con, tournament_id, team_id) -> dict:
+    source = await _con_fetchone(
+        con,
+        "SELECT t.id AS team_id, t.name AS team_name, t.tournament_id,"
+        " tour.guild_id, tour.league, tour.status FROM teams t"
+        " JOIN tournaments tour ON tour.id = t.tournament_id"
+        " WHERE t.id = ? AND t.tournament_id = ?",
+        (team_id, tournament_id))
+    if source is None:
+        raise RosterError("team_not_found", "Team not found.", 404)
+    if source["league"] != "gga_teams":
+        raise RosterError(
+            "not_gga_teams", "Season roster management is for GGA Teams.")
+    seasons = await _con_fetchall(
+        con,
+        "SELECT s.* FROM seasons s"
+        " JOIN season_tournaments st ON st.season_id = s.id"
+        " WHERE st.tournament_id = ? AND s.guild_id = ?"
+        " AND s.league = 'gga_teams' ORDER BY s.id ASC",
+        (tournament_id, source["guild_id"]))
+    if len(seasons) > 1:
+        raise RosterError(
+            "ambiguous_season",
+            "This tournament is linked to more than one GGA Teams season.")
+    if seasons:
+        season = seasons[0]
+        tournaments = await _con_fetchall(
+            con,
+            "SELECT tour.id, tour.name, tour.status FROM tournaments tour"
+            " JOIN season_tournaments st ON st.tournament_id = tour.id"
+            " WHERE st.season_id = ? AND tour.guild_id = ?"
+            " AND tour.league = 'gga_teams'"
+            " AND tour.status != 'completed' ORDER BY tour.id ASC",
+            (season["id"], source["guild_id"]))
+    else:
+        season = None
+        tournaments = ([] if source["status"] == "completed" else
+                       [{"id": tournament_id, "name": None,
+                         "status": source["status"]}])
+    counterparts, missing = [], []
+    for tour in tournaments:
+        team = await _con_fetchone(
+            con,
+            "SELECT id AS team_id, tournament_id, name AS team_name"
+            " FROM teams WHERE tournament_id = ? AND name = ? COLLATE NOCASE",
+            (tour["id"], source["team_name"]))
+        if team is None:
+            missing.append(tour["id"])
+        else:
+            counterparts.append(team)
+    cards = 0
+    for team in counterparts:
+        row = await _con_fetchone(
+            con,
+            "SELECT COUNT(*) AS c FROM scorecards WHERE team_id = ?"
+            " AND status IN ('pending','verified')", (team["team_id"],))
+        cards += int(row["c"]) if row else 0
+    return {
+        "source": source, "season": season, "tournaments": tournaments,
+        "counterparts": counterparts, "missing_tournament_ids": missing,
+        "submitted_cards": cards,
+    }
+
+
+async def gga_roster_admin_scope(db_path, tournament_id, team_id) -> dict:
+    async with _connect(db_path) as con:
+        scope = await _gga_roster_scope(con, tournament_id, team_id)
+    return {
+        "season_id": scope["season"]["id"] if scope["season"] else None,
+        "season_name": scope["season"]["name"] if scope["season"] else None,
+        "tournament_count": len(scope["tournaments"]),
+        "team_count": len(scope["counterparts"]),
+        "missing_tournament_ids": scope["missing_tournament_ids"],
+        "submitted_cards": scope["submitted_cards"],
+        "source_completed": scope["source"]["status"] == "completed",
+        "representative_team_id": (scope["counterparts"][0]["team_id"]
+                                   if scope["counterparts"] else None),
+        "representative_tournament_id": (
+            scope["counterparts"][0]["tournament_id"]
+            if scope["counterparts"] else None),
+        "tournament_ids": [t["id"] for t in scope["tournaments"]],
+    }
+
+
+async def admin_gga_roster_change(
+        db_path, tournament_id, team_id, action, *, discord_id=None,
+        placeholder_name=None, new_placeholder_name=None,
+        destination_team_id=None) -> dict:
+    """One admin GGA Teams roster correction for the season remainder.
+
+    Cayden, 2026-12-11: completed tournaments keep their historical
+    rosters; the same-named team in every current/future tournament
+    of the linked season changes together. A tournament with no
+    season changes alone if not completed, and missing counterpart
+    teams are reported rather than invented. One IMMEDIATE
+    transaction validates the 3-slot cap and one-team-per-player rule
+    before writing, then syncs Teams registrations. Scorecards are
+    never touched: submitted scores stay with the team.
+    """
+    async with _connect(db_path) as con:
+        await con.execute("BEGIN IMMEDIATE")
+        try:
+            result = await _admin_gga_roster_change(
+                con, tournament_id, team_id, action, discord_id=discord_id,
+                placeholder_name=placeholder_name,
+                new_placeholder_name=new_placeholder_name,
+                destination_team_id=destination_team_id)
+            await con.commit()
+            return result
+        except Exception:
+            await con.rollback()
+            raise
+
+
+async def _admin_gga_roster_change(
+        con, tournament_id, team_id, action, *, discord_id,
+        placeholder_name, new_placeholder_name, destination_team_id):
+    scope = await _gga_roster_scope(con, tournament_id, team_id)
+    targets = scope["counterparts"]
+    target_ids = {t["team_id"] for t in targets}
+    tournament_ids = [t["id"] for t in scope["tournaments"]]
+    guild_id = scope["source"]["guild_id"]
+    if not tournament_ids or not targets:
+        raise RosterError(
+            "no_remaining_tournaments",
+            "There are no remaining tournaments to change.")
+
+    async def slots(team_id):
+        row = await _con_fetchone(
+            con,
+            "SELECT (SELECT COUNT(*) FROM team_members WHERE team_id = ?)"
+            " + (SELECT COUNT(*) FROM team_placeholders WHERE team_id = ?)"
+            " AS c", (team_id, team_id))
+        return int(row["c"]) if row else 0
+
+    async def memberships(player_id):
+        rows = []
+        for tid in tournament_ids:
+            rows += await _con_fetchall(
+                con,
+                "SELECT t.id AS team_id, t.tournament_id, t.name AS team_name"
+                " FROM team_members tm JOIN teams t ON t.id = tm.team_id"
+                " WHERE t.tournament_id = ? AND tm.player_discord_id = ?",
+                (tid, player_id))
+        return rows
+
+    async def placeholders(name):
+        rows = []
+        for tid in tournament_ids:
+            rows += await _con_fetchall(
+                con,
+                "SELECT tp.id, tp.team_id, tp.placeholder_name,"
+                " t.tournament_id, t.name AS team_name"
+                " FROM team_placeholders tp JOIN teams t ON t.id = tp.team_id"
+                " WHERE t.tournament_id = ?"
+                " AND tp.placeholder_name = ? COLLATE NOCASE",
+                (tid, (name or "").strip()))
+        return rows
+
+    async def player_or_error(player_id):
+        player = await _con_fetchone(
+            con, "SELECT * FROM players WHERE discord_id = ?", (player_id,))
+        if player is None:
+            raise RosterError("player_not_found", "Player not found.", 404)
+        return player
+
+    async def matching_player(name):
+        rows = await _con_fetchall(
+            con,
+            "SELECT p.*, EXISTS (SELECT 1 FROM gate_profiles gp"
+            " WHERE gp.discord_id = p.discord_id AND gp.guild_id = ?"
+            " AND TRIM(gp.golf_username) = TRIM(p.golfplus_handle)"
+            " COLLATE NOCASE) AS verified FROM players p"
+            " WHERE TRIM(p.golfplus_handle) = ? COLLATE NOCASE"
+            " ORDER BY verified DESC, p.discord_id ASC",
+            (guild_id, (name or "").strip()))
+        return rows[0] if rows else None
+
+    async def place_player(player, teams, replacing=None):
+        player_id = player["discord_id"]
+        member_rows = await memberships(player_id)
+        team_ids = {t["team_id"] for t in teams}
+        if any(r["team_id"] not in team_ids for r in member_rows):
+            raise RosterError(
+                "player_on_other_team",
+                "That player is already on another team this season.")
+        handle = (player.get("golfplus_handle") or "").strip()
+        handle_rows = await placeholders(handle) if handle else []
+        if any(r["team_id"] not in team_ids for r in handle_rows):
+            raise RosterError(
+                "placeholder_on_other_team",
+                "That Golf+ name already holds a slot on another team.")
+        replacing_rows = (await placeholders(replacing)
+                          if replacing else [])
+        member_ids = {r["team_id"] for r in member_rows}
+        for team in teams:
+            if team["team_id"] in member_ids:
+                continue
+            removable = {
+                r["id"] for r in handle_rows + replacing_rows
+                if r["team_id"] == team["team_id"]}
+            if await slots(team["team_id"]) - len(removable) >= 3:
+                raise RosterError(
+                    "team_full", "This team is full in at least one event.")
+        if len(member_ids) == len(teams) and not replacing:
+            raise RosterError(
+                "already_on_team", "That player is already on this team.")
+        changed = []
+        for team in teams:
+            for row in handle_rows + replacing_rows:
+                if row["team_id"] == team["team_id"]:
+                    await con.execute(
+                        "DELETE FROM team_placeholders WHERE id = ?",
+                        (row["id"],))
+            cur = await con.execute(
+                "INSERT OR IGNORE INTO team_members"
+                " (team_id, player_discord_id) VALUES (?,?)",
+                (team["team_id"], player_id))
+            await con.execute(
+                "INSERT OR IGNORE INTO registrations"
+                " (tournament_id, player_discord_id, registered_at)"
+                " VALUES (?,?,?)",
+                (team["tournament_id"], player_id, utcnow_iso()))
+            if cur.rowcount or replacing:
+                changed.append(team["tournament_id"])
+        await con.execute(
+            "DELETE FROM teams_waitlist WHERE guild_id = ? AND discord_id = ?",
+            (guild_id, player_id))
+        return changed
+
+    name = (placeholder_name or "").strip()
+    changed = []
+    if action == "add_player":
+        changed = await place_player(await player_or_error(discord_id), targets)
+    elif action == "add_placeholder":
+        if not name:
+            raise RosterError(
+                "placeholder_name_required", "Enter a Golf+ name.", 422)
+        player = await matching_player(name)
+        if player is not None:
+            changed = await place_player(player, targets)
+        else:
+            rows = await placeholders(name)
+            if any(r["team_id"] not in target_ids for r in rows):
+                raise RosterError(
+                    "placeholder_on_other_team",
+                    "That Golf+ name already holds a slot on another team.")
+            existing = {r["team_id"] for r in rows}
+            if len(existing) == len(targets):
+                raise RosterError(
+                    "placeholder_exists", "That placeholder already exists.")
+            for team in targets:
+                if team["team_id"] not in existing and await slots(
+                        team["team_id"]) >= 3:
+                    raise RosterError(
+                        "team_full",
+                        "This team is full in at least one event.")
+            for team in targets:
+                if team["team_id"] in existing:
+                    continue
+                await con.execute(
+                    "INSERT INTO team_placeholders"
+                    " (team_id, placeholder_name, created_at) VALUES (?,?,?)",
+                    (team["team_id"], name, utcnow_iso()))
+                changed.append(team["tournament_id"])
+    elif action == "remove_player":
+        rows = [r for r in await memberships(discord_id)
+                if r["team_id"] in target_ids]
+        if not rows:
+            raise RosterError("member_not_found", "Member not found.", 404)
+        for row in rows:
+            await con.execute(
+                "DELETE FROM team_members WHERE team_id = ?"
+                " AND player_discord_id = ?", (row["team_id"], discord_id))
+            changed.append(row["tournament_id"])
+    elif action in ("remove_placeholder", "rename_placeholder",
+                    "replace_placeholder"):
+        rows = [r for r in await placeholders(name)
+                if r["team_id"] in target_ids]
+        if not rows:
+            raise RosterError(
+                "placeholder_not_found", "Placeholder not found.", 404)
+        if action == "remove_placeholder":
+            for row in rows:
+                await con.execute(
+                    "DELETE FROM team_placeholders WHERE id = ?", (row["id"],))
+                changed.append(row["tournament_id"])
+        elif action == "replace_placeholder":
+            changed = await place_player(
+                await player_or_error(discord_id), targets, replacing=name)
+        else:
+            new_name = (new_placeholder_name or "").strip()
+            if not new_name:
+                raise RosterError(
+                    "placeholder_name_required", "Enter a Golf+ name.", 422)
+            player = await matching_player(new_name)
+            if player is not None:
+                changed = await place_player(player, targets, replacing=name)
+            else:
+                conflicts = await placeholders(new_name)
+                if any(r["id"] not in {x["id"] for x in rows}
+                       for r in conflicts):
+                    raise RosterError(
+                        "placeholder_exists",
+                        "That Golf+ name already holds a roster slot.")
+                for row in rows:
+                    await con.execute(
+                        "UPDATE team_placeholders SET placeholder_name = ?"
+                        " WHERE id = ?", (new_name, row["id"]))
+                    changed.append(row["tournament_id"])
+    elif action == "move_player":
+        player = await player_or_error(discord_id)
+        destination = await _con_fetchone(
+            con,
+            "SELECT id AS team_id, tournament_id, name AS team_name"
+            " FROM teams WHERE id = ? AND tournament_id IN (%s)"
+            % ",".join("?" for _ in [tournament_id, *tournament_ids]),
+            (destination_team_id, tournament_id, *tournament_ids))
+        if destination is None or destination["team_id"] == team_id:
+            raise RosterError(
+                "destination_not_found", "Choose another team.", 422)
+        destinations = []
+        for tid in tournament_ids:
+            row = await _con_fetchone(
+                con,
+                "SELECT id AS team_id, tournament_id, name AS team_name"
+                " FROM teams WHERE tournament_id = ?"
+                " AND name = ? COLLATE NOCASE",
+                (tid, destination["team_name"]))
+            if row is None:
+                raise RosterError(
+                    "missing_team",
+                    "The destination team is missing from at least one event.")
+            destinations.append(row)
+        if scope["missing_tournament_ids"]:
+            raise RosterError(
+                "missing_team",
+                "The source team is missing from at least one event.")
+        member_rows = await memberships(discord_id)
+        if not any(r["team_id"] in target_ids for r in member_rows):
+            raise RosterError("member_not_found", "Member not found.", 404)
+        destination_ids = {t["team_id"] for t in destinations}
+        if any(r["team_id"] not in target_ids | destination_ids
+               for r in member_rows):
+            raise RosterError(
+                "player_on_other_team",
+                "That player is also on a third team this season.")
+        handle = (player.get("golfplus_handle") or "").strip()
+        handle_rows = await placeholders(handle) if handle else []
+        if any(r["team_id"] not in target_ids | destination_ids
+               for r in handle_rows):
+            raise RosterError(
+                "placeholder_on_other_team",
+                "That Golf+ name already holds a slot on another team.")
+        member_ids = {r["team_id"] for r in member_rows}
+        for team in destinations:
+            removable = {r["id"] for r in handle_rows
+                         if r["team_id"] == team["team_id"]}
+            if (team["team_id"] not in member_ids
+                    and await slots(team["team_id"]) - len(removable) >= 3):
+                raise RosterError(
+                    "team_full",
+                    "The destination team is full in at least one event.")
+        for row in member_rows:
+            if row["team_id"] in target_ids:
+                await con.execute(
+                    "DELETE FROM team_members WHERE team_id = ?"
+                    " AND player_discord_id = ?",
+                    (row["team_id"], discord_id))
+        for row in handle_rows:
+            await con.execute(
+                "DELETE FROM team_placeholders WHERE id = ?", (row["id"],))
+        for team in destinations:
+            await con.execute(
+                "INSERT OR IGNORE INTO team_members"
+                " (team_id, player_discord_id) VALUES (?,?)",
+                (team["team_id"], discord_id))
+            await con.execute(
+                "INSERT OR IGNORE INTO registrations"
+                " (tournament_id, player_discord_id, registered_at)"
+                " VALUES (?,?,?)",
+                (team["tournament_id"], discord_id, utcnow_iso()))
+            changed.append(team["tournament_id"])
+        await con.execute(
+            "DELETE FROM teams_waitlist WHERE guild_id = ? AND discord_id = ?",
+            (guild_id, discord_id))
+    else:
+        raise RosterError("unknown_roster_action", "Unknown roster action.", 422)
+
+    # Teams registration is roster membership, nothing else. Sync in
+    # this transaction; completed history and all scorecards stay.
+    for tid in tournament_ids:
+        await con.execute(
+            "INSERT OR IGNORE INTO registrations"
+            " (tournament_id, player_discord_id, registered_at)"
+            " SELECT ?, tm.player_discord_id, ? FROM team_members tm"
+            " JOIN teams t ON t.id = tm.team_id"
+            " JOIN players p ON p.discord_id = tm.player_discord_id"
+            " WHERE t.tournament_id = ?", (tid, utcnow_iso(), tid))
+        await con.execute(
+            "DELETE FROM registrations WHERE tournament_id = ?"
+            " AND player_discord_id NOT IN"
+            " (SELECT tm.player_discord_id FROM team_members tm"
+            "  JOIN teams t ON t.id = tm.team_id"
+            "  WHERE t.tournament_id = ?)", (tid, tid))
+
+    return {
+        "action": action,
+        "season_id": scope["season"]["id"] if scope["season"] else None,
+        "season_name": scope["season"]["name"] if scope["season"] else None,
+        "tournament_count": len(scope["tournaments"]),
+        "team_count": len(targets),
+        "changed_tournament_ids": sorted(set(changed)),
+        "missing_tournament_ids": scope["missing_tournament_ids"],
+        "submitted_cards": scope["submitted_cards"],
+    }
 
 
 # ---------------------------------------------------- teams waitlist (GGA)
@@ -4965,13 +5693,17 @@ async def get_player_team(db_path, tournament_id,
 
 
 async def is_on_any_gga_team(db_path, discord_id) -> bool:
-    """True when a real member of any team in any gga_teams tournament."""
+    """True when rostered in any remaining gga_teams tournament.
+
+    Completed history does not block a removed player from rejoining
+    the waitlist.
+    """
     row = await _fetchone(
         db_path,
         "SELECT 1 FROM team_members tm JOIN teams t ON t.id = tm.team_id"
         " JOIN tournaments tour ON tour.id = t.tournament_id"
-        " WHERE tour.league = 'gga_teams' AND tm.player_discord_id = ?"
-        " LIMIT 1",
+        " WHERE tour.league = 'gga_teams' AND tour.status != 'completed'"
+        " AND tm.player_discord_id = ? LIMIT 1",
         (discord_id,),
     )
     return row is not None
@@ -5186,6 +5918,9 @@ async def update_tournament(db_path, tournament_id, *, name=None,
         "UPDATE tournaments SET %s WHERE id = ?" % ", ".join(sets),
         tuple(params),
     )
+    if rowcount and league is not None:
+        await sync_automatic_registrations(
+            db_path, tournament_id=tournament_id)
     return rowcount > 0
 
 

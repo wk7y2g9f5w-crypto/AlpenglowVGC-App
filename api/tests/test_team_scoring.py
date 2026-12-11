@@ -74,13 +74,8 @@ class TeamScoringApiTestCase(ApiTestCase):
             # GGA Teams rosters are admin-managed: self-register is
             # refused (403 teams_admin_only), so the admin endpoint
             # registers the squad members instead.
-            self._admin(True)
             for uid in ["1", "2", "3", "4", "5", "6"]:
-                rr = self.client.post(
-                    f"/api/tournaments/{self.tid}/register/{uid}",
-                    headers=self.h("123"))
-                self.assertEqual(rr.status_code, 200, rr.text)
-            self._admin(False)
+                run(db.register_player(self.db_path, self.tid, uid))
         return self.tid
 
     def _mk_team(self, uid, partner_uid):
