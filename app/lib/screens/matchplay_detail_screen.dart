@@ -4,6 +4,7 @@ import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../widgets/common.dart';
+import '../widgets/player_name.dart';
 import '../widgets/course_art.dart';
 import 'matchplay_form_screen.dart';
 import 'matchplay_score_screen.dart';
@@ -212,14 +213,20 @@ class _MatchPlayDetailScreenState extends State<MatchPlayDetailScreen> {
               spacing: 6,
               runSpacing: 4,
               children: [
-                for (final label in side.members.isNotEmpty
-                    ? side.members.map((m) => m.handleName)
-                    : side.memberNames)
-                  Chip(
-                    label: Text(label,
-                        style: const TextStyle(fontSize: 12)),
-                    visualDensity: VisualDensity.compact,
-                  ),
+                // Real members with their mini cards; a side with
+                // only stored names (older payload) stays plain.
+                if (side.members.isNotEmpty)
+                  for (final m in side.members)
+                    PlayerName(
+                      api: _api,
+                      discordId: m.discordId ?? '',
+                      displayName: m.handleName,
+                      style: const TextStyle(fontSize: 12),
+                      cardWidth: 18,
+                    )
+                else
+                  for (final label in side.memberNames)
+                    Text(label, style: const TextStyle(fontSize: 12)),
                 if (inThisSide)
                   const Chip(
                     label: Text('You',

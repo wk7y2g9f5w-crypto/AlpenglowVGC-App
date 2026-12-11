@@ -72,13 +72,13 @@ const _allPacks = <PackTier>[
       name: 'Green',
       colour: 0xFF0EA5E9,
       costCredits: 0,
-      oddsMultiplier: 3.375),
+      oddsMultiplier: 6.75),
   PackTier(
       id: 'ace',
       name: 'Ace',
       colour: 0xFFA855F7,
       costCredits: 0,
-      oddsMultiplier: 5.0625),
+      oddsMultiplier: 20.25),
 ];
 
 const _pricedAce = PackTier(
@@ -86,7 +86,7 @@ const _pricedAce = PackTier(
   name: 'Ace',
   colour: 0xFFA855F7,
   costCredits: 500,
-  oddsMultiplier: 5.0625,
+  oddsMultiplier: 20.25,
 );
 
 class _FakeApiClient extends ApiClient {
@@ -221,7 +221,15 @@ void main() {
           find.textContaining(
               'base rarity plus your foil tier, up to Mythic'),
           findsOneWidget);
-      expect(find.text('Tier 3 · Rainbow foil'), findsOneWidget);
+      expect(find.text('Tier 1 · Glossy shine'), findsOneWidget);
+      expect(
+          find.text(
+              'Tier 2 · Glossy shine with a white golf-ball border'),
+          findsOneWidget);
+      expect(find.text('Tier 3 · Full-art rainbow foil'), findsOneWidget);
+      expect(
+          find.textContaining('Tier 4 · Full-art textured gold'),
+          findsOneWidget);
       expect(find.textContaining('Bunker pack at regular foil odds'),
           findsOneWidget);
       expect(
@@ -308,7 +316,7 @@ void main() {
     });
 
     testWidgets('paid re-pull: picking the priced Ace tier rolls at '
-        '5.0625x', (tester) async {
+        '20.25x', (tester) async {
       final api = _FakeApiClient()
         ..servedCard = _cardJson(freeRepulls: 0, cost: 500)
         ..servedTiers = [PackTier.bunker, _pricedAce]
@@ -384,6 +392,11 @@ void main() {
         expect(find.text(tier.name), findsOneWidget);
       }
       expect(find.text('Free'), findsNWidgets(5));
+      // Server-driven multipliers (Cayden, 2026-12-11): Green
+      // 6.75x, Ace 20.25x — and no pack guarantees a foil.
+      expect(find.text('6.75× better foil odds'), findsOneWidget);
+      expect(find.text('20.25× better foil odds'), findsOneWidget);
+      expect(find.textContaining('Guaranteed'), findsNothing);
       expect(api.repullCalls, 0);
       await closePack(tester, pickTier: 'ace');
       expect(api.repullCalls, 1);

@@ -187,7 +187,8 @@ async def _card_source(db_path, discord_id):
     source, foil_tier). ``source`` is 'upload' (a card photo the
     player took), 'golfplus' (their Golf+ avatar photo), or None.
     ``foil_tier`` is the card's foil tier (0 when unminted) — Tier
-    2+ generations use the full-art prompt. A missing or
+    3+ generations use the full-art prompt (Cayden, 2026-12-11;
+    Tiers 1-2 keep the headshot). A missing or
     empty stored set rolls a FRESH random set — callers must not use
     that fresh roll for a player who already has a card (their stored
     set is the truth); it is only for pre-mint players.
@@ -497,10 +498,10 @@ def main():
         if has_photo:
             print(f"Likeness reference on file: "
                   f"{'Golf+ avatar' if source == 'golfplus' else 'card photo'}")
-        if foil_tier >= 2:
+        if foil_tier >= 3:
             print(f"Foil tier {foil_tier}: full-art prompt — "
                   f"full-body portrait on a course scene")
-        else:
+        elif not has_photo:
             print("Likeness reference on file: no")
         if photo_path:
             print(f"Likeness reference exported to: {photo_path} "

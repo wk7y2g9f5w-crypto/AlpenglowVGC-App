@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
+import '../widgets/player_name.dart';
 import 'score_entry_screen.dart';
 
 /// Read-only view of an archived tournament tee time's submitted scorecards.
@@ -271,14 +272,13 @@ class _ArchivedTeeTimeDetailScreenState
                         return Column(
                           children: [
                             ListTile(
-                              leading: CircleAvatar(
-                                child: Text(name.isNotEmpty
-                                    ? name[0].toUpperCase()
-                                    : '?'),
+                              title: PlayerName(
+                                api: _api,
+                                discordId: pc.player.discordId,
+                                displayName: name,
+                                style: const TextStyle(
+                                    fontWeight: FontWeight.w600),
                               ),
-                              title: Text(name,
-                                  style: const TextStyle(
-                                      fontWeight: FontWeight.w600)),
                               subtitle: card == null
                                   ? const Text('No scorecard submitted',
                                       style: TextStyle(

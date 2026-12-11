@@ -192,11 +192,6 @@ class _VerifyScorecardsScreenState extends State<VerifyScorecardsScreen> {
                               e.player.golfplusHandle);
                           final isPending = card?.status == 'pending';
                           return ListTile(
-                            leading: CircleAvatar(
-                              child: Text(name.isNotEmpty
-                                  ? name[0].toUpperCase()
-                                  : '?'),
-                            ),
                             title: PlayerName(
                               api: _api,
                               discordId: e.player.discordId,

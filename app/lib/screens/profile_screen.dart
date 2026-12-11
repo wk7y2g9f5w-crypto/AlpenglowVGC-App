@@ -9,10 +9,13 @@ import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../services/timezones.dart';
+import '../widgets/card_vault_indicator.dart';
 import '../widgets/common.dart';
+import '../widgets/mini_player_card.dart';
 import '../widgets/repull_card_dialog.dart';
 import '../widgets/shot_stats_view.dart';
 import '../widgets/trading_card.dart';
+import 'card_vault_screen.dart';
 import 'pack_open_screen.dart';
 import 'round_history_screen.dart';
 
@@ -66,10 +69,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// stacking — 2026-12-10 10:39 MST).
   bool _cardRepulling = false;
 
+  /// True while the quick "Use current card" switch is running.
+  bool _cardVaultBusy = false;
+
   /// Poll timer while a portrait is generating: re-fetches the card
   /// every few seconds so the finished portrait appears without a
   /// manual refresh (Cayden, 2026-12-10 — auto queue and run).
-  /// Only runs while portrait_status is 'pending'; null otherwise.
+  /// Only runs while the LIVE portrait is 'pending' (a displayed
+  /// Vault snapshot's frozen portrait never drives this); null
+  /// otherwise.
   Timer? _portraitPoll;
 
   /// True while a card photo is being picked or uploaded.
@@ -107,7 +115,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// touches the card state on a failed tick. Stops the moment the
   /// status leaves 'pending' (ready / failed / none).
   void _maybeStartPortraitPoll() {
-    if (_card?.portraitPending != true || _portraitPoll != null) return;
+    if (_card?.livePortraitPending != true || _portraitPoll != null) return;
     _portraitPoll = Timer.periodic(const Duration(seconds: 5), (_) async {
       if (!mounted) return;
       try {
@@ -118,7 +126,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
           return;
         }
         setState(() => _card = card);
-        if (!card.portraitPending) _stopPortraitPoll();
+        if (!card.livePortraitPending) _stopPortraitPoll();
       } catch (_) {
         // Transient — keep polling; the next tick retries.
       }
@@ -128,6 +136,70 @@ class _ProfileScreenState extends State<ProfileScreen> {
   void _stopPortraitPoll() {
     _portraitPoll?.cancel();
     _portraitPoll = null;
+  }
+
+  /// What Profile should show after an action that changed the LIVE
+  /// card (refresh, regeneration, re-pull reveal). With no Vault
+  /// selection that is the live response itself. With a Vault card
+  /// displayed, the selection is preserved server-side, so reload
+  /// the displayed card (frozen snapshot + fresh live controls)
+  /// instead of letting the live response take over the profile.
+  /// If that reload hiccups, keep the Vault card already on screen:
+  /// it is still the displayed card, only its controls are stale.
+  Future<TradingCard> _cardAfterLiveChange({
+    required TradingCard? before,
+    required TradingCard live,
+  }) async {
+    final vaultDisplayed = before?.isVaultCard == true ||
+        before?.displayedVaultId != null ||
+        live.displayedVaultId != null;
+    if (!vaultDisplayed) return live;
+    try {
+      return await _api.getMyTradingCard() ??
+          (before?.isVaultCard == true ? before! : live);
+    } catch (_) {
+      return before?.isVaultCard == true ? before! : live;
+    }
+  }
+
+  /// Open the Card Vault; it hands back the newly displayed card
+  /// when the selection changed, so Profile never shows the old one.
+  Future<void> _openCardVault() async {
+    final changed = await Navigator.of(context).push<TradingCard>(
+      MaterialPageRoute(builder: (_) => CardVaultScreen(api: _api)),
+    );
+    if (!mounted || changed == null) return;
+    setState(() {
+      _card = changed;
+      _cardState = _CardState.ready;
+    });
+    _maybeStartPortraitPoll();
+  }
+
+  /// Quick switch from a displayed Vault card back to the live
+  /// current card (the Vault screen has the same action).
+  Future<void> _useCurrentCard() async {
+    if (_cardVaultBusy) return;
+    setState(() => _cardVaultBusy = true);
+    try {
+      final result = await _api.setDisplayedVaultCard(null);
+      PlayerCardCache.clear(); // minis show the new displayed card
+      if (!mounted) return;
+      setState(() {
+        _card = result.card;
+        _cardState = _CardState.ready;
+      });
+      _maybeStartPortraitPoll();
+      showSnack(context, 'Your current card is on your profile.');
+    } on ApiException catch (e) {
+      if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
+    } catch (e) {
+      if (mounted) {
+        showSnack(context, 'Could not switch cards: $e', error: true);
+      }
+    } finally {
+      if (mounted) setState(() => _cardVaultBusy = false);
+    }
   }
 
   Future<_ProfileData> _load() async {
@@ -187,12 +259,16 @@ class _ProfileScreenState extends State<ProfileScreen> {
       // (Cayden, 2026-12-10 18:29 MST). showCardPackOpening checks
       // the per-serial flag and no-ops when it was already opened
       // (mint-by-username / re-pull paths show it directly).
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          showCardPackOpening(context,
-              card: card, portraitFetcher: _api.fetchCardPortrait);
-        }
-      });
+      // A displayed Vault card is not a first view of the live card,
+      // so it never gets the mint ceremony.
+      if (!card.isVaultCard) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            showCardPackOpening(context,
+                card: card, portraitFetcher: _api.fetchCardPortrait);
+          }
+        });
+      }
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -225,6 +301,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     setState(() => _mintBusy = true);
     try {
       final card = await _api.mintByUsername(username);
+      PlayerCardCache.clear();
       if (!mounted) return;
       setState(() {
         _card = card;
@@ -255,7 +332,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
     if (_cardRefreshing) return;
     setState(() => _cardRefreshing = true);
     try {
-      final card = await _api.mintMyTradingCard();
+      final before = _card;
+      final live = await _api.mintMyTradingCard();
+      final card = await _cardAfterLiveChange(before: before, live: live);
       if (!mounted) return;
       setState(() {
         _card = card;
@@ -318,7 +397,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
     if (confirmed != true || _cardRegenerating) return;
     setState(() => _cardRegenerating = true);
     try {
-      final card = await _api.regenerateTradingCard(discordId);
+      final before = _card;
+      final live = await _api.regenerateTradingCard(discordId);
+      final card = await _cardAfterLiveChange(before: before, live: live);
       if (!mounted) return;
       setState(() {
         _card = card;
@@ -402,8 +483,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
           force: true);
       if (!mounted) return;
       if (revealed != null) {
+        // The pack revealed the new LIVE card. A Vault selection is
+        // preserved server-side, so Profile goes back to showing
+        // the selected Vault card (with fresh live controls).
+        final displayed =
+            await _cardAfterLiveChange(before: card, live: revealed);
+        if (!mounted) return;
         setState(() {
-          _card = revealed;
+          _card = displayed;
           _cardState = _CardState.ready;
         });
         _maybeStartPortraitPoll();
@@ -412,7 +499,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
             repullResult?.portraitBonus == true
                 ? 'Card re-pulled. Bonus portrait generating — it will '
                     'appear on the card when ready.'
-                : 'Card re-pulled.');
+                    '${displayed.isVaultCard ? ' Your Vault card is still on your profile.' : ''}'
+                : 'Card re-pulled.'
+                    '${displayed.isVaultCard ? ' Your Vault card is still on your profile.' : ''}');
       } else if (repullResult != null) {
         // Backed out after the roll: the card changed server-side,
         // so reload it plainly (no pack — the ceremony already
@@ -472,6 +561,43 @@ class _ProfileScreenState extends State<ProfileScreen> {
             const SizedBox(height: 8),
             TradingCardWidget(
                 card: card, portraitFetcher: _api.fetchCardPortrait),
+            if (card.isVaultCard) ...[
+              const SizedBox(height: 12),
+              CardVaultIndicator(card: card),
+            ],
+            const SizedBox(height: 12),
+            const Text(
+                'Foil cards are saved to your Vault automatically. '
+                'Save a non-foil card yourself, and use any Vault '
+                'card on your profile while your live card keeps '
+                'changing underneath it.',
+                style: TextStyle(color: Colors.grey)),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.icon(
+                  key: const Key('profile-card-vault'),
+                  onPressed: _cardVaultBusy ? null : _openCardVault,
+                  icon: const Icon(Icons.lock_outline, size: 18),
+                  label: const Text('Card Vault'),
+                ),
+                if (card.isVaultCard)
+                  OutlinedButton.icon(
+                    key: const Key('profile-use-current-card'),
+                    onPressed: _cardVaultBusy ? null : _useCurrentCard,
+                    icon: _cardVaultBusy
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child:
+                                CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.person_outline, size: 18),
+                    label: const Text('Use current card'),
+                  ),
+              ],
+            ),
             // Cayden only (Cayden, 2026-12-10): the full card
             // regeneration — stats + rarity, same serial, portrait
             // untouched. First regeneration each season is free;
@@ -996,8 +1122,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
               ],
               Row(
                 children: [
-                  const CircleAvatar(
-                      radius: 28, child: Icon(Icons.person, size: 32)),
+                  MiniPlayerCard(
+                      api: _api, discordId: data.me.discordId, width: 37),
                   const SizedBox(width: 12),
                   Expanded(
                     child: Column(

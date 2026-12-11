@@ -4,6 +4,7 @@ import '../models/gga_teams.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../widgets/common.dart';
+import '../widgets/player_name.dart';
 
 /// Admin view of the GGA Teams Join Teams waitlist (Cayden 2026-12-10):
 /// GET /api/teams/waitlist, one row per entry (display name + Golf+
@@ -119,10 +120,12 @@ class _TeamsWaitlistScreenState extends State<TeamsWaitlistScreen> {
               final e = entries[i];
               final date = _shortDate(e.createdAt);
               return ListTile(
-                leading:
-                    const Icon(Icons.person_add_alt, color: Colors.green),
-                title: Text(e.label,
-                    style: const TextStyle(fontWeight: FontWeight.bold)),
+                title: PlayerName(
+                  api: _api,
+                  discordId: e.discordId,
+                  displayName: e.label,
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
                 subtitle: Text([
                   if (e.displayName.isNotEmpty &&
                       e.displayName != e.label)

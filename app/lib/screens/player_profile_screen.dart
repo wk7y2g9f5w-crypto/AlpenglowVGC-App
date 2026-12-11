@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../models/models.dart';
 import '../services/api_client.dart';
+import '../widgets/card_vault_indicator.dart';
 import '../widgets/repull_card_dialog.dart';
 import '../widgets/trading_card.dart';
 import 'pack_open_screen.dart';
@@ -39,7 +40,8 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
   /// Poll timer while the player's portrait is generating:
   /// re-fetches the card every few seconds so the finished portrait
   /// appears without a manual refresh (Cayden, 2026-12-10 — auto
-  /// queue and run). Only runs while portrait_status is 'pending'.
+  /// queue and run). Only runs while the LIVE portrait is
+  /// 'pending' (a displayed Vault snapshot is frozen).
   Timer? _portraitPoll;
 
   /// Crew viewing someone else's card (never their own -- the own
@@ -81,7 +83,7 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
   /// touches the card state on a failed tick. Stops the moment the
   /// status leaves 'pending' (ready / failed / none).
   void _maybeStartPortraitPoll() {
-    if (_card?.portraitPending != true || _portraitPoll != null) return;
+    if (_card?.livePortraitPending != true || _portraitPoll != null) return;
     _portraitPoll = Timer.periodic(const Duration(seconds: 5), (_) async {
       if (!mounted) return;
       try {
@@ -92,7 +94,7 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
           return;
         }
         setState(() => _card = card);
-        if (!card.portraitPending) _stopPortraitPoll();
+        if (!card.livePortraitPending) _stopPortraitPoll();
       } catch (_) {
         // Transient — keep polling; the next tick retries.
       }
@@ -303,7 +305,25 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
           force: true);
       if (!mounted) return;
       if (revealed != null) {
-        setState(() => _card = revealed);
+        // The pack revealed the new LIVE card. A Vault selection is
+        // preserved server-side, so reload the displayed card
+        // (frozen snapshot + fresh live controls) instead of
+        // letting the reveal take over the profile. With no Vault
+        // selection the revealed card is the displayed card.
+        var displayed = revealed;
+        if (card.isVaultCard ||
+            card.displayedVaultId != null ||
+            revealed.displayedVaultId != null) {
+          try {
+            displayed = await widget.api.getPlayerCard(widget.discordId) ??
+                (card.isVaultCard ? card : revealed);
+          } catch (_) {
+            displayed = card.isVaultCard ? card : revealed;
+          }
+        }
+        if (!mounted) return;
+        setState(() => _card = displayed);
+        _maybeStartPortraitPoll();
       } else if (repullResult != null) {
         // Backed out after the roll: the card changed server-side,
         // so reload it plainly (no pack — the ceremony already
@@ -318,7 +338,9 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
             content: Text(repullResult?.portraitBonus == true
                 ? 'Card re-pulled. Bonus portrait generating — it will '
                     'appear on the card when ready.'
-                : 'Card re-pulled.')),
+                    '${_card?.isVaultCard == true ? ' Your Vault card is still on your profile.' : ''}'
+                : 'Card re-pulled.'
+                    '${_card?.isVaultCard == true ? ' Your Vault card is still on your profile.' : ''}')),
       );
     } catch (e) {
       if (!mounted) return;
@@ -446,6 +468,12 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
                 statsHidden: _card!.statsHidden,
                 portraitFetcher: widget.api.fetchCardPortrait,
               ),
+              // A selected Vault snapshot, said plainly. Hide-stats
+              // is unchanged: statsHidden above still hides its back.
+              if (_card!.isVaultCard) ...[
+                const SizedBox(height: 12),
+                CardVaultIndicator(card: _card!),
+              ],
               if (_isCrewViewingOther) ...[
                 const SizedBox(height: 16),
                 const Text('Crew portrait actions',
@@ -461,7 +489,7 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
                       icon: const Icon(Icons.refresh, size: 18),
                       label: const Text('Regenerate portrait'),
                     ),
-                    if (_card!.portraitStatus == 'ready')
+                    if (_card!.livePortraitReady)
                       OutlinedButton.icon(
                         onPressed: _actionBusy ? null : _voidPortrait,
                         icon:

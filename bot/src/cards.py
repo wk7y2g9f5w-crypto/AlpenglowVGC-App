@@ -25,10 +25,12 @@ Cayden's rulings (2026-12-09, see the spec in
   at mint time. Rounds played / holes / shots are deliberately NOT on the
   card (Cayden, 2026-12-09).
 - Foil tiers (Cayden, 2026-12-10 14:41 MST — supersedes the
-  single boolean foil): 0 = no foil, 1 = basic holo, 2 = Full art
-  holo (full-body portrait on a course scene), 3 = Tier 2 with
-  rainbow foil, 4 = full art with full textures, a gold dimpled
-  border and silver-hue foil. Each tier is rolled independently
+  single boolean foil): 0 = no foil, 1 = neutral glossy shine
+  (no rainbow), 2 = the same glossy foil plus a white
+  golf-ball/dimpled border (headshot, no full art), 3 = full art
+  with rainbow foil, 4 = full art with full textures, a gold
+  dimpled border and purple-and-gold foil (visuals
+  Cayden, 2026-12-11). Each tier is rolled independently
   from highest to lowest, the card gets the highest tier it hits
   (Epic is guaranteed at least T1, Legendary at least T2). It
   never changes stats or serial, and it is re-determined whenever
@@ -536,6 +538,16 @@ def generated_portrait_url(discord_id) -> str:
     return f"/api/players/{str(discord_id).strip()}/card/portrait"
 
 
+def vault_portrait_url(discord_id, vault_id) -> str:
+    """API route serving one Vault entry's FROZEN portrait bytes
+    (Cayden, 2026-12-11). Only returned on a Vault card JSON when
+    that entry actually froze portrait bytes; the route itself
+    serves the owner any of their entries and everyone else only
+    the entry currently selected for display."""
+    return (f"/api/players/{str(discord_id).strip()}/card/vault/"
+            f"{int(vault_id)}/portrait")
+
+
 def portrait_prompt(features, has_photo, likeness_kind="photo",
                     foil_tier=0, championship_scene=None):
     """Exact image-generation prompt for one player's portrait.
@@ -552,18 +564,18 @@ def portrait_prompt(features, has_photo, likeness_kind="photo",
     likeness. Defaults to 'photo': existing callers are unchanged.
 
     ``foil_tier`` is the card's foil tier (0-4, Cayden 2026-12-10
-    14:41 MST). Tier 2+ is FULL ART: the portrait becomes a
-    full-body image of the avatar standing on a course scene (one
-    of mountain ranges / forest trees / flat horizons, picked at
-    random per generation) instead of the head-and-shoulders shot.
-    Tier 4 adds FULL TEXTURES throughout the image. Tier 1 keeps
-    the headshot — only the Flutter frame is foil.
+    14:41 MST). Only Tier 3+ is FULL ART (Cayden, 2026-12-11):
+    the portrait becomes a full-body image of the avatar standing
+    on a course scene (one of mountain ranges / forest trees /
+    flat horizons, picked at random per generation) instead of
+    the head-and-shoulders shot. Tier 4 adds FULL TEXTURES
+    throughout the image. Tiers 1-2 keep the headshot portrait.
 
     ``championship_scene`` is the foil portrait bonus (Cayden
     2026-12-10 10:19 MST): when set, the portrait is a full-body
     image of the avatar standing on the green at that championship
     venue, crowds cheering in the grandstands — it overrides the
-    Tier 2+ course scene, and applies even at Tier 1 (a Tier 1
+    Tier 3+ course scene, and applies even at Tier 1 (a Tier 1
     bonus portrait is still a full-body championship scene).
 
     Rules the prompt enforces (do not soften these): the head is
@@ -663,7 +675,7 @@ def portrait_prompt(features, has_photo, likeness_kind="photo",
         else f"Cap: {features['cap_colour']} baseball cap, worn "
         f"{features['cap_style']}. "
     )
-    # Full-art tiers (2+) turn the headshot into a full-body image
+    # Full-art tiers (3+) turn the headshot into a full-body image
     # on a course scene; Tier 4 adds full textures throughout.
     # The foil portrait bonus (championship_scene) overrides the
     # scene: the avatar stands on the green at a championship
@@ -680,7 +692,7 @@ def portrait_prompt(features, has_photo, likeness_kind="photo",
             f"at {championship_scene}, crowds cheering in the "
             f"grandstands behind the green. "
         )
-    elif tier >= 2:
+    elif tier >= 3:
         scene = random.choice(FULL_ART_SCENES)
         framing = (
             "square FULL-BODY shot of a MALE golfer standing on a "
@@ -790,10 +802,14 @@ def rarity_for_finishes(best_position, wins_by_season,
 
 
 # Foil tiers (Cayden, 2026-12-10 14:41 MST — supersedes the
-# single boolean foil): 0 = no foil, 1 = basic holo (holo shimmer +
-# foil border/nameplate), 2 = Full art holo (full-body portrait on
-# a course scene), 3 = Tier 2 with rainbow foil, 4 = full art with
-# full textures, a premium gold dimpled border and silver-hue foil.
+# single boolean foil): 0 = no foil, 1 = neutral glossy shine (no
+# rainbow; Cayden, 2026-12-11), 2 = the same glossy foil plus a
+# white golf-ball/dimpled border (headshot, no full art), 3 = full
+# art with rainbow foil, 4 = full art with full textures, a
+# premium gold dimpled border and purple-and-gold foil
+# Ordinary portrait prompt: T1/T2 headshot, T3/T4 full-body
+# (T4 textures); the 1-in-5 championship bonus overrides at any
+# foil tier; existing portraits are never retroactively remade.
 # Roll each tier independently from highest (T4) to lowest (T1);
 # the card gets the highest tier it hits; if none hit, no foil.
 # Per-tier roll chances (1 in N) by card rarity — final tables
@@ -821,11 +837,14 @@ FOIL_TIER_ODDS = {
 # Pack tiers (Cayden, 2026-12-10 20:03 + 23:01 + 23:04 MST): the
 # pack a card is pulled from. Low to high — Bunker, Rough,
 # Fairway, Green, Ace (the top pack, called Ace; "champion" in the
-# first pack build was renamed). Each tier is 1.5x the last, so the
-# cumulative odds multipliers are Bunker 1x, Rough 1.5x, Fairway
-# 2.25x, Green 3.375x, Ace 5.0625x (Cayden: "we can always change
-# that if it isn't working" — keep the multipliers in THIS table so
-# they stay easy to tune).
+# first pack build was renamed). Multipliers retuned (Cayden,
+# 2026-12-11; the rarity foil-odds table above is UNCHANGED):
+# Bunker 1x, Rough 1.5x, Fairway 2.25x, Green 6.75x (3x Fairway),
+# Ace 20.25x (3x Green) — keep them in THIS table so they stay
+# easy to tune. No pack guarantee rule (Cayden, 2026-12-11): an
+# Ace Common/Uncommon can miss entirely. The odds table's own
+# floors stand (Epic at least T1, Legendary at least T2), and at
+# 20.25x some chances cap at 1 by arithmetic (Rare T2 20.25/15).
 #
 # WHO GETS WHICH PACK (Cayden, 2026-12-10 23:04 MST):
 # - New players get the free BUNKER pack only — regular odds, no
@@ -852,9 +871,9 @@ PACK_TIERS = (
     {"id": "fairway", "name": "Fairway", "colour": 0xFF22C55E,
      "cost_credits": 0, "odds_multiplier": 2.25},
     {"id": "green", "name": "Green", "colour": 0xFF0EA5E9,
-     "cost_credits": 0, "odds_multiplier": 3.375},
+     "cost_credits": 0, "odds_multiplier": 6.75},
     {"id": "ace", "name": "Ace", "colour": 0xFFA855F7,
-     "cost_credits": 0, "odds_multiplier": 5.0625},
+     "cost_credits": 0, "odds_multiplier": 20.25},
 )
 
 # The free pack (Cayden, 2026-12-10 23:04 MST): any free pack is a
@@ -899,7 +918,7 @@ def pack_tier_odds_multiplier(pack_tier_id):
     return float(tier["odds_multiplier"]) if tier else 1.0
 
 
-# Course scenes for Tier 2+ full-art portraits — one is picked at
+# Course scenes for Tier 3+ full-art portraits — one is picked at
 # random for each generation (Cayden, 2026-12-10 14:41 MST).
 FULL_ART_SCENES = ("mountain ranges", "forest trees", "flat horizons")
 
@@ -921,16 +940,22 @@ def roll_foil_tier(rarity, pack_multiplier=1.0, rng=None) -> int:
     the roll without statistics; it defaults to the ``random``
     module. An unknown rarity falls back to the Common table.
 
-    ``pack_multiplier`` (Cayden, 2026-12-10 23:01 MST) is the
-    pack tier's odds multiplier — Bunker 1x, Rough 1.5x, Fairway
-    2.25x, Green 3.375x, Ace 5.0625x (each tier 1.5x the last).
+    ``pack_multiplier`` (Cayden, 2026-12-10 23:01 MST, retuned
+    2026-12-11) is the pack tier's odds multiplier — Bunker 1x,
+    Rough 1.5x, Fairway 2.25x, Green 6.75x (3x Fairway), Ace
+    20.25x (3x Green); the rarity odds table itself is unchanged.
     It DIVIDES each tier's odds denominator: a 1-in-48 chance at
-    1.5x becomes 1-in-32, at 5.0625x about 1-in-9.48. A chance
+    1.5x becomes 1-in-32, at 20.25x about 1-in-2.37. A chance
     that reaches 1 is a guarantee (capped, never over 1). Mint,
     ladder upgrades and the Cayden-only regen always roll at 1x
     (Bunker); only re-pulls use a higher multiplier, and only
     when the player paid for that pack tier — a free pack is
-    always Bunker (see effective_pack_tier)."""
+    always Bunker (see effective_pack_tier). There is no pack
+    guarantee rule: an Ace Common/Uncommon can miss entirely.
+    The table's Epic T1 1/1 and Legendary T2 1/1 floors remain,
+    and at 20.25x some chances cap at 1 by arithmetic alone
+    (e.g. Rare T2 20.25/15) -- that is the multiplier, not a
+    guarantee."""
     table = FOIL_TIER_ODDS.get((rarity or "").lower(),
                                FOIL_TIER_ODDS["common"])
     r = rng if rng is not None else random

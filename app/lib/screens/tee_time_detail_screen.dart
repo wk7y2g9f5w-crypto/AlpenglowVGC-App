@@ -781,7 +781,6 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
                     style: TextStyle(color: Colors.grey)),
               ...tt.players.map((p) => ListTile(
                     contentPadding: EdgeInsets.zero,
-                    leading: const Icon(Icons.person),
                     title: PlayerName(
                       api: _api,
                       discordId: p.discordId,
@@ -827,8 +826,13 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
                       style: TextStyle(color: Colors.grey)),
                 ...tt.witnesses.map((w) => ListTile(
                       contentPadding: EdgeInsets.zero,
-                      leading: const Icon(Icons.visibility),
-                      title: Text(w.handleName),
+                      // A real witness gets their mini card; Viewer
+                      // is a stand-in with no account, so plain text.
+                      title: PlayerName(
+                        api: _api,
+                        discordId: w.isViewer ? '' : w.discordId,
+                        displayName: w.handleName,
+                      ),
                       subtitle: w.isViewer
                           ? const Text(
                               'Stand-in witness — no co-submit needed')
@@ -1097,7 +1101,11 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
                 const SizedBox(height: 8),
                 ...pending.map((r) => Card(
                       child: ListTile(
-                        title: Text(r.handleName),
+                        title: PlayerName(
+                          api: _api,
+                          discordId: r.playerDiscordId,
+                          displayName: r.handleName,
+                        ),
                         trailing: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [

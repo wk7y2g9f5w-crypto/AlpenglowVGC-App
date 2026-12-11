@@ -6,6 +6,11 @@ import 'common.dart';
 /// team's shared card) with its per-hole scores.
 class ScorecardGridCard {
   final String title;
+
+  /// Header in place of the plain [title] text — a real player's
+  /// mini trading card + name. Team columns leave this null and keep
+  /// the plain team name.
+  final Widget? titleWidget;
   final List<int?> scores;
 
   /// View-only column (e.g. a submitted card and the viewer isn't crew).
@@ -22,6 +27,7 @@ class ScorecardGridCard {
 
   const ScorecardGridCard({
     required this.title,
+    this.titleWidget,
     required this.scores,
     this.locked = false,
     this.submitted = false,
@@ -270,7 +276,8 @@ class _ScorecardGridState extends State<ScorecardGrid> {
                         const Icon(Icons.check_circle,
                             size: 12, color: Colors.green),
                       Flexible(
-                        child: Text(
+                        child: widget.cards[c].titleWidget ??
+                            Text(
                           widget.cards[c].title,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,

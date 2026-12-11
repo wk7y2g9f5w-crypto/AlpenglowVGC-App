@@ -1040,12 +1040,16 @@ class PortraitsApiTestCase(ApiTestCase):
         self.assertNotIn("SLIM DIMPLED", prompt3)
         self.assertNotIn("slim dimpled ball", prompt3)
 
-    def test_prompt_full_art_for_tier_2_plus(self):
-        # Full art (Cayden, 2026-12-10 14:41 MST): Tier 2+ is a
+    def test_prompt_full_art_for_tier_3_plus(self):
+        # Full art (Cayden, 2026-12-11): only Tier 3+ is a
         # full-body image on a course scene (one of mountain
         # ranges / forest trees / flat horizons, picked at random
         # per generation); Tier 4 adds full textures throughout.
-        # Tier 0/1 stay the head-and-shoulders shot.
+        # Tier 0/1/2 stay the head-and-shoulders shot (T2 = T1
+        # glossy + white dimpled border in the app, no full art).
+        # The foil
+        # championship bonus still overrides with its full-body
+        # scene at any foil tier (covered in bot tests).
         features = {
             "hair": "curly", "hair_colour": "ginger",
             "eyes": "wide", "eye_colour": "green",
@@ -1058,10 +1062,12 @@ class PortraitsApiTestCase(ApiTestCase):
         self.assertIn("head-and-shoulders shot", headshot)
         self.assertNotIn("FULL-BODY", headshot)
         self.assertNotIn("Course scene", headshot)
-        tier1 = cards.portrait_prompt(features, False, foil_tier=1)
-        self.assertIn("head-and-shoulders shot", tier1)
-        self.assertNotIn("FULL-BODY", tier1)
-        for tier in (2, 3):
+        for tier in (1, 2):
+            prompt = cards.portrait_prompt(features, False,
+                                           foil_tier=tier)
+            self.assertIn("head-and-shoulders shot", prompt)
+            self.assertNotIn("FULL-BODY", prompt)
+        for tier in (3,):
             prompt = cards.portrait_prompt(features, False,
                                            foil_tier=tier)
             self.assertIn("FULL-BODY shot", prompt)

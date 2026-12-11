@@ -1156,7 +1156,7 @@ class CardsApiTestCase(ApiTestCase):
         orig = main._schedule_portrait_generation
 
         def fake_schedule(discord_id, *, force=False, bonus=False,
-                          championship_scene=None):
+                          championship_scene=None, captured_state=None):
             self.scheduled.append(
                 (str(discord_id), force, bonus, championship_scene))
             return True
@@ -1434,9 +1434,12 @@ class CardsApiTestCase(ApiTestCase):
         # portrait itself is the new bonus image.
         self.assertEqual(len(run(db.list_portrait_generations(
             self.db_path, GUILD, "123"))), 4)
-        portrait = run(db.get_generated_portrait(
+        # Base preserved; the bonus is that state's special and is
+        # what the live portrait route serves (Cayden, 2026-12-11).
+        self.assertEqual(run(db.get_generated_portrait(
+            self.db_path, GUILD, "123"))["image"], b"old-bytes")
+        portrait = run(db.get_live_card_portrait(
             self.db_path, GUILD, "123"))
-        self.assertEqual(portrait["status"], "ready")
         self.assertEqual(portrait["image"], b"bonus-portrait-bytes")
 
     def test_repull_foil_bonus_failure_counts_no_strike(self):
@@ -1458,11 +1461,10 @@ class CardsApiTestCase(ApiTestCase):
             main.GUILD_ID, "123", bonus=True,
             championship_scene="Augusta National"))
         self.assertEqual(outcome, "failed")
-        portrait = run(db.get_generated_portrait(
-            self.db_path, GUILD, "123"))
-        self.assertEqual(portrait["status"], "failed")
-        self.assertEqual(portrait["attempts"], 0)
-        self.assertFalse(portrait["needs_new_photo"])
+        # The failure lands on the special row only; no base row /
+        # strike is created (Cayden, 2026-12-11).
+        self.assertIsNone(run(db.get_generated_portrait(
+            self.db_path, GUILD, "123")))
 
     def test_repull_foil_bonus_skipped_for_placed_portrait(self):
         # Placed portraits never generate — a placed player skips
@@ -1520,8 +1522,8 @@ class CardsApiTestCase(ApiTestCase):
 
     # -- pack tiers (Cayden, 2026-12-10 23:01 / 23:04 MST) --------
     # The re-pull opens a pack; higher pack tiers have better foil
-    # odds (Bunker 1x, Rough 1.5x, Fairway 2.25x, Green 3.375x,
-    # Ace 5.0625x). A free re-pull is always Bunker (any free pack
+    # odds (Bunker 1x, Rough 1.5x, Fairway 2.25x, Green 6.75x,
+    # Ace 20.25x, no guarantee). A free re-pull is always Bunker (any free pack
     # is a Bunker pack — no picker); a paid re-pull uses the picked
     # tier, but only once Cayden has priced it — a 0-cost tier is
     # Bunker regardless of what the client asks for.
@@ -1536,7 +1538,7 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual([t["name"] for t in tiers],
                          ["Bunker", "Rough", "Fairway", "Green", "Ace"])
         self.assertEqual([t["odds_multiplier"] for t in tiers],
-                         [1.0, 1.5, 2.25, 3.375, 5.0625])
+                         [1.0, 1.5, 2.25, 6.75, 20.25])
         self.assertTrue(all(t["cost_credits"] == 0 for t in tiers))
         self.assertTrue(all(isinstance(t["colour"], int)
                             for t in tiers))
@@ -1567,7 +1569,7 @@ class CardsApiTestCase(ApiTestCase):
     def test_repull_cayden_free_ace_is_real_and_consumes_grant(self):
         # Cayden-only exception (2026-12-11): authenticated by his
         # Discord ID server-side, a free grant can open Ace for real
-        # at 5.0625x. It still refreshes stats, snapshots history,
+        # at 20.25x. It still refreshes stats, snapshots history,
         # consumes the grant, and records the 0-credit ledger row.
         self._seed_profile(uid=self.CAYDEN)
         self._fake_stats(RANKS_PAYLOAD)
@@ -1584,7 +1586,7 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(body["pack_tier"], "ace")
         self.assertEqual(body["card"]["stats"]["strokes_gained"], 5.5)
         self.assertEqual(
-            mock_roll.call_args.kwargs.get("pack_multiplier"), 5.0625)
+            mock_roll.call_args.kwargs.get("pack_multiplier"), 20.25)
         self.assertEqual(body["card"]["free_repulls_available"], 0)
         versions = run(db.list_card_versions(
             self.db_path, GUILD, self.CAYDEN))
@@ -1607,7 +1609,7 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(r.json()["cost_charged"], 0)
         self.assertEqual(r.json()["pack_tier"], "green")
         self.assertEqual(
-            mock_roll.call_args.kwargs.get("pack_multiplier"), 3.375)
+            mock_roll.call_args.kwargs.get("pack_multiplier"), 6.75)
 
     def test_repull_non_cayden_zero_cost_ace_still_bunker(self):
         self._seed_profile()
@@ -1624,7 +1626,7 @@ class CardsApiTestCase(ApiTestCase):
 
     def test_repull_paid_priced_ace_rolls_at_ace_odds_and_charges(self):
         # Paid re-pull, Ace priced at 500: the picker tier is
-        # honoured — the roll uses the 5.0625x multiplier and the
+        # honoured — the roll uses the 20.25x multiplier and the
         # charge is the re-pull price (0) + the tier price (500).
         self._seed_profile()
         self._fake_stats(RANKS_PAYLOAD)
@@ -1640,7 +1642,7 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(body["cost_charged"], 500)
         self.assertEqual(body["pack_tier"], "ace")
         self.assertEqual(
-            mock_roll.call_args.kwargs.get("pack_multiplier"), 5.0625)
+            mock_roll.call_args.kwargs.get("pack_multiplier"), 20.25)
         self.assertEqual(
             run(db.get_wallet_balance(self.db_path, "123")), 500)
 

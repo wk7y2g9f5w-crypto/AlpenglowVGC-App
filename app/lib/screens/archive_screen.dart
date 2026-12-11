@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
+import '../widgets/player_name.dart';
 import 'archived_tee_time_detail_screen.dart';
 
 /// Admin-only Archive: completed tee times, separated into Solo and Group.
@@ -91,11 +92,30 @@ class _ArchiveScreenState extends State<ArchiveScreen>
     }
   }
 
+  /// The archived round's players: each real player with their mini
+  /// card, anyone without an id as plain text.
+  Widget _playerNames(List<dynamic> players) {
+    if (players.isEmpty) return const Text('Players: —');
+    return Wrap(
+      spacing: 10,
+      runSpacing: 2,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        const Text('Players:'),
+        for (final p in players.whereType<Map<String, dynamic>>())
+          PlayerName(
+            api: _api,
+            discordId: (p['discord_id'] ?? p['player_discord_id'] ?? '').toString(),
+            displayName:
+                (p['golfplus_handle'] ?? p['display_name'] ?? '?').toString(),
+            cardWidth: 18,
+          ),
+      ],
+    );
+  }
+
   Widget _buildTournamentCard(Map<String, dynamic> e) {
     final players = (e['players'] as List?) ?? [];
-    final names = players
-        .map((p) => (p['golfplus_handle'] ?? p['display_name'] ?? '?').toString())
-        .join(', ');
     return Card(
       margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       child: ListTile(
@@ -106,14 +126,13 @@ class _ArchiveScreenState extends State<ArchiveScreen>
           children: [
             Text(e['tournament_name']?.toString() ?? '',
                 style: const TextStyle(fontWeight: FontWeight.bold)),
-            Text('Players: $names'),
+            _playerNames(players),
             Text('Started: ${_fmtDate(e['started_at']?.toString())}',
                 style: const TextStyle(fontSize: 12, color: Colors.grey)),
             Text('Archived: ${_fmtDate(e['archived_at']?.toString())}',
                 style: const TextStyle(fontSize: 12, color: Colors.grey)),
           ],
         ),
-        isThreeLine: true,
         trailing: const Icon(Icons.chevron_right),
         onTap: () => _openTournamentDetail(e),
       ),
@@ -152,9 +171,6 @@ class _ArchiveScreenState extends State<ArchiveScreen>
 
   Widget _buildCasualCard(Map<String, dynamic> e) {
     final players = (e['players'] as List?) ?? [];
-    final names = players
-        .map((p) => (p['golfplus_handle'] ?? p['display_name'] ?? '?').toString())
-        .join(', ');
     final completed = e['completed_at'] != null;
     return Card(
       margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -169,7 +185,7 @@ class _ArchiveScreenState extends State<ArchiveScreen>
           children: [
             Text(e['course']?.toString() ?? '',
                 style: const TextStyle(fontWeight: FontWeight.bold)),
-            Text('Players: $names'),
+            _playerNames(players),
             Text('Archived: ${_fmtDate(e['archived_at']?.toString())}',
                 style: const TextStyle(fontSize: 12, color: Colors.grey)),
             if (completed)
@@ -177,7 +193,6 @@ class _ArchiveScreenState extends State<ArchiveScreen>
                   style: const TextStyle(fontSize: 12, color: Colors.green)),
           ],
         ),
-        isThreeLine: true,
         trailing: completed
             ? const Chip(
                 label: Text('Done', style: TextStyle(fontSize: 10)),

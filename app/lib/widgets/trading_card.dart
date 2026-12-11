@@ -12,8 +12,10 @@ import '../models/models.dart';
 /// is the cache-buster (the card's `updated_at`). Injected so the
 /// widget stays testable without a network and so both card screens
 /// (own + public profile) supply the same fetch.
-typedef PortraitFetcher = Future<Uint8List?> Function(String avatarUrl,
-    {String? version});
+typedef PortraitFetcher = Future<Uint8List?> Function(
+  String avatarUrl, {
+  String? version,
+});
 
 /// GGA trading card, top of the Profile tab.
 ///
@@ -43,11 +45,24 @@ class TradingCardWidget extends StatefulWidget {
   /// portraits, exactly as before this feature existed.
   final PortraitFetcher? portraitFetcher;
 
-  const TradingCardWidget(
-      {super.key,
-      required this.card,
-      this.statsHidden = false,
-      this.portraitFetcher});
+  /// False for the tap-a-mini-card overlay: the card alone, with no
+  /// buttons or hint text under it. Drag-to-spin and tap-to-flip
+  /// still work exactly as on a profile.
+  final bool showControls;
+
+  /// Whether the card slow auto-spins when idle. The overlay starts
+  /// still, front facing the viewer, so the first thing seen is the
+  /// same front the mini showed.
+  final bool autoSpin;
+
+  const TradingCardWidget({
+    super.key,
+    required this.card,
+    this.statsHidden = false,
+    this.portraitFetcher,
+    this.showControls = true,
+    this.autoSpin = true,
+  });
 
   @override
   State<TradingCardWidget> createState() => _TradingCardWidgetState();
@@ -64,7 +79,7 @@ class _TradingCardWidgetState extends State<TradingCardWidget> {
   double _velocity = 0;
 
   bool _dragging = false;
-  bool _autoSpin = true;
+  late bool _autoSpin = widget.autoSpin;
 
   /// Auto-spin stays paused until this time (set on every interaction).
   DateTime _resumeAutoSpinAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -136,11 +151,10 @@ class _TradingCardWidgetState extends State<TradingCardWidget> {
             // taller (2:3) so the back's stat rows fit without shrinking.
             final height = width * 1.5;
             // Foil shimmer position (Cayden, 2026-12-10): 0..1
-            // across one full spin — the holographic layer's
+            // across one full spin — the foil layer's
             // gradient rotates with it, so the sheen sweeps the
             // card as it turns.
-            final shimmer =
-                (_angle % (2 * math.pi)) / (2 * math.pi);
+            final shimmer = (_angle % (2 * math.pi)) / (2 * math.pi);
             return SizedBox(
               width: width,
               height: height,
@@ -202,42 +216,44 @@ class _TradingCardWidgetState extends State<TradingCardWidget> {
             );
           },
         ),
-        const SizedBox(height: 6),
-        Wrap(
-          alignment: WrapAlignment.center,
-          children: [
-            TextButton.icon(
-              onPressed: _flip,
-              icon: const Icon(Icons.flip, size: 18),
-              label: Text(_showingFront ? 'Show back' : 'Show front'),
-            ),
-            TextButton.icon(
-              onPressed: () => setState(() => _autoSpin = !_autoSpin),
-              icon: Icon(
-                _autoSpin
-                    ? Icons.pause_circle_outline
-                    : Icons.play_circle_outline,
-                size: 18,
+        if (widget.showControls) ...[
+          const SizedBox(height: 6),
+          Wrap(
+            alignment: WrapAlignment.center,
+            children: [
+              TextButton.icon(
+                onPressed: _flip,
+                icon: const Icon(Icons.flip, size: 18),
+                label: Text(_showingFront ? 'Show back' : 'Show front'),
               ),
-              label: Text(_autoSpin ? 'Stop spin' : 'Auto-spin'),
-            ),
-          ],
-        ),
-        const Text(
-          'Drag to spin • Tap card to flip',
-          style: TextStyle(color: Colors.grey, fontSize: 12),
-        ),
-        // The portrait is still being generated server-side: the card
-        // keeps showing the stash avatar / placeholder meanwhile —
-        // no spinner over the art, just this quiet note.
-        if (widget.card.portraitPending)
-          const Padding(
-            padding: EdgeInsets.only(top: 2),
-            child: Text(
-              'Portrait generating…',
-              style: TextStyle(color: Colors.grey, fontSize: 12),
-            ),
+              TextButton.icon(
+                onPressed: () => setState(() => _autoSpin = !_autoSpin),
+                icon: Icon(
+                  _autoSpin
+                      ? Icons.pause_circle_outline
+                      : Icons.play_circle_outline,
+                  size: 18,
+                ),
+                label: Text(_autoSpin ? 'Stop spin' : 'Auto-spin'),
+              ),
+            ],
           ),
+          const Text(
+            'Drag to spin • Tap card to flip',
+            style: TextStyle(color: Colors.grey, fontSize: 12),
+          ),
+          // The portrait is still being generated server-side: the card
+          // keeps showing the stash avatar / placeholder meanwhile —
+          // no spinner over the art, just this quiet note.
+          if (widget.card.portraitPending)
+            const Padding(
+              padding: EdgeInsets.only(top: 2),
+              child: Text(
+                'Portrait generating…',
+                style: TextStyle(color: Colors.grey, fontSize: 12),
+              ),
+            ),
+        ],
       ],
     );
   }
@@ -312,11 +328,53 @@ class _FaceTransform extends StatelessWidget {
   }
 }
 
-/// Foil gradients (Cayden, 2026-12-10 14:41 MST — tiers):
-/// Tier 1/2 use the basic holo rainbow; Tier 3 a vivid rainbow;
-/// Tier 4 a premium gold (with a dimpled overlay, see
-/// [_FoilDimples]) and a silver nameplate/shimmer. Each is a closed
-/// loop, so the border gradient wraps seamlessly.
+/// Foil gradients (Cayden, 2026-12-10 14:41 MST — tiers;
+/// restyled 2026-12-11): the basic foil is just a glossy shine —
+/// neutral greys and white, no rainbow at all, because the clean
+/// rainbow was too good looking to be the basic. That clean
+/// rainbow moved up to Tier 3 (full art, saturated a touch
+/// stronger than the old basic pastel); Tier 4 keeps its premium
+/// gold border (dimpled, see [_FoilDimples]) and a
+/// purple-and-gold foil (Cayden, 2026-12-11 — no silver). Each border is a
+/// closed loop, so the gradient wraps seamlessly.
+///
+/// Tier 1 glossy edge: pure neutral greys (red = green = blue in
+/// every stop), light enough to read as a clear-coated edge on
+/// the dark card without looking like metal foil.
+const List<Color> _foilGlossyBorder = [
+  Color(0xFF8A8A8A),
+  Color(0xFFF2F2F2),
+  Color(0xFFB8B8B8),
+  Color(0xFFE6E6E6),
+  Color(0xFF8A8A8A),
+];
+
+/// Tier 1 glossy nameplate: the plain light plate with a white
+/// sheen band through it. Neutral greys only, so the black name
+/// stays readable and nothing tints it.
+const List<Color> _foilGlossyNameplate = [
+  Color(0xFFD9D9D9),
+  Color(0xFFFFFFFF),
+  Color(0xFFCFCFCF),
+  Color(0xFFF2F2F2),
+  Color(0xFFD9D9D9),
+];
+
+/// Tier 2 golf-ball border (Cayden, 2026-12-11): the SAME
+/// glossy foil as Tier 1, plus a white dimpled ring like a golf
+/// ball. Off-white neutral greys (never metallic or gold), light
+/// enough to read white against the dark card and at Vault
+/// preview size, without a hard bright frame.
+const List<Color> _foilGolfBallBorder = [
+  Color(0xFFD9D9D9),
+  Color(0xFFFFFFFF),
+  Color(0xFFE4E4E4),
+  Color(0xFFF8F8F8),
+  Color(0xFFD9D9D9),
+];
+
+/// The clean rainbow Cayden liked as the old basic foil, now
+/// Tier 3's border (2026-12-11).
 const List<Color> _foilRainbow = [
   Color(0xFFEF4444),
   Color(0xFFF59E0B),
@@ -326,14 +384,14 @@ const List<Color> _foilRainbow = [
   Color(0xFFEF4444),
 ];
 
-const List<Color> _foilRainbowVivid = [
-  Color(0xFFDC2626),
-  Color(0xFFF97316),
-  Color(0xFFEAB308),
-  Color(0xFF16A34A),
-  Color(0xFF2563EB),
-  Color(0xFF9333EA),
-  Color(0xFFDC2626),
+/// Tier 3 nameplate: the same spectrum in pastel, so the black
+/// name stays readable on it.
+const List<Color> _foilRainbowNameplate = [
+  Color(0xFFFFB3D9),
+  Color(0xFFFFE08A),
+  Color(0xFFA8E6A3),
+  Color(0xFFA8C8FF),
+  Color(0xFFD9B3FF),
 ];
 
 const List<Color> _foilGold = [
@@ -344,61 +402,111 @@ const List<Color> _foilGold = [
   Color(0xFFB8860B),
 ];
 
-const List<Color> _foilSilver = [
-  Color(0xFFE5E7EB),
-  Color(0xFFFFFFFF),
-  Color(0xFFD1D5DB),
-  Color(0xFFF9FAFB),
-  Color(0xFFE5E7EB),
+/// Tier 4 nameplate: purple into gold and back, light enough
+/// at every stop that the black name stays readable.
+const List<Color> _foilPurpleGoldNameplate = [
+  Color(0xFFC084FC),
+  Color(0xFFE9D5FF),
+  Color(0xFFFFF3A3),
+  Color(0xFFFFD700),
+  Color(0xFFC084FC),
 ];
 
-/// Shimmer bands per tier — the translucent band that sweeps across
-/// the card as it spins. Tier 1/2: pastel holo; Tier 3: vivid
-/// full-spectrum rainbow; Tier 4: silver/white hues.
-const List<Color> _foilShimmerHolo = [
+/// Shine bands per tier — the translucent layer that sweeps
+/// across the card as it spins.
+///
+/// Tier 1 is one narrow white specular sweep and nothing else:
+/// clear everywhere except a soft band through the middle
+/// (8% white shoulders, a 25% white peak), like light catching
+/// a glossy clear coat. No hue anywhere in it.
+const List<Color> _foilShineGlossy = [
   Color(0x00FFFFFF),
-  Color(0x40FF6B9D),
-  Color(0x40FDE68A),
-  Color(0x407DD3FC),
-  Color(0x40C084FC),
+  Color(0x00FFFFFF),
+  Color(0x14FFFFFF),
+  Color(0x40FFFFFF),
+  Color(0x14FFFFFF),
+  Color(0x00FFFFFF),
   Color(0x00FFFFFF),
 ];
 
+const List<double> _foilShineGlossyStops = [
+  0.0,
+  0.34,
+  0.44,
+  0.50,
+  0.56,
+  0.66,
+  1.0,
+];
+
+/// Tier 3: the clean rainbow across the whole face. The old
+/// basic shimmer was pastel at 25%; Tier 3 uses the border's
+/// saturated hues at 30%, so the rainbow is unmistakable without
+/// washing the text under it out.
 const List<Color> _foilShimmerRainbow = [
   Color(0x00FFFFFF),
-  Color(0x66EF4444),
-  Color(0x66F59E0B),
-  Color(0x6622C55E),
-  Color(0x663B82F6),
-  Color(0x66A855F7),
+  Color(0x4DEF4444),
+  Color(0x4DF59E0B),
+  Color(0x4D22C55E),
+  Color(0x4D3B82F6),
+  Color(0x4DA855F7),
   Color(0x00FFFFFF),
 ];
 
-const List<Color> _foilShimmerSilver = [
+/// Tier 4 purple-and-gold foil (Cayden, 2026-12-11, supersedes
+/// silver): one wide sweep — deep purple shoulders (22% of
+/// 0x9333EA), brighter purple (30% of 0xA855F7) and a gold
+/// peak (35% of 0xFFD700) through the middle. No silver and no
+/// separate tint overlay; the band is the foil, and it is
+/// pinned so the text outside it stays clean.
+const List<Color> _foilShinePurpleGold = [
   Color(0x00FFFFFF),
-  Color(0x59FFFFFF),
-  Color(0x59E5E7EB),
-  Color(0x59F9FAFB),
-  Color(0x59D1D5DB),
+  Color(0x00FFFFFF),
+  Color(0x389333EA),
+  Color(0x4DA855F7),
+  Color(0x59FFD700),
+  Color(0x4DA855F7),
+  Color(0x389333EA),
+  Color(0x00FFFFFF),
   Color(0x00FFFFFF),
 ];
 
-/// Holographic shimmer layer for foil cards (Cayden, 2026-12-10):
+const List<double> _foilShinePurpleGoldStops = [
+  0.0,
+  0.24,
+  0.36,
+  0.44,
+  0.50,
+  0.56,
+  0.64,
+  0.76,
+  1.0,
+];
+
+/// Shine/shimmer layer for foil cards (Cayden, 2026-12-10):
 /// a translucent band whose gradient rotates with [position]
 /// (0..1 across one full spin), so the sheen sweeps across the
 /// card as it turns. Purely visual — it sits over the face at low
 /// opacity and never changes stats or serial. [colors] is the
-/// tier's band (see the `_foilShimmer*` lists above).
+/// tier's band (see the `_foilShine*` / `_foilShimmer*` lists
+/// above); [stops] pins a narrow specular band when the tier
+/// has one, otherwise the colours spread evenly.
 class _FoilShimmer extends StatelessWidget {
   final double position;
   final List<Color> colors;
+  final List<double>? stops;
 
-  const _FoilShimmer({super.key, required this.position, required this.colors});
+  const _FoilShimmer({
+    super.key,
+    required this.position,
+    required this.colors,
+    this.stops,
+  });
 
   @override
   Widget build(BuildContext context) {
-    final stops = List<double>.generate(
-        colors.length, (i) => i / (colors.length - 1));
+    final stops = this.stops ??
+        List<double>.generate(colors.length, (i) => i / (colors.length - 1));
     return Container(
       decoration: BoxDecoration(
         gradient: LinearGradient(
@@ -413,39 +521,73 @@ class _FoilShimmer extends StatelessWidget {
   }
 }
 
-/// Dimple pattern for the Tier 4 gold border (Cayden, 2026-12-10
-/// 14:41 MST): small darker-gold dots in a staggered grid, drawn
-/// over the whole card area — the inner face covers the centre, so
-/// only the border ring shows them, like dimples on a golf ball.
+/// Dimple texture for a dimpled border ring: Tier 2's white
+/// golf-ball border (Cayden, 2026-12-11) and Tier 4's gold one
+/// (2026-12-10 14:41 MST). Small shaded dots centred in the
+/// ring all the way round, each with a tiny offset highlight so
+/// it reads as a dimple, not a polka dot. (Tier 4's original
+/// full-card grid sat inside the border's padding, where the
+/// face covered it entirely — the dimples never showed.)
 class _FoilDimples extends StatelessWidget {
-  const _FoilDimples({super.key});
+  final Color dimpleColor;
+  final Color highlightColor;
+  final double borderWidth;
+  const _FoilDimples({
+    super.key,
+    required this.dimpleColor,
+    required this.highlightColor,
+    required this.borderWidth,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return const CustomPaint(painter: _FoilDimplesPainter());
+    return CustomPaint(
+      painter: _FoilDimplesPainter(dimpleColor, highlightColor, borderWidth),
+    );
   }
 }
 
 class _FoilDimplesPainter extends CustomPainter {
-  const _FoilDimplesPainter();
+  final Color dimpleColor;
+  final Color highlightColor;
+  final double borderWidth;
+  const _FoilDimplesPainter(
+    this.dimpleColor,
+    this.highlightColor,
+    this.borderWidth,
+  );
 
   @override
   void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = const Color(0xFF8B6914).withAlpha(110);
-    const spacing = 8.0;
-    const radius = 1.8;
-    var row = 0;
-    for (var y = spacing / 2; y < size.height; y += spacing, row++) {
-      final offsetX = row.isEven ? spacing / 2 : spacing;
-      for (var x = offsetX; x < size.width; x += spacing) {
-        canvas.drawCircle(Offset(x, y), radius, paint);
-      }
+    final shade = Paint()..color = dimpleColor;
+    final light = Paint()..color = highlightColor;
+    final inset = borderWidth / 2;
+    const spacing = 9.0;
+    final radius = borderWidth * 0.30;
+    void dimple(Offset c) {
+      canvas.drawCircle(c, radius, shade);
+      canvas.drawCircle(
+        c + Offset(-radius * 0.35, -radius * 0.35),
+        radius * 0.45,
+        light,
+      );
+    }
+
+    for (var x = 12.0; x < size.width - 8; x += spacing) {
+      dimple(Offset(x, inset));
+      dimple(Offset(x, size.height - inset));
+    }
+    for (var y = 12.0; y < size.height - 8; y += spacing) {
+      dimple(Offset(inset, y));
+      dimple(Offset(size.width - inset, y));
     }
   }
 
   @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+  bool shouldRepaint(covariant _FoilDimplesPainter old) =>
+      old.dimpleColor != dimpleColor ||
+      old.highlightColor != highlightColor ||
+      old.borderWidth != borderWidth;
 }
 
 /// Rarity badge colours, one per tier (gold for Rare, as in the mock).
@@ -509,8 +651,7 @@ String _fmtMonthDay(String? raw) {
 String _shortCourse(String? course) {
   final c = (course ?? '').trim();
   if (c.isEmpty) return '';
-  final stripped =
-      c.replaceFirst(RegExp(r'^the\s+', caseSensitive: false), '');
+  final stripped = c.replaceFirst(RegExp(r'^the\s+', caseSensitive: false), '');
   return stripped.toUpperCase();
 }
 
@@ -532,7 +673,7 @@ class _CardFace extends StatelessWidget {
   /// only the front face uses it.
   final PortraitFetcher? portraitFetcher;
 
-  /// Holographic shimmer position, 0..1 across one full spin
+  /// Foil shine position, 0..1 across one full spin
   /// (Cayden, 2026-12-10 — foil): drives the shimmer layer's
   /// gradient rotation so the sheen moves as the card spins.
   /// Only used when [TradingCard.foilTier] is 1 or higher.
@@ -554,61 +695,75 @@ class _CardFace extends StatelessWidget {
 
   double _d(double v) => v * _s;
 
-  /// Foil tier helpers (Cayden, 2026-12-10 14:41 MST): 0 = no
-  /// foil, 1 = basic holo, 2 = Full art holo, 3 = rainbow foil,
-  /// 4 = gold dimpled border + silver-hue foil.
+  /// Foil tier helpers (Cayden, 2026-12-10 14:41 MST; restyled
+  /// 2026-12-11): 0 = no foil, 1 = glossy shine only, 2 = the
+  /// same glossy foil plus a white golf-ball border, 3 =
+  /// full-art rainbow foil, 4 = full art with a gold dimpled
+  /// border and purple-and-gold foil. Full
+  /// art starts at Tier 3 — Tiers 1 and 2 keep the normal
+  /// portrait-box layout.
   bool get _isFoil => card.foilTier >= 1;
-  bool get _isFullArt => card.foilTier >= 2;
+  bool get _isFullArt => card.foilTier >= 3;
 
-  /// Border thickness: Tier 4's gold border is thicker so the
-  /// dimples read; every other foil tier uses the 2px edge.
-  double get _foilBorderWidth => card.foilTier == 4 ? 4 : 2;
+  /// Border thickness: the dimpled rings are thicker so the
+  /// dimples read (Tier 2 white golf ball 6px, Tier 4 gold
+  /// 5px); the plain glossy/rainbow edges stay 2px.
+  double get _foilBorderWidth => switch (card.foilTier) {
+        2 => 6,
+        4 => 5,
+        _ => 2,
+      };
 
   List<Color> get _foilBorderColors {
     switch (card.foilTier) {
       case 4:
         return _foilGold;
       case 3:
-        return _foilRainbowVivid;
-      default:
         return _foilRainbow;
+      case 2:
+        return _foilGolfBallBorder;
+      default:
+        return _foilGlossyBorder;
     }
   }
 
   List<Color> get _foilShimmerColors {
     switch (card.foilTier) {
       case 4:
-        return _foilShimmerSilver;
+        return _foilShinePurpleGold;
       case 3:
         return _foilShimmerRainbow;
       default:
-        return _foilShimmerHolo;
+        return _foilShineGlossy;
     }
   }
 
-  /// Nameplate gradient per tier: pastel rainbow (T1/T2), vivid
-  /// pastel rainbow (T3), silver (T4). The black name stays
-  /// readable on all three.
+  /// Gradient stops for the shine: the glossy and purple-gold
+  /// sweeps are narrow bands pinned through the middle; the
+  /// Tier 3 rainbow spreads evenly across the whole face.
+  List<double>? get _foilShimmerStops {
+    switch (card.foilTier) {
+      case 4:
+        return _foilShinePurpleGoldStops;
+      case 3:
+        return null;
+      default:
+        return _foilShineGlossyStops;
+    }
+  }
+
+  /// Nameplate gradient per tier: neutral glossy (T1/T2 — Tier 2's
+  /// foil is Tier 1's exactly), pastel
+  /// rainbow (T3), purple-gold (T4). The black name stays readable
+  /// on all of them.
   List<Color> get _foilNameplateColors {
     switch (card.foilTier) {
       case 4:
-        return _foilSilver;
+        return _foilPurpleGoldNameplate;
       case 3:
-        return const [
-          Color(0xFFFFB3D9),
-          Color(0xFFFFE08A),
-          Color(0xFFA8E6A3),
-          Color(0xFFA8C8FF),
-          Color(0xFFD9B3FF),
-        ];
+        return _foilRainbowNameplate;
       default:
-        return const [
-          Color(0xFFFFD6E8),
-          Color(0xFFFFF3C4),
-          Color(0xFFD6F5D6),
-          Color(0xFFD6E9FF),
-          Color(0xFFE9D6FF),
-        ];
+        return _foilGlossyNameplate;
     }
   }
 
@@ -641,7 +796,7 @@ class _CardFace extends StatelessWidget {
       child: ClipRRect(
         borderRadius: BorderRadius.circular(innerRadius),
         child: _isFullArt && front
-            // Full art (Tier 2+, Cayden 2026-12-10 14:41 MST):
+            // Full art (Tier 3+, Cayden 2026-12-11):
             // the portrait — a full-body image on a course scene
             // — fills the whole front face, with a readability
             // scrim and the text overlaid on top.
@@ -656,10 +811,10 @@ class _CardFace extends StatelessWidget {
       ),
     );
     if (!_isFoil) return face;
-    // Foil tiers (Cayden, 2026-12-10 14:41 MST): a gradient edge
-    // around the card (holo rainbow / vivid rainbow / gold with
-    // dimples), plus a shimmer layer over the face that moves as
-    // the card spins (see [_FoilShimmer]). Purely visual — it
+    // Foil tiers (Cayden, 2026-12-10 14:41 MST; restyled
+    // 2026-12-11): a gradient edge around the card (neutral
+    // glossy / clean rainbow / gold with dimples), plus a shine
+    // layer over the face that moves as the card spins (see [_FoilShimmer]). Purely visual — it
     // never changes stats or serial. The inner face drops its own
     // border/shadow; the gradient edge is the border.
     return Stack(
@@ -669,8 +824,7 @@ class _CardFace extends StatelessWidget {
           width: width,
           height: height,
           decoration: BoxDecoration(
-            borderRadius:
-                const BorderRadius.all(Radius.circular(16)),
+            borderRadius: const BorderRadius.all(Radius.circular(16)),
             gradient: LinearGradient(
               colors: _foilBorderColors,
               begin: Alignment.topLeft,
@@ -684,21 +838,33 @@ class _CardFace extends StatelessWidget {
               ),
             ],
           ),
-          padding: EdgeInsets.all(_foilBorderWidth),
-          // Tier 4: the dimple pattern sits behind the face, so
-          // only the gold border ring shows it.
-          child: card.foilTier == 4
-              ? Stack(
-                  children: [
-                    const Positioned.fill(
-                      child: _FoilDimples(
-                          key: Key('foil-dimples')),
-                    ),
-                    face,
-                  ],
-                )
-              : face,
         ),
+        // Dimpled rings (Tier 2 white golf ball, Tier 4 gold):
+        // the texture sits over the border gradient and UNDER
+        // the face, so only the ring shows it — both faces, and
+        // it spins with the card like everything else here.
+        if (card.foilTier == 2 || card.foilTier == 4)
+          Positioned.fill(
+            child: ClipRRect(
+              borderRadius: const BorderRadius.all(Radius.circular(16)),
+              child: card.foilTier == 2
+                  ? _FoilDimples(
+                      key: const Key('foil-golf-ball-border'),
+                      // Neutral grey shade (71% alpha) + white
+                      // highlight on the off-white ring.
+                      dimpleColor: const Color(0xFF9E9E9E).withAlpha(180),
+                      highlightColor: Colors.white.withAlpha(200),
+                      borderWidth: _foilBorderWidth,
+                    )
+                  : _FoilDimples(
+                      key: const Key('foil-dimples'),
+                      dimpleColor: const Color(0xFF8B6914).withAlpha(160),
+                      highlightColor: const Color(0xFFFFF3A3).withAlpha(180),
+                      borderWidth: _foilBorderWidth,
+                    ),
+            ),
+          ),
+        Padding(padding: EdgeInsets.all(_foilBorderWidth), child: face),
         Positioned.fill(
           child: IgnorePointer(
             child: ClipRRect(
@@ -707,6 +873,7 @@ class _CardFace extends StatelessWidget {
                 key: const Key('foil-shimmer'),
                 position: foilShimmer,
                 colors: _foilShimmerColors,
+                stops: _foilShimmerStops,
               ),
             ),
           ),
@@ -740,16 +907,20 @@ class _CardFace extends StatelessWidget {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(Icons.visibility_off_outlined,
-                      color: Colors.grey, size: 32),
+                  Icon(
+                    Icons.visibility_off_outlined,
+                    color: Colors.grey,
+                    size: 32,
+                  ),
                   SizedBox(height: 8),
                   Text(
                     'Stats hidden by this player',
                     textAlign: TextAlign.center,
                     style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 15,
-                        fontWeight: FontWeight.bold),
+                      color: Colors.white,
+                      fontSize: 15,
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
                   SizedBox(height: 4),
                   Text(
@@ -773,10 +944,7 @@ class _CardFace extends StatelessWidget {
       fit: BoxFit.scaleDown,
       alignment: Alignment.topCenter,
       child: UnconstrainedBox(
-        child: SizedBox(
-          width: contentWidth,
-          child: _buildBack(),
-        ),
+        child: SizedBox(width: contentWidth, child: _buildBack()),
       ),
     );
   }
@@ -815,15 +983,15 @@ class _CardFace extends StatelessWidget {
       key: _isFoil ? const Key('foil-nameplate') : null,
       width: double.infinity,
       padding: EdgeInsets.symmetric(vertical: _d(4)),
-      // Foil tiers (Cayden, 2026-12-10 14:41 MST): the nameplate
-      // is foil too — pastel rainbow (T1/T2), vivid rainbow (T3)
-      // or silver (T4) — so the black name stays readable.
+      // Foil tiers (Cayden, 2026-12-10 14:41 MST; restyled
+      // 2026-12-11): the nameplate is foil too — neutral glossy
+      // (T1/T2), pastel rainbow (T3) or
+      // purple-gold (T4) — so the black
+      // name stays readable.
       // Non-foil cards keep the plain light plate.
       decoration: _isFoil
           ? BoxDecoration(
-              gradient: LinearGradient(
-                colors: _foilNameplateColors,
-              ),
+              gradient: LinearGradient(colors: _foilNameplateColors),
             )
           : const BoxDecoration(color: Color(0xFFE8EAED)),
       child: Text(
@@ -843,8 +1011,7 @@ class _CardFace extends StatelessWidget {
 
   Widget _footerBox() {
     return Container(
-      padding: EdgeInsets.symmetric(
-          horizontal: _d(12), vertical: _d(5)),
+      padding: EdgeInsets.symmetric(horizontal: _d(12), vertical: _d(5)),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: Colors.white.withAlpha(70)),
@@ -860,11 +1027,13 @@ class _CardFace extends StatelessWidget {
           SizedBox(height: _d(4)),
           Row(
             children: [
+              Expanded(child: _footerCell('MINTED', _fmtDate(card.mintedAt))),
               Expanded(
-                  child: _footerCell('MINTED', _fmtDate(card.mintedAt))),
-              Expanded(
-                  child: _footerCell(
-                      'OWNER', card.golfplusUsername.toUpperCase())),
+                child: _footerCell(
+                  'OWNER',
+                  card.golfplusUsername.toUpperCase(),
+                ),
+              ),
             ],
           ),
         ],
@@ -914,8 +1083,7 @@ class _CardFace extends StatelessWidget {
   Widget _statBox(String value, String label) {
     return Expanded(
       child: Container(
-        padding: EdgeInsets.symmetric(
-            vertical: _d(5), horizontal: _d(4)),
+        padding: EdgeInsets.symmetric(vertical: _d(5), horizontal: _d(4)),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(10),
           border: Border.all(color: Colors.white.withAlpha(70)),
@@ -975,7 +1143,7 @@ class _CardFace extends StatelessWidget {
     );
   }
 
-  /// Full-art background (Tier 2+, Cayden 2026-12-10 14:41 MST):
+  /// Full-art background (Tier 3+, Cayden 2026-12-11):
   /// the portrait — a full-body image on a course scene — fills
   /// the whole front face, with the text overlaid on top.
   Widget _fullArtBackground() {
@@ -1074,17 +1242,13 @@ class _CardFace extends StatelessWidget {
       _finePrint(),
     ];
 
-    // Full art (Tier 2+): the avatar is the background (see
+    // Full art (Tier 3+): the avatar is the background (see
     // build), so the text hangs from the header with a Spacer
     // where the avatar box would be.
     if (_isFullArt) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _header(),
-          const Spacer(),
-          ...tail,
-        ],
+        children: [_header(), const Spacer(), ...tail],
       );
     }
 
@@ -1096,9 +1260,7 @@ class _CardFace extends StatelessWidget {
         // The avatar takes whatever height is left after the fixed
         // rows, so the face always fills the card exactly — no
         // height arithmetic to drift out of sync with the text.
-        Expanded(
-          child: _avatarArt(),
-        ),
+        Expanded(child: _avatarArt()),
         SizedBox(height: _d(10)),
         ...tail,
       ],
@@ -1323,19 +1485,24 @@ class GeneratedPortraitCache {
   static Uint8List? bytesFor(String key) => _bytes[key];
 
   static Future<Uint8List?> fetch(
-      String key, Future<Uint8List?> Function() load) {
+    String key,
+    Future<Uint8List?> Function() load,
+  ) {
     final cached = _bytes[key];
     if (cached != null) return Future.value(cached);
     final pending = _inFlight[key];
     if (pending != null) return pending;
-    final future = load().then((bytes) {
-      _inFlight.remove(key);
-      if (bytes != null && bytes.isNotEmpty) _bytes[key] = bytes;
-      return bytes;
-    }, onError: (Object e) {
-      _inFlight.remove(key);
-      throw e;
-    });
+    final future = load().then(
+      (bytes) {
+        _inFlight.remove(key);
+        if (bytes != null && bytes.isNotEmpty) _bytes[key] = bytes;
+        return bytes;
+      },
+      onError: (Object e) {
+        _inFlight.remove(key);
+        throw e;
+      },
+    );
     _inFlight[key] = future;
     return future;
   }
@@ -1439,9 +1606,7 @@ class _AvatarArtState extends State<_AvatarArt> {
     // setState): initState / didUpdateWidget already build after
     // this, and the fetch completion below calls setState.
     _loadedKey = key;
-    _bytes = key == null
-        ? null
-        : GeneratedPortraitCache.bytesFor(key);
+    _bytes = key == null ? null : GeneratedPortraitCache.bytesFor(key);
     final fetcher = widget.portraitFetcher;
     final url = widget.avatarUrl;
     if (key == null || fetcher == null || url == null) return;
@@ -1476,8 +1641,7 @@ class _AvatarArtState extends State<_AvatarArt> {
           alignment: Alignment.topCenter,
           width: double.infinity,
           height: double.infinity,
-          errorBuilder: (context, error, stackTrace) =>
-              _buildPlaceholder(),
+          errorBuilder: (context, error, stackTrace) => _buildPlaceholder(),
         ),
       );
     }
@@ -1495,8 +1659,7 @@ class _AvatarArtState extends State<_AvatarArt> {
           // The spin timer rebuilds every 16ms; don't flash the
           // placeholder on rebuilds while the bytes are in hand.
           gaplessPlayback: true,
-          errorBuilder: (context, error, stackTrace) =>
-              _buildPlaceholder(),
+          errorBuilder: (context, error, stackTrace) => _buildPlaceholder(),
         ),
       );
     }
@@ -1514,9 +1677,8 @@ class _AvatarArtState extends State<_AvatarArt> {
         final shoulderH = h * 0.30;
         final jersey = _traitColor(widget.traits.jerseyColour, _fallbackJersey);
         final cap = _traitColor(widget.traits.capColour, _fallbackCap);
-        final initialsColor = jersey.computeLuminance() > 0.6
-            ? Colors.black87
-            : Colors.white;
+        final initialsColor =
+            jersey.computeLuminance() > 0.6 ? Colors.black87 : Colors.white;
         return Container(
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(12),
@@ -1562,8 +1724,9 @@ class _AvatarArtState extends State<_AvatarArt> {
                       ? h * 0.08
                       : h * 0.30,
                   child: Transform.rotate(
-                    angle:
-                        widget.traits.pose == 'club over shoulder' ? -0.5 : 0.12,
+                    angle: widget.traits.pose == 'club over shoulder'
+                        ? -0.5
+                        : 0.12,
                     child: _ClubMark(height: h * 0.52),
                   ),
                 ),
@@ -1587,8 +1750,9 @@ class _AvatarArtState extends State<_AvatarArt> {
                 width: headD + 4,
                 height: headR * 0.92,
                 child: _CapMark(
-                    color: cap,
-                    backwards: widget.traits.capStyle == 'backwards'),
+                  color: cap,
+                  backwards: widget.traits.capStyle == 'backwards',
+                ),
               ),
             ],
           ),
@@ -1761,7 +1925,10 @@ class _ClubMark extends StatelessWidget {
           ),
         ),
         Container(
-            width: 3, height: height - 12, color: const Color(0xFF9CA3AF)),
+          width: 3,
+          height: height - 12,
+          color: const Color(0xFF9CA3AF),
+        ),
       ],
     );
   }
@@ -1792,8 +1959,9 @@ class _BallFacePainter extends CustomPainter {
 
     // Dimples: staggered grid clipped to the ball.
     canvas.save();
-    canvas
-        .clipPath(Path()..addOval(Rect.fromCircle(center: center, radius: r)));
+    canvas.clipPath(
+      Path()..addOval(Rect.fromCircle(center: center, radius: r)),
+    );
     final dimplePaint = Paint()..color = Colors.black.withAlpha(16);
     final step = r * 0.32;
     var row = 0;
@@ -1832,14 +2000,16 @@ class _BallFacePainter extends CustomPainter {
     // Eye highlights.
     final hiPaint = Paint()..color = Colors.white;
     canvas.drawCircle(
-        Offset(center.dx - eyeDX + eyeR * 0.3, eyeY - eyeR * 0.3),
-        eyeR * 0.3,
-        hiPaint);
+      Offset(center.dx - eyeDX + eyeR * 0.3, eyeY - eyeR * 0.3),
+      eyeR * 0.3,
+      hiPaint,
+    );
     if (expression.toLowerCase() != 'wink') {
       canvas.drawCircle(
-          Offset(center.dx + eyeDX + eyeR * 0.3, eyeY - eyeR * 0.3),
-          eyeR * 0.3,
-          hiPaint);
+        Offset(center.dx + eyeDX + eyeR * 0.3, eyeY - eyeR * 0.3),
+        eyeR * 0.3,
+        hiPaint,
+      );
     }
 
     final mouthY = center.dy + r * 0.32;
@@ -1858,8 +2028,9 @@ class _BallFacePainter extends CustomPainter {
       case 'grin':
         canvas.drawArc(
           Rect.fromCircle(
-              center: Offset(center.dx, mouthY - r * 0.08),
-              radius: r * 0.34),
+            center: Offset(center.dx, mouthY - r * 0.08),
+            radius: r * 0.34,
+          ),
           0.15 * math.pi,
           0.7 * math.pi,
           false,
@@ -1869,8 +2040,9 @@ class _BallFacePainter extends CustomPainter {
       default:
         canvas.drawArc(
           Rect.fromCircle(
-              center: Offset(center.dx, mouthY - r * 0.12),
-              radius: r * 0.3),
+            center: Offset(center.dx, mouthY - r * 0.12),
+            radius: r * 0.3,
+          ),
           0.2 * math.pi,
           0.6 * math.pi,
           false,
@@ -1899,16 +2071,13 @@ class _BallFacePainter extends CustomPainter {
           hair,
         );
       case 'goatee':
-        canvas.drawCircle(
-          Offset(center.dx, mouthY + r * 0.28),
-          r * 0.30,
-          hair,
-        );
+        canvas.drawCircle(Offset(center.dx, mouthY + r * 0.28), r * 0.30, hair);
         // Re-draw the mouth over the goatee so it stays visible.
         canvas.drawArc(
           Rect.fromCircle(
-              center: Offset(center.dx, mouthY - r * 0.12),
-              radius: r * 0.3),
+            center: Offset(center.dx, mouthY - r * 0.12),
+            radius: r * 0.3,
+          ),
           0.2 * math.pi,
           0.6 * math.pi,
           false,
@@ -1917,20 +2086,37 @@ class _BallFacePainter extends CustomPainter {
       case 'full beard':
         final beardPath = Path()
           ..moveTo(center.dx - r * 0.78, center.dy + r * 0.05)
-          ..quadraticBezierTo(center.dx - r * 0.9, center.dy + r * 0.85,
-              center.dx, center.dy + r * 0.95)
-          ..quadraticBezierTo(center.dx + r * 0.9, center.dy + r * 0.85,
-              center.dx + r * 0.78, center.dy + r * 0.05)
-          ..quadraticBezierTo(center.dx + r * 0.4, center.dy + r * 0.42,
-              center.dx, center.dy + r * 0.42)
-          ..quadraticBezierTo(center.dx - r * 0.4, center.dy + r * 0.42,
-              center.dx - r * 0.78, center.dy + r * 0.05)
+          ..quadraticBezierTo(
+            center.dx - r * 0.9,
+            center.dy + r * 0.85,
+            center.dx,
+            center.dy + r * 0.95,
+          )
+          ..quadraticBezierTo(
+            center.dx + r * 0.9,
+            center.dy + r * 0.85,
+            center.dx + r * 0.78,
+            center.dy + r * 0.05,
+          )
+          ..quadraticBezierTo(
+            center.dx + r * 0.4,
+            center.dy + r * 0.42,
+            center.dx,
+            center.dy + r * 0.42,
+          )
+          ..quadraticBezierTo(
+            center.dx - r * 0.4,
+            center.dy + r * 0.42,
+            center.dx - r * 0.78,
+            center.dy + r * 0.05,
+          )
           ..close();
         canvas.drawPath(beardPath, hair);
         canvas.drawArc(
           Rect.fromCircle(
-              center: Offset(center.dx, mouthY - r * 0.12),
-              radius: r * 0.3),
+            center: Offset(center.dx, mouthY - r * 0.12),
+            radius: r * 0.3,
+          ),
           0.2 * math.pi,
           0.6 * math.pi,
           false,

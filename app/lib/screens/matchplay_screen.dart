@@ -4,6 +4,7 @@ import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../widgets/common.dart';
+import '../widgets/player_name.dart';
 import '../widgets/course_art.dart';
 import 'matchplay_detail_screen.dart';
 import 'matchplay_form_screen.dart';
@@ -273,9 +274,13 @@ class _MatchPlayRecordsViewState extends State<_MatchPlayRecordsView> {
                                     : Colors.black54,
                                 fontWeight: FontWeight.bold)),
                       ),
-                      title: Text(r.handleName,
-                          style: const TextStyle(
-                              fontWeight: FontWeight.bold)),
+                      title: PlayerName(
+                        api: _api,
+                        discordId: r.discordId,
+                        displayName: r.handleName,
+                        style: const TextStyle(
+                            fontWeight: FontWeight.bold),
+                      ),
                       subtitle: Text(
                           'W–L–T ${r.recordLine}',
                           style: const TextStyle(fontSize: 12)),

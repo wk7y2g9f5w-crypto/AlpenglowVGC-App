@@ -23,7 +23,7 @@ Color? packOpeningGlowColor(int foilTier) {
     case 1:
       return const Color(0xFF22C55E); // Tier 1 — green
     case 2:
-      return const Color(0xFF3B82F6); // Tier 2 full art — blue
+      return const Color(0xFF3B82F6); // Tier 2 golf-ball border — blue
     case 3:
       return const Color(0xFFA855F7); // Tier 3 rainbow — purple
     case 4:
@@ -38,13 +38,13 @@ Color? packOpeningGlowColor(int foilTier) {
 String packOpeningTierLabel(int foilTier) {
   switch (foilTier) {
     case 1:
-      return 'Tier 1 · Holo Foil';
+      return 'Tier 1 · Glossy Shine';
     case 2:
-      return 'Tier 2 · Full Art Holo';
+      return 'Tier 2 · Golf Ball Border';
     case 3:
-      return 'Tier 3 · Rainbow Foil';
+      return 'Tier 3 · Full Art Rainbow Foil';
     case 4:
-      return 'Tier 4 · Gold Foil';
+      return 'Tier 4 · Purple & Gold Foil';
     default:
       return '';
   }

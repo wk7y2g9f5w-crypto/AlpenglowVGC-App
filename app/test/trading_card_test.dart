@@ -131,6 +131,24 @@ List<Color> _gradientColors(WidgetTester tester, String key) {
   return gradient.colors;
 }
 
+/// The foil shine layer's gradient — the [Container] inside the
+/// keyed shimmer widget.
+LinearGradient _shineGradient(WidgetTester tester) {
+  final container = tester.widget<Container>(find.descendant(
+      of: find.byKey(const Key('foil-shimmer')),
+      matching: find.byType(Container)));
+  return (container.decoration as BoxDecoration).gradient
+      as LinearGradient;
+}
+
+/// True when [c] carries no hue at all (red = green = blue) —
+/// the basic glossy foil must be neutral in every stop.
+bool _isNeutral(Color c) {
+  final v = c.toARGB32();
+  return ((v >> 16) & 0xFF) == ((v >> 8) & 0xFF) &&
+      ((v >> 8) & 0xFF) == (v & 0xFF);
+}
+
 void main() {
   // The generated-portrait cache is static: reset it per test so
   // one test's fetch never satisfies the next test's.
@@ -806,11 +824,13 @@ void main() {
     expect(explicit.foilTier, 0);
   });
 
-  testWidgets('tier 1 card shows the basic holo treatment',
+  testWidgets('tier 1 card is just a glossy shine, no rainbow',
       (WidgetTester tester) async {
-    // Tier 1 (Cayden, 2026-12-10 14:41 MST): the holo gradient
-    // border, a shimmer layer over the face, and a foil nameplate
-    // — headshot layout, no full art.
+    // Tier 1 restyled (Cayden, 2026-12-11): the clean rainbow
+    // was too good looking to be the basic, so the basic foil is
+    // one neutral white specular sweep — grey edge, grey
+    // nameplate, clear/white shine, no hue anywhere. Headshot
+    // layout, no full art.
     final card = TradingCard.fromJson(
         _alumecCardJson()..['foil_tier'] = 1);
     await _pumpCard(tester, card);
@@ -820,48 +840,123 @@ void main() {
     expect(find.byKey(const Key('foil-nameplate')), findsOneWidget);
     expect(find.byKey(const Key('foil-full-art')), findsNothing);
     expect(find.byKey(const Key('foil-dimples')), findsNothing);
-    // The border is the basic holo rainbow (red first) and the
-    // nameplate the pastel rainbow.
-    expect(_gradientColors(tester, 'foil-border').first,
-        const Color(0xFFEF4444));
+    expect(find.byKey(const Key('foil-golf-ball-border')),
+        findsNothing);
+    expect(_gradientColors(tester, 'foil-border'), const [
+      Color(0xFF8A8A8A),
+      Color(0xFFF2F2F2),
+      Color(0xFFB8B8B8),
+      Color(0xFFE6E6E6),
+      Color(0xFF8A8A8A),
+    ]);
     expect(_gradientColors(tester, 'foil-nameplate').first,
-        const Color(0xFFFFD6E8));
+        const Color(0xFFD9D9D9));
+    // The shine is a narrow white band: clear at both ends, 8%
+    // shoulders, a 25% peak pinned through the middle.
+    final shine = _shineGradient(tester);
+    expect(shine.colors, const [
+      Color(0x00FFFFFF),
+      Color(0x00FFFFFF),
+      Color(0x14FFFFFF),
+      Color(0x40FFFFFF),
+      Color(0x14FFFFFF),
+      Color(0x00FFFFFF),
+      Color(0x00FFFFFF),
+    ]);
+    expect(shine.stops, [0.0, 0.34, 0.44, 0.50, 0.56, 0.66, 1.0]);
+    // No rainbow anywhere in the basic treatment.
+    for (final c in [
+      ..._gradientColors(tester, 'foil-border'),
+      ..._gradientColors(tester, 'foil-nameplate'),
+      ...shine.colors,
+    ]) {
+      expect(_isNeutral(c), isTrue, reason: '$c carries a hue');
+    }
     expect(find.text('GGA-S1-0001'), findsOneWidget);
 
-    // Flip to the back: the foil border rides along — the card
-    // is foil on both faces.
+    // Flip to the back: the glossy treatment rides along — the
+    // card is foil on both faces.
     await tester.tap(find.byType(TradingCardWidget));
     await _tick(tester, 40);
     expect(find.text('PERSONAL BESTS'), findsOneWidget);
     expect(find.byKey(const Key('foil-border')), findsOneWidget);
     expect(find.byKey(const Key('foil-shimmer')), findsOneWidget);
     expect(find.byKey(const Key('foil-nameplate')), findsOneWidget);
+    expect(_shineGradient(tester).colors, shine.colors);
   });
 
-  testWidgets('tier 2 card is full art with the holo treatment',
+  testWidgets('tier 2 is tier 1 glossy plus a golf-ball border',
       (WidgetTester tester) async {
-    // Tier 2 "Full art holo": the portrait fills the whole front
-    // face, with the same basic holo border/shimmer/nameplate.
+    // Tier 2 (Cayden, 2026-12-11): the SAME foil as Tier 1 —
+    // identical neutral shine and nameplate, headshot layout,
+    // no full art — plus a white dimpled golf-ball border.
     final card = TradingCard.fromJson(
         _alumecCardJson()..['foil_tier'] = 2);
     await _pumpCard(tester, card);
 
-    expect(find.byKey(const Key('foil-full-art')), findsOneWidget);
+    expect(find.byKey(const Key('foil-full-art')), findsNothing);
     expect(find.byKey(const Key('foil-border')), findsOneWidget);
+    expect(find.byKey(const Key('foil-golf-ball-border')),
+        findsOneWidget);
+    expect(find.byKey(const Key('foil-dimples')), findsNothing);
     expect(find.byKey(const Key('foil-shimmer')), findsOneWidget);
     expect(find.byKey(const Key('foil-nameplate')), findsOneWidget);
-    expect(find.byKey(const Key('foil-dimples')), findsNothing);
-    expect(_gradientColors(tester, 'foil-border').first,
-        const Color(0xFFEF4444));
-    expect(_gradientColors(tester, 'foil-nameplate').first,
-        const Color(0xFFFFD6E8));
+    // Off-white neutral ring, 6px so the dimples read small.
+    expect(_gradientColors(tester, 'foil-border'), const [
+      Color(0xFFD9D9D9),
+      Color(0xFFFFFFFF),
+      Color(0xFFE4E4E4),
+      Color(0xFFF8F8F8),
+      Color(0xFFD9D9D9),
+    ]);
+    expect(
+        tester
+            .widgetList<Padding>(find.byType(Padding))
+            .any((w) => w.padding == const EdgeInsets.all(6)),
+        isTrue);
+    // Foil identical to Tier 1: same shine, stops, nameplate.
+    final shine = _shineGradient(tester);
+    expect(shine.colors, const [
+      Color(0x00FFFFFF),
+      Color(0x00FFFFFF),
+      Color(0x14FFFFFF),
+      Color(0x40FFFFFF),
+      Color(0x14FFFFFF),
+      Color(0x00FFFFFF),
+      Color(0x00FFFFFF),
+    ]);
+    expect(shine.stops, [0.0, 0.34, 0.44, 0.50, 0.56, 0.66, 1.0]);
+    expect(_gradientColors(tester, 'foil-nameplate'), const [
+      Color(0xFFD9D9D9),
+      Color(0xFFFFFFFF),
+      Color(0xFFCFCFCF),
+      Color(0xFFF2F2F2),
+      Color(0xFFD9D9D9),
+    ]);
+    for (final c in [
+      ..._gradientColors(tester, 'foil-border'),
+      ..._gradientColors(tester, 'foil-nameplate'),
+      ...shine.colors,
+    ]) {
+      expect(_isNeutral(c), isTrue, reason: '$c carries a hue');
+    }
     expect(find.text('GGA-S1-0001'), findsOneWidget);
+
+    // The golf-ball ring rides to the back too.
+    await tester.tap(find.byType(TradingCardWidget));
+    await _tick(tester, 40);
+    expect(find.text('PERSONAL BESTS'), findsOneWidget);
+    expect(find.byKey(const Key('foil-golf-ball-border')),
+        findsOneWidget);
+    expect(_shineGradient(tester).colors, shine.colors);
   });
 
-  testWidgets('tier 3 card is full art with rainbow foil',
+  testWidgets('tier 3 card is full art with the clean rainbow',
       (WidgetTester tester) async {
-    // Tier 3: same full art as Tier 2, but the border is the
-    // vivid rainbow and the nameplate the vivid pastel rainbow.
+    // Tier 3 (Cayden, 2026-12-11): full art starts here, and
+    // the clean rainbow that used to be the basic foil moved up
+    // to this tier — saturated border hues, the same hues at
+    // 30% across the face, pastel rainbow nameplate.
     final card = TradingCard.fromJson(
         _alumecCardJson()..['foil_tier'] = 3);
     await _pumpCard(tester, card);
@@ -871,8 +966,23 @@ void main() {
     expect(find.byKey(const Key('foil-shimmer')), findsOneWidget);
     expect(find.byKey(const Key('foil-nameplate')), findsOneWidget);
     expect(find.byKey(const Key('foil-dimples')), findsNothing);
-    expect(_gradientColors(tester, 'foil-border').first,
-        const Color(0xFFDC2626));
+    expect(_gradientColors(tester, 'foil-border'), const [
+      Color(0xFFEF4444),
+      Color(0xFFF59E0B),
+      Color(0xFF22C55E),
+      Color(0xFF3B82F6),
+      Color(0xFFA855F7),
+      Color(0xFFEF4444),
+    ]);
+    expect(_shineGradient(tester).colors, const [
+      Color(0x00FFFFFF),
+      Color(0x4DEF4444),
+      Color(0x4DF59E0B),
+      Color(0x4D22C55E),
+      Color(0x4D3B82F6),
+      Color(0x4DA855F7),
+      Color(0x00FFFFFF),
+    ]);
     expect(_gradientColors(tester, 'foil-nameplate').first,
         const Color(0xFFFFB3D9));
     expect(find.text('GGA-S1-0001'), findsOneWidget);
@@ -881,7 +991,8 @@ void main() {
   testWidgets('tier 4 card is full art with gold dimpled border',
       (WidgetTester tester) async {
     // Tier 4: full art, a gold border textured with dimples like
-    // a golf ball, and a silver-hue foil (nameplate + shimmer).
+    // a golf ball, and purple-and-gold foil — no silver
+    // (Cayden, 2026-12-11).
     final card = TradingCard.fromJson(
         _alumecCardJson()..['foil_tier'] = 4);
     await _pumpCard(tester, card);
@@ -891,12 +1002,44 @@ void main() {
     expect(find.byKey(const Key('foil-dimples')), findsOneWidget);
     expect(find.byKey(const Key('foil-shimmer')), findsOneWidget);
     expect(find.byKey(const Key('foil-nameplate')), findsOneWidget);
-    // Gold border, silver nameplate.
-    expect(_gradientColors(tester, 'foil-border').first,
-        const Color(0xFFB8860B));
-    expect(_gradientColors(tester, 'foil-nameplate').first,
-        const Color(0xFFE5E7EB));
+    // Gold border, purple-and-gold nameplate.
+    expect(_gradientColors(tester, 'foil-border'), const [
+      Color(0xFFB8860B),
+      Color(0xFFFFD700),
+      Color(0xFFFFF3A3),
+      Color(0xFFDAA520),
+      Color(0xFFB8860B),
+    ]);
+    expect(_gradientColors(tester, 'foil-nameplate'), const [
+      Color(0xFFC084FC),
+      Color(0xFFE9D5FF),
+      Color(0xFFFFF3A3),
+      Color(0xFFFFD700),
+      Color(0xFFC084FC),
+    ]);
+    // The foil sweep: clear, 22% deep purple, 30% purple, a
+    // 35% gold peak — pinned to a band, no silver anywhere.
+    final shine = _shineGradient(tester);
+    expect(shine.colors, const [
+      Color(0x00FFFFFF),
+      Color(0x00FFFFFF),
+      Color(0x389333EA),
+      Color(0x4DA855F7),
+      Color(0x59FFD700),
+      Color(0x4DA855F7),
+      Color(0x389333EA),
+      Color(0x00FFFFFF),
+      Color(0x00FFFFFF),
+    ]);
+    expect(shine.stops,
+        [0.0, 0.24, 0.36, 0.44, 0.50, 0.56, 0.64, 0.76, 1.0]);
     expect(find.text('GGA-S1-0001'), findsOneWidget);
+    // Same gold dimples and purple-gold foil on the back.
+    await tester.tap(find.byType(TradingCardWidget));
+    await _tick(tester, 40);
+    expect(find.text('PERSONAL BESTS'), findsOneWidget);
+    expect(find.byKey(const Key('foil-dimples')), findsOneWidget);
+    expect(_shineGradient(tester).colors, shine.colors);
   });
 
   testWidgets('non-foil card shows no foil treatment',

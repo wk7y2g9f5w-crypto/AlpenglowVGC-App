@@ -4,6 +4,7 @@ import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../widgets/common.dart';
+import '../widgets/player_name.dart';
 import '../widgets/course_art.dart';
 import 'altshot_form_screen.dart';
 import 'altshot_score_screen.dart';
@@ -242,10 +243,14 @@ class _AltShotDetailScreenState extends State<AltShotDetailScreen> {
                             i < registeredCount &&
                                 i < team.handleNames.length;
                             i++)
-                          Chip(
-                            label: Text(team.handleNames[i],
-                                style: const TextStyle(fontSize: 12)),
-                            visualDensity: VisualDensity.compact,
+                          PlayerName(
+                            api: _api,
+                            discordId: i < team.members.length
+                                ? team.members[i].discordId ?? ''
+                                : '',
+                            displayName: team.handleNames[i],
+                            style: const TextStyle(fontSize: 12),
+                            cardWidth: 18,
                           ),
                       ],
                     ),
@@ -325,7 +330,13 @@ class _AltShotDetailScreenState extends State<AltShotDetailScreen> {
                   ListTile(
                     contentPadding: EdgeInsets.zero,
                     dense: true,
-                    title: Text(team.handleNames[i]),
+                    title: PlayerName(
+                      api: _api,
+                      discordId: i < team.members.length
+                          ? team.members[i].discordId ?? ''
+                          : '',
+                      displayName: team.handleNames[i],
+                    ),
                     trailing: locked
                         ? null
                         : Row(
@@ -668,9 +679,29 @@ class _AltShotDetailScreenState extends State<AltShotDetailScreen> {
                           style:
                               const TextStyle(fontWeight: FontWeight.bold)),
                       if (team.playersLine.isNotEmpty)
-                        Text(team.playersLine,
-                            style: const TextStyle(
-                                fontSize: 12, color: Colors.grey)),
+                        Wrap(
+                          spacing: 10,
+                          runSpacing: 2,
+                          crossAxisAlignment:
+                              WrapCrossAlignment.center,
+                          children: [
+                            for (var i = 0;
+                                i < team.handleNames.length;
+                                i++)
+                              PlayerName(
+                                api: _api,
+                                // Typed extras have no member row,
+                                // so they stay plain text.
+                                discordId: i < team.members.length
+                                    ? team.members[i].discordId ?? ''
+                                    : '',
+                                displayName: team.handleNames[i],
+                                style: const TextStyle(
+                                    fontSize: 12, color: Colors.grey),
+                                cardWidth: 18,
+                              ),
+                          ],
+                        ),
                     ],
                   ),
                 ),

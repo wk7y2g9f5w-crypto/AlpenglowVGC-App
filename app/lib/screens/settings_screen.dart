@@ -7,6 +7,8 @@ import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../widgets/common.dart';
+import '../widgets/mini_player_card.dart';
+import '../widgets/player_name.dart';
 import 'archive_screen.dart';
 import 'crew_management_screen.dart';
 import 'teams_waitlist_screen.dart';
@@ -485,6 +487,7 @@ class _CardPrivacyToggleState extends State<_CardPrivacyToggle> {
     setState(() => _hideStats = value);
     try {
       final card = await widget.api.setCardPrivacy(value);
+      PlayerCardCache.clear(); // hidden stats hide in minis too
       if (mounted) {
         setState(() => _hideStats = card.hideStats);
         showSnack(
@@ -736,11 +739,17 @@ class _QueueEntryRow extends StatelessWidget {
   Widget build(BuildContext context) {
     return ListTile(
       contentPadding: EdgeInsets.zero,
+      // The Golf+ thumbnail stays — it is the likeness crew are
+      // judging, not an avatar. The mini card rides with the name.
       leading: entry.source == 'golfplus'
           ? _QueueGolfplusAvatarThumb(
               api: api, discordId: entry.discordId)
-          : const CircleAvatar(child: Icon(Icons.photo_camera_outlined)),
-      title: Text(entry.displayName),
+          : null,
+      title: PlayerName(
+        api: api,
+        discordId: entry.discordId,
+        displayName: entry.displayName,
+      ),
       subtitle: Text(_subtitle),
       trailing: onKeepStash != null
           ? TextButton(

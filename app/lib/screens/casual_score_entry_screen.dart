@@ -6,6 +6,7 @@ import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../widgets/common.dart';
+import '../widgets/player_name.dart';
 import '../widgets/scorecard_grid.dart';
 import '../widgets/shot_tracker.dart';
 import 'shot_review_screen.dart';
@@ -86,6 +87,18 @@ class _CasualScoreEntryScreenState extends State<CasualScoreEntryScreen> {
 
   String _cardTitle(_CardState card) => golferDisplayName(
       card.player.displayName, card.player.golfplusHandle);
+
+  /// The player's mini trading card + name, for the column header
+  /// and the submit confirmation.
+  Widget _cardTitleWidget(_CardState card) => PlayerName(
+        api: _api,
+        discordId: card.player.discordId,
+        displayName: _cardTitle(card),
+        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        cardWidth: 18,
+      );
 
   @override
   void initState() {
@@ -264,6 +277,7 @@ class _CasualScoreEntryScreenState extends State<CasualScoreEntryScreen> {
       builder: (_) => _SubmitAllDialog(
         cards: _cards,
         titles: [for (final c in _cards) _cardTitle(c)],
+        titleWidgets: [for (final c in _cards) _cardTitleWidget(c)],
         totals: [for (final c in _cards) _total(c)],
         toParLabels: [for (final c in _cards) _toParLabel(c)],
       ),
@@ -372,6 +386,7 @@ class _CasualScoreEntryScreenState extends State<CasualScoreEntryScreen> {
               for (final card in _cards)
                 ScorecardGridCard(
                   title: _cardTitle(card),
+                  titleWidget: _cardTitleWidget(card),
                   scores: card.scores,
                   submitted: card.submitted,
                   hasCard: card.cardId != null,
@@ -415,12 +430,16 @@ class _CasualScoreEntryScreenState extends State<CasualScoreEntryScreen> {
 class _SubmitAllDialog extends StatefulWidget {
   final List<_CardState> cards;
   final List<String> titles;
+
+  /// Mini card + name per card, null for a team card.
+  final List<Widget?> titleWidgets;
   final List<int?> totals;
   final List<String> toParLabels;
 
   const _SubmitAllDialog({
     required this.cards,
     required this.titles,
+    this.titleWidgets = const [],
     required this.totals,
     required this.toParLabels,
   });
@@ -463,11 +482,15 @@ class _SubmitAllDialogState extends State<_SubmitAllDialog> {
               Row(
                 children: [
                   Expanded(
-                    child: Text(
-                      widget.titles[i],
-                      style: const TextStyle(fontWeight: FontWeight.bold),
-                      overflow: TextOverflow.ellipsis,
-                    ),
+                    child: (i < widget.titleWidgets.length
+                            ? widget.titleWidgets[i]
+                            : null) ??
+                        Text(
+                          widget.titles[i],
+                          style: const TextStyle(
+                              fontWeight: FontWeight.bold),
+                          overflow: TextOverflow.ellipsis,
+                        ),
                   ),
                   Text(_statusLine(i),
                       style: const TextStyle(fontSize: 13)),

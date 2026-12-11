@@ -850,9 +850,10 @@ class ApiClient {
   /// regeneration at a championship venue (scheduled in the
   /// background — the response never waits for it). [packTier] is
   /// the pack to open the re-pull from (Cayden, 2026-12-10 23:01
-  /// MST) — Bunker 1x, Rough 1.5x, Fairway 2.25x, Green 3.375x,
-  /// Ace 5.0625x; a free re-pull is always Bunker, and a 0-cost
-  /// tier is Bunker regardless of what is asked for. Throws
+  /// MST; multipliers Cayden, 2026-12-11) — Bunker 1x, Rough
+  /// 1.5x, Fairway 2.25x, Green 6.75x, Ace 20.25x (no pack
+  /// guarantees a foil); a free re-pull is always Bunker, and a
+  /// 0-cost tier is Bunker regardless of what is asked for. Throws
   /// ApiException with code "card_not_found" (no card yet),
   /// "insufficient_credits" (402, paid re-pull unaffordable) or
   /// "golfplus_unavailable" (503, Golf+ unreachable — nothing
@@ -1016,6 +1017,46 @@ class ApiClient {
           statusCode: 200);
     }
     return TradingCard.fromJson(card);
+  }
+
+  /// The caller's Card Vault (GET /api/players/me/card/vault):
+  /// frozen entries newest first, the selected entry (if any), and
+  /// the live current card underneath any selection. Foil cards are
+  /// vaulted automatically by the server; non-foil cards only when
+  /// the player saves one manually.
+  Future<CardVaultData> getCardVault() async {
+    final body = await _get('/api/players/me/card/vault');
+    if (body is! Map<String, dynamic>) {
+      throw ApiException('Card Vault returned no data', statusCode: 200);
+    }
+    return CardVaultData.fromJson(body);
+  }
+
+  /// Manually save the live current card to the Vault (POST
+  /// /api/players/me/card/vault/save-current). Idempotent for an
+  /// unchanged card: `created` is false when it was already vaulted
+  /// (including an automatic foil save).
+  Future<CardVaultSaveResult> saveCurrentCardToVault() async {
+    final body = await _post('/api/players/me/card/vault/save-current');
+    if (body is! Map<String, dynamic> || body['entry'] is! Map) {
+      throw ApiException('Vault save returned no entry', statusCode: 200);
+    }
+    return CardVaultSaveResult.fromJson(body);
+  }
+
+  /// Choose what the caller's profile displays (POST
+  /// /api/players/me/card/vault/display): a Vault [vaultId], or null
+  /// to go back to the live current card. The live card keeps
+  /// changing underneath either way; hide-stats still applies to a
+  /// displayed Vault card. Returns the displayed card with live
+  /// controls overlaid.
+  Future<CardVaultDisplayResult> setDisplayedVaultCard(int? vaultId) async {
+    final body = await _post(
+        '/api/players/me/card/vault/display', {'vault_id': vaultId});
+    if (body is! Map<String, dynamic> || body['card'] is! Map) {
+      throw ApiException('Vault display returned no card', statusCode: 200);
+    }
+    return CardVaultDisplayResult.fromJson(body);
   }
 
   /// The portrait work queue (GET /api/cards/portrait-queue,

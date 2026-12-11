@@ -4,6 +4,7 @@ import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../widgets/common.dart';
+import '../widgets/player_name.dart';
 import '../widgets/course_art.dart';
 import 'altshot_detail_screen.dart';
 import 'altshot_form_screen.dart';
@@ -390,9 +391,30 @@ class _AltShotRecordsViewState extends State<_AltShotRecordsView> {
                                   CrossAxisAlignment.start,
                               children: [
                                 const SizedBox(height: 2),
-                                Text(r.playersLine,
-                                    style:
-                                        const TextStyle(fontSize: 12)),
+                                // The record's players, each real
+                                // one with their mini card.
+                                if (r.players.isNotEmpty)
+                                  Wrap(
+                                    spacing: 10,
+                                    runSpacing: 2,
+                                    crossAxisAlignment:
+                                        WrapCrossAlignment.center,
+                                    children: [
+                                      for (final pl in r.players)
+                                        PlayerName(
+                                          api: _api,
+                                          discordId: pl.discordId ?? '',
+                                          displayName: pl.handleName,
+                                          style: const TextStyle(
+                                              fontSize: 12),
+                                          cardWidth: 18,
+                                        ),
+                                    ],
+                                  )
+                                else
+                                  Text(r.playersLine,
+                                      style: const TextStyle(
+                                          fontSize: 12)),
                                 Text(
                                     '${r.settingsSummary} · ${r.teeTimeLabel}',
                                     style:

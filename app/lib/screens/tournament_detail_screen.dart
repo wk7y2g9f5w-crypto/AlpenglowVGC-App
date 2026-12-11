@@ -1538,15 +1538,49 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
                             fontWeight: FontWeight.bold,
                             color: Colors.red)),
                   ),
-                  title: Text(e.name,
-                      style:
-                          const TextStyle(fontWeight: FontWeight.w600)),
+                  title: PlayerName(
+                    api: _api,
+                    discordId: e.discordId ?? '',
+                    displayName: e.name,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
                   subtitle:
                       Text('Missed Round ${e['missed_round'] ?? '–'}'),
                 )),
           ],
         );
       },
+    );
+  }
+
+  /// The members under a team row: every real member with their
+  /// mini card, a member with no id (a placeholder) as plain text.
+  /// Reads the raw members because [LeaderboardEntry.teamMembers]
+  /// keeps only the names.
+  Widget _teamMemberNames(LeaderboardEntry e) {
+    final members = ((e.raw['members'] as List?) ?? [])
+        .whereType<Map<String, dynamic>>()
+        .toList();
+    if (members.isEmpty) {
+      return Text(e.teamMembers.join('  &  '),
+          style: const TextStyle(fontSize: 12, color: Colors.green));
+    }
+    return Wrap(
+      spacing: 10,
+      runSpacing: 2,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        for (final m in members)
+          PlayerName(
+            api: _api,
+            discordId: (m['discord_id'] ?? '').toString(),
+            displayName: golferDisplayName(
+                (m['display_name'] ?? '?').toString(),
+                m['golfplus_handle']?.toString()),
+            style: const TextStyle(fontSize: 12, color: Colors.green),
+            cardWidth: 18,
+          ),
+      ],
     );
   }
 
@@ -1593,10 +1627,7 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (e.teamMembers.isNotEmpty)
-                    Text(e.teamMembers.join('  &  '),
-                        style: const TextStyle(
-                            fontSize: 12, color: Colors.green)),
+                  if (e.teamMembers.isNotEmpty) _teamMemberNames(e),
                   if (progress != null) Text(progress),
                   if (e.onCourse)
                     Text('⛳ thru ${e.thru ?? '–'}',
@@ -1679,16 +1710,22 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
                                       mainAxisAlignment:
                                           MainAxisAlignment.spaceBetween,
                                       children: [
-                                        PlayerName(
-                                          api: _api,
-                                          discordId: (m['discord_id'] ?? '')
-                                              .toString(),
-                                          displayName:
-                                              (m['display_name'] ?? '?')
-                                                  .toString(),
-                                          style: const TextStyle(
-                                              color: Colors.grey,
-                                              fontSize: 12),
+                                        Expanded(
+                                          child: PlayerName(
+                                            api: _api,
+                                            discordId:
+                                                (m['discord_id'] ?? '')
+                                                    .toString(),
+                                            displayName:
+                                                (m['display_name'] ?? '?')
+                                                    .toString(),
+                                            style: const TextStyle(
+                                                color: Colors.grey,
+                                                fontSize: 12),
+                                            overflow:
+                                                TextOverflow.ellipsis,
+                                            cardWidth: 18,
+                                          ),
                                         ),
                                         Text(
                                             (m['total'] as num?)
@@ -1810,17 +1847,6 @@ class _PlayersTabState extends State<_PlayersTab> {
     return ListTile(
       contentPadding:
           const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
-      leading: CircleAvatar(
-        backgroundColor: p.registered
-            ? Colors.green.shade100
-            : Colors.grey.shade200,
-        child: Icon(
-          Icons.person,
-          color: p.registered
-              ? Colors.green.shade700
-              : Colors.grey.shade600,
-        ),
-      ),
       title: PlayerName(
         api: _api,
         discordId: p.discordId,
@@ -2200,6 +2226,7 @@ class _TeamsTabState extends State<_TeamsTab> {
     final canRemove = m.isPlaceholder ? _isAdmin : canManage;
     return _nameLine(
       m.label,
+      discordId: m.isRealMember ? m.discordId : null,
       invited: m.isPlaceholder,
       onRemove: canRemove
           ? () => m.isPlaceholder
@@ -2214,7 +2241,8 @@ class _TeamsTabState extends State<_TeamsTab> {
   /// A name line, optionally with the "Invited" chip and a remove
   /// button.
   Widget _nameLine(String label,
-      {bool invited = false,
+      {String? discordId,
+      bool invited = false,
       VoidCallback? onRemove,
       String? removeTooltip}) {
     return Padding(
@@ -2225,7 +2253,14 @@ class _TeamsTabState extends State<_TeamsTab> {
             child: Row(
               children: [
                 Flexible(
-                  child: Text(label, overflow: TextOverflow.ellipsis),
+                  // A real member carries their mini card; a
+                  // placeholder or typed partner stays plain text.
+                  child: PlayerName(
+                    api: _api,
+                    discordId: discordId ?? '',
+                    displayName: label,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
                 if (invited) ...[
                   const SizedBox(width: 6),

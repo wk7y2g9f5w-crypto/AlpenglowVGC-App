@@ -1940,13 +1940,16 @@ class TradingCard {
   /// shown).
   final int freeRepullsAvailable;
 
-  /// Foil tier (Cayden, 2026-12-10 14:41 MST): 0 = no foil,
-  /// 1 = basic holo, 2 = Full art holo (full-body portrait on a
-  /// course scene), 3 = Tier 2 with rainbow foil, 4 = full art
-  /// with full textures, a gold dimpled border and silver-hue foil.
-  /// Uncommon cards never foil. Purely visual: the widget adds a
-  /// shimmer, a foil border and a foil nameplate (and the full-art
-  /// layout at Tier 2+); it never changes stats or serial.
+  /// Foil tier (Cayden, 2026-12-10 14:41 MST; restyled
+  /// 2026-12-11): 0 = no foil, 1 = neutral glossy shine
+  /// (headshot), 2 = the same glossy foil plus a white
+  /// golf-ball border (headshot, no full art), 3 = full-art
+  /// rainbow foil, 4 = full art with full textures, a gold
+  /// dimpled border and purple-and-gold foil.
+  /// Uncommon cards never foil. Purely visual: the widget adds
+  /// the shine, border and nameplate (and the full-art layout
+  /// at Tier 3+); it never changes stats or serial, and
+  /// existing portraits are not regenerated for a restyle.
   /// Defaults to 0 on older responses.
   final int foilTier;
 
@@ -1960,6 +1963,38 @@ class TradingCard {
   /// are viewing someone else's card and they hid their stats.
   /// The front is always present; the back shows a hidden message.
   final bool statsHidden;
+
+  /// True when this JSON is a frozen Card Vault snapshot chosen for
+  /// display, rather than the live card underneath it. The card art,
+  /// stats, rarity, foil and [portraitStatus] are then the snapshot's;
+  /// account controls (costs, free re-pulls, privacy, portrait rules)
+  /// are overlaid from the live card by the server.
+  final bool isVaultCard;
+
+  /// Vault entry this snapshot came from, when [isVaultCard].
+  final int? vaultEntryId;
+
+  /// How the displayed snapshot entered the Vault (for example a
+  /// manual save or an automatic foil save), when [isVaultCard].
+  final String? vaultSource;
+
+  /// Pack tier that produced the displayed snapshot, when known.
+  final String? vaultPackTier;
+
+  /// When the displayed snapshot was saved to the Vault (ISO string).
+  final String? vaultSavedAt;
+
+  /// The owner's selected Vault entry, or null when their live card
+  /// is displayed. This can also be present on a live-card response
+  /// (for example a re-pull reveal) to say a selection is preserved.
+  final int? displayedVaultId;
+
+  /// Portrait state of the LIVE card underneath a displayed Vault
+  /// snapshot. Controls and polling use this when present; the card
+  /// widget itself keeps using the displayed [portraitStatus], so a
+  /// frozen portrait never changes just because the live one is
+  /// generating.
+  final String? livePortraitStatus;
 
   const TradingCard({
     this.id,
@@ -1992,6 +2027,13 @@ class TradingCard {
     this.foilTier = 0,
     this.hideStats = false,
     this.statsHidden = false,
+    this.isVaultCard = false,
+    this.vaultEntryId,
+    this.vaultSource,
+    this.vaultPackTier,
+    this.vaultSavedAt,
+    this.displayedVaultId,
+    this.livePortraitStatus,
   }) : baseRarity = baseRarity ?? rarity;
 
   factory TradingCard.fromJson(Map<String, dynamic> j) {
@@ -2056,6 +2098,21 @@ class TradingCard {
       foilTier: (j['foil_tier'] as num?)?.toInt() ?? 0,
       hideStats: j['hide_stats'] == true,
       statsHidden: j['stats_hidden'] == true,
+      isVaultCard: j['is_vault_card'] == true,
+      vaultEntryId: (j['vault_entry_id'] as num?)?.toInt(),
+      vaultSource: (j['vault_source'] as String?)?.trim().isNotEmpty == true
+          ? (j['vault_source'] as String).trim()
+          : null,
+      vaultPackTier:
+          (j['vault_pack_tier'] as String?)?.trim().isNotEmpty == true
+              ? (j['vault_pack_tier'] as String).trim().toLowerCase()
+              : null,
+      vaultSavedAt: j['vault_saved_at']?.toString(),
+      displayedVaultId: (j['displayed_vault_id'] as num?)?.toInt(),
+      livePortraitStatus:
+          (j['live_portrait_status'] as String?)?.trim().isNotEmpty == true
+              ? (j['live_portrait_status'] as String).trim().toLowerCase()
+              : null,
     );
   }
 
@@ -2082,11 +2139,208 @@ class TradingCard {
   /// card keeps showing the stash avatar / placeholder meanwhile.
   bool get portraitPending => portraitStatus == 'pending';
 
+  /// Portrait status for live-card controls: the live card's status
+  /// when the server sent one, otherwise this card's own status
+  /// (older responses, and ordinary live cards).
+  String? get controlPortraitStatus => livePortraitStatus ?? portraitStatus;
+
+  /// True while the LIVE portrait is generating, even when a frozen
+  /// Vault card is on display. Screens poll on this, not
+  /// [portraitPending].
+  bool get livePortraitPending => controlPortraitStatus == 'pending';
+
+  /// True when the LIVE portrait is ready (crew void visibility),
+  /// regardless of the frozen displayed snapshot's portrait.
+  bool get livePortraitReady => controlPortraitStatus == 'ready';
+
   /// True when a new portrait is time-locked (grace regens used /
   /// 8-month cooldown): the next one is allowed at
   /// [nextPortraitEligibleAt]. The Profile photo section shows
   /// 'Your portrait is set until' plus the date in this state.
   bool get portraitLocked => nextPortraitEligibleAt != null;
+}
+
+/// Friendly label for a Card Vault source string. The server owns
+/// the vocabulary, so unknown values are humanized rather than hidden:
+/// `foil_repull` reads "Foil re-pull", `manual` reads "Saved manually".
+String cardVaultSourceLabel(String? source) {
+  final raw = (source ?? '').trim().toLowerCase();
+  if (raw.isEmpty) return 'Vault save';
+  switch (raw) {
+    case 'manual':
+    case 'manual_save':
+    case 'saved_manually':
+      return 'Saved manually';
+    case 'auto':
+    case 'automatic':
+    case 'auto_foil':
+    case 'foil_auto':
+    case 'automatic_foil':
+      return 'Automatic foil save';
+    case 'mint':
+    case 'foil_mint':
+      return 'Foil mint';
+    case 'repull':
+    case 'foil_repull':
+    case 're_pull':
+    case 'foil_re_pull':
+      return 'Foil re-pull';
+    case 'regenerate':
+    case 'regen':
+    case 'foil_regenerate':
+    case 'foil_regen':
+      return 'Foil regeneration';
+    case 'refresh':
+    case 'foil_refresh':
+      return 'Foil refresh';
+    case 'rarity_upgrade':
+      return 'Foil rarity upgrade';
+    case 'existing':
+      return 'Existing foil card';
+    case 'history':
+      return 'Earlier foil pull';
+  }
+  final words = raw
+      .replaceAll(RegExp(r'[_\-]+'), ' ')
+      .split(' ')
+      .where((w) => w.isNotEmpty)
+      .toList();
+  if (words.isEmpty) return 'Vault save';
+  words[0] = '${words[0][0].toUpperCase()}${words[0].substring(1)}';
+  return words.join(' ');
+}
+
+/// "ace" -> "Ace pack"; null / empty stays null so callers can omit it.
+String? cardVaultPackLabel(String? packTier) {
+  final raw = (packTier ?? '').trim();
+  if (raw.isEmpty) return null;
+  final name = raw
+      .replaceAll(RegExp(r'[_\-]+'), ' ')
+      .split(' ')
+      .where((w) => w.isNotEmpty)
+      .map((w) => '${w[0].toUpperCase()}${w.substring(1).toLowerCase()}')
+      .join(' ');
+  return name.isEmpty ? null : '$name pack';
+}
+
+/// One frozen card in the owner's Card Vault. Foil cards are saved
+/// automatically; a non-foil current card can be saved manually.
+/// [card] is the full snapshot JSON, including its authenticated
+/// Vault portrait URL when it has a generated portrait.
+class CardVaultEntry {
+  final int id;
+  final String? source;
+  final String? packTier;
+  final String? savedAt;
+  final bool isDisplayed;
+  final TradingCard card;
+
+  const CardVaultEntry({
+    required this.id,
+    this.source,
+    this.packTier,
+    this.savedAt,
+    this.isDisplayed = false,
+    required this.card,
+  });
+
+  factory CardVaultEntry.fromJson(Map<String, dynamic> j) {
+    final cardRaw = j['card'];
+    return CardVaultEntry(
+      id: (j['id'] as num?)?.toInt() ?? 0,
+      source: (j['source'] as String?)?.trim().isNotEmpty == true
+          ? (j['source'] as String).trim()
+          : null,
+      packTier: (j['pack_tier'] as String?)?.trim().isNotEmpty == true
+          ? (j['pack_tier'] as String).trim().toLowerCase()
+          : null,
+      savedAt: j['saved_at']?.toString(),
+      isDisplayed: j['is_displayed'] == true,
+      card: cardRaw is Map<String, dynamic>
+          ? TradingCard.fromJson(cardRaw)
+          : TradingCard.fromJson(<String, dynamic>{}),
+    );
+  }
+
+  String get sourceLabel => cardVaultSourceLabel(source ?? card.vaultSource);
+
+  String? get packLabel =>
+      cardVaultPackLabel(packTier ?? card.vaultPackTier);
+}
+
+/// GET /api/players/me/card/vault: Vault entries in the server's
+/// order (newest first), the selected entry (if any), and the live
+/// current card underneath any selection.
+class CardVaultData {
+  final List<CardVaultEntry> entries;
+  final int? displayedVaultId;
+  final TradingCard currentCard;
+
+  const CardVaultData({
+    this.entries = const [],
+    this.displayedVaultId,
+    required this.currentCard,
+  });
+
+  factory CardVaultData.fromJson(Map<String, dynamic> j) {
+    final entriesRaw = j['entries'];
+    final currentRaw = j['current_card'];
+    return CardVaultData(
+      entries: entriesRaw is List
+          ? entriesRaw
+              .whereType<Map<String, dynamic>>()
+              .map(CardVaultEntry.fromJson)
+              .toList(growable: false)
+          : const [],
+      displayedVaultId: (j['displayed_vault_id'] as num?)?.toInt(),
+      currentCard: currentRaw is Map<String, dynamic>
+          ? TradingCard.fromJson(currentRaw)
+          : TradingCard.fromJson(<String, dynamic>{}),
+    );
+  }
+}
+
+/// POST /api/players/me/card/vault/save-current. [created] is false
+/// when this exact current card was already in the Vault (for example
+/// a foil card the server saved automatically).
+class CardVaultSaveResult {
+  final CardVaultEntry entry;
+  final bool created;
+
+  const CardVaultSaveResult({required this.entry, required this.created});
+
+  factory CardVaultSaveResult.fromJson(Map<String, dynamic> j) {
+    final entryRaw = j['entry'];
+    return CardVaultSaveResult(
+      entry: entryRaw is Map<String, dynamic>
+          ? CardVaultEntry.fromJson(entryRaw)
+          : CardVaultEntry.fromJson(<String, dynamic>{}),
+      created: j['created'] == true,
+    );
+  }
+}
+
+/// POST /api/players/me/card/vault/display: the card now displayed
+/// (a Vault snapshot plus live controls, or the live card when the
+/// selection was cleared) and the selected Vault id, if any.
+class CardVaultDisplayResult {
+  final TradingCard card;
+  final int? displayedVaultId;
+
+  const CardVaultDisplayResult({
+    required this.card,
+    this.displayedVaultId,
+  });
+
+  factory CardVaultDisplayResult.fromJson(Map<String, dynamic> j) {
+    final cardRaw = j['card'];
+    return CardVaultDisplayResult(
+      card: cardRaw is Map<String, dynamic>
+          ? TradingCard.fromJson(cardRaw)
+          : TradingCard.fromJson(<String, dynamic>{}),
+      displayedVaultId: (j['displayed_vault_id'] as num?)?.toInt(),
+    );
+  }
 }
 
 /// Result of re-pulling your own card (POST
@@ -2136,8 +2390,10 @@ class CardRepullResult {
 
 /// One pack tier from GET /api/cards/pack-tiers (Cayden, 2026-12-10
 /// 23:01 MST): Bunker / Rough / Fairway / Green / Ace, low to high.
-/// Each tier is 1.5x the last — the odds multipliers are Bunker 1x,
-/// Rough 1.5x, Fairway 2.25x, Green 3.375x, Ace 5.0625x. `costCredits`
+/// The odds multipliers (Cayden, 2026-12-11) are Bunker 1x,
+/// Rough 1.5x, Fairway 2.25x, Green 6.75x, Ace 20.25x — all
+/// server-side; the app only displays what the API sends, and no
+/// pack guarantees a foil. `costCredits`
 /// is the tier's own price on top of the re-pull price (all 0 for
 /// now — free, set later); a tier is only openable once it is
 /// priced. `colour` is the tier's pack colour as a 0xFFRRGGBB int.

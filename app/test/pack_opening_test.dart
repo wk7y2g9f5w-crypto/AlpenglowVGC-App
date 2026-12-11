@@ -64,7 +64,7 @@ const _ace = PackTier(
   name: 'Ace',
   colour: 0xFFA855F7,
   costCredits: 500,
-  oddsMultiplier: 5.0625,
+  oddsMultiplier: 20.25,
 );
 
 Widget _pumpPackOpening(WidgetTester tester, TradingCard card,
@@ -149,7 +149,16 @@ void main() {
     });
 
     test('odds labels show the multiplier', () {
-      expect(_ace.oddsLabel, '5.0625× better foil odds');
+      expect(_ace.oddsLabel, '20.25× better foil odds');
+      expect(
+          const PackTier(
+                  id: 'green',
+                  name: 'Green',
+                  colour: 0xFF0EA5E9,
+                  costCredits: 0,
+                  oddsMultiplier: 6.75)
+              .oddsLabel,
+          '6.75× better foil odds');
       expect(
           const PackTier(
                   id: 'rough',
@@ -167,7 +176,7 @@ void main() {
           name: 'Green',
           colour: 0xFF0EA5E9,
           costCredits: 0,
-          oddsMultiplier: 3.375);
+          oddsMultiplier: 6.75);
       expect(unpriced.isOpenable, isFalse);
       expect(_ace.isOpenable, isTrue);
     });
@@ -277,7 +286,7 @@ void main() {
       expect(find.byKey(const Key('pack-tier-ace')), findsOneWidget);
       expect(find.text('Free'), findsOneWidget);
       expect(find.text('500 credits'), findsOneWidget);
-      expect(find.text('5.0625× better foil odds'), findsOneWidget);
+      expect(find.text('20.25× better foil odds'), findsOneWidget);
       // Picking Ace goes to the carousel of identical Ace packs.
       await tester.tap(find.byKey(const Key('pack-tier-ace')));
       await tester.pump();
@@ -379,6 +388,7 @@ void main() {
       await _openPack(tester);
       final glow = tester.widget<PackGlow>(find.byType(PackGlow));
       expect(glow.color, const Color(0xFF22C55E));
+      expect(find.text('Tier 1 · Glossy Shine'), findsOneWidget);
     });
 
     testWidgets('tier 2 glows blue', (tester) async {
@@ -387,7 +397,7 @@ void main() {
       await _openPack(tester);
       final glow = tester.widget<PackGlow>(find.byType(PackGlow));
       expect(glow.color, const Color(0xFF3B82F6));
-      expect(find.text('Tier 2 · Full Art Holo'), findsOneWidget);
+      expect(find.text('Tier 2 · Golf Ball Border'), findsOneWidget);
     });
 
     testWidgets('tier 3 glows purple', (tester) async {
@@ -396,6 +406,7 @@ void main() {
       await _openPack(tester);
       final glow = tester.widget<PackGlow>(find.byType(PackGlow));
       expect(glow.color, const Color(0xFFA855F7));
+      expect(find.text('Tier 3 · Full Art Rainbow Foil'), findsOneWidget);
     });
 
     testWidgets('tier 4 glows gold', (tester) async {
@@ -404,7 +415,7 @@ void main() {
       await _openPack(tester);
       final glow = tester.widget<PackGlow>(find.byType(PackGlow));
       expect(glow.color, const Color(0xFFEAB308));
-      expect(find.text('Tier 4 · Gold Foil'), findsOneWidget);
+      expect(find.text('Tier 4 · Purple & Gold Foil'), findsOneWidget);
     });
 
     testWidgets('re-pull roll runs at slice time with the chosen tier',
@@ -506,7 +517,7 @@ void main() {
       await _openPack(tester);
       expect(revealed, isNotNull);
       expect(revealed!.foilTier, 2);
-      expect(find.text('Tier 2 · Full Art Holo'), findsOneWidget);
+      expect(find.text('Tier 2 · Golf Ball Border'), findsOneWidget);
       await tester.ensureVisible(find.byKey(const Key('pack-done')));
       await tester.pump();
       await tester.tap(find.byKey(const Key('pack-done')));

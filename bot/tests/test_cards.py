@@ -247,10 +247,11 @@ class TestCardsPure(unittest.TestCase):
 
     def test_roll_foil_tier_pack_multiplier(self):
         # Pack-tier odds multiplier (Cayden, 2026-12-10 23:01
-        # MST): each tier is 1.5x the last — Bunker 1x, Rough
-        # 1.5x, Fairway 2.25x, Green 3.375x, Ace 5.0625x. The
-        # multiplier divides each tier's odds denominator: Common
-        # T1 1/48 at 1.5x is 1/32, at 5.0625x about 1/9.48. A
+        # MST, retuned 2026-12-11): Bunker 1x, Rough 1.5x,
+        # Fairway 2.25x, Green 6.75x (3x Fairway), Ace 20.25x
+        # (3x Green); rarity odds unchanged. The multiplier
+        # divides each tier's odds denominator: Common T1 1/48 at
+        # 1.5x is 1/32, at 20.25x about 1/2.37. A
         # chance that reaches 1 is a guarantee (capped). Forced
         # with a fake RNG, never statistics.
         class FixedRandom:
@@ -275,26 +276,64 @@ class TestCardsPure(unittest.TestCase):
             cards.roll_foil_tier("common", pack_multiplier=1.0,
                                  rng=roll),
             0)
-        # Common T1 at Ace (5.0625x): chance 5.0625/48 ≈ 0.105 —
-        # 0.10 hits T1 (after missing the higher tiers).
-        roll = FixedRandom([0.99, 0.99, 0.99, 0.10])
+        # Common at Ace odds (20.25x): T1 chance
+        # 20.25/48 ≈ 0.422 — 0.40 hits, 0.43 misses everything.
+        roll = FixedRandom([0.99, 0.99, 0.99, 0.40])
         self.assertEqual(
-            cards.roll_foil_tier("common", pack_multiplier=5.0625,
+            cards.roll_foil_tier("common", pack_multiplier=20.25,
                                  rng=roll),
             1)
-        # 0.11 misses at Ace (0.11 > 0.1055) -> no foil.
-        roll = FixedRandom([0.99, 0.99, 0.99, 0.11])
+        roll = FixedRandom([0.99, 0.99, 0.99, 0.99])
         self.assertEqual(
-            cards.roll_foil_tier("common", pack_multiplier=5.0625,
+            cards.roll_foil_tier("common", pack_multiplier=20.25,
                                  rng=roll),
             0)
-        # Cap at 1: Epic T2 at Ace is 5.0625/5 = 1.0125, capped
-        # to a guarantee — 0.99 hits T2 even though T4/T3 miss.
+        # No Ace guarantee (Cayden, 2026-12-11): an all-miss Ace
+        # roll is NO foil for Common / Uncommon. (Rare cannot
+        # all-miss at 20.25x by arithmetic alone: its T2 chance
+        # 20.25/15 caps at 1 — that is the multiplier, not a
+        # guarantee rule.)
+        for rarity in ("common", "uncommon"):
+            roll = FixedRandom([0.99, 0.99, 0.99, 0.99])
+            self.assertEqual(
+                cards.roll_foil_tier(rarity, pack_multiplier=20.25,
+                                     rng=roll),
+                0, rarity)
         roll = FixedRandom([0.99, 0.99, 0.99])
         self.assertEqual(
-            cards.roll_foil_tier("epic", pack_multiplier=5.0625,
+            cards.roll_foil_tier("rare", pack_multiplier=20.25,
                                  rng=roll),
             2)
+        # A higher hit still lands (Common T3 20.25/350 ≈ 0.058),
+        # and the table's own floors stand: Legendary T2 1/1,
+        # Epic T1 1/1.
+        roll = FixedRandom([0.99, 0.05])
+        self.assertEqual(
+            cards.roll_foil_tier("common", pack_multiplier=20.25,
+                                 rng=roll),
+            3)
+        roll = FixedRandom([0.99, 0.99, 0.99])
+        self.assertEqual(
+            cards.roll_foil_tier("legendary", pack_multiplier=1.0,
+                                 rng=roll),
+            2)
+        # At Ace, Legendary T3 (20.25/10) caps at 1 by arithmetic.
+        roll = FixedRandom([0.99, 0.99])
+        self.assertEqual(
+            cards.roll_foil_tier("legendary", pack_multiplier=20.25,
+                                 rng=roll),
+            3)
+        roll = FixedRandom([0.99, 0.99, 0.99, 0.99])
+        self.assertEqual(
+            cards.roll_foil_tier("epic", pack_multiplier=1.0,
+                                 rng=roll),
+            1)
+        # Non-Ace packs keep missing: Green all-miss is no foil.
+        roll = FixedRandom([0.99, 0.99, 0.99, 0.99])
+        self.assertEqual(
+            cards.roll_foil_tier("common", pack_multiplier=6.75,
+                                 rng=roll),
+            0)
         # A non-positive multiplier falls back to 1x.
         roll = FixedRandom([0.99, 0.99, 0.99, 0.05])
         self.assertEqual(
@@ -304,16 +343,17 @@ class TestCardsPure(unittest.TestCase):
 
     def test_pack_tiers(self):
         # Pack tiers (Cayden, 2026-12-10 23:01 MST): low to high
-        # — Bunker, Rough, Fairway, Green, Ace — each tier 1.5x
-        # the last, so the cumulative multipliers are 1 / 1.5 /
-        # 2.25 / 3.375 / 5.0625. All costs are 0 for now (free,
+        # — Bunker, Rough, Fairway, Green, Ace — multipliers
+        # retuned 2026-12-11 to 1 / 1.5 / 2.25 / 6.75 / 20.25
+        # (Green 3x Fairway, Ace 3x Green, no guarantee). All
+        # costs are 0 for now (free,
         # set later).
         self.assertEqual(
             [t["id"] for t in cards.PACK_TIERS],
             ["bunker", "rough", "fairway", "green", "ace"])
         self.assertEqual(
             [t["odds_multiplier"] for t in cards.PACK_TIERS],
-            [1.0, 1.5, 2.25, 3.375, 5.0625])
+            [1.0, 1.5, 2.25, 6.75, 20.25])
         self.assertTrue(all(t["cost_credits"] == 0
                             for t in cards.PACK_TIERS))
         self.assertEqual(cards.FREE_PACK_TIER_ID, "bunker")
@@ -397,7 +437,7 @@ class TestCardsPure(unittest.TestCase):
         self.assertIn("crowds cheering in the grandstands", prompt)
         self.assertIn("FULL-BODY", prompt)
         self.assertIn("championship green", prompt)
-        # And it overrides the Tier 2+ course scene: no mountain
+        # And it overrides the Tier 3+ course scene: no mountain
         # / forest / flat-horizon scene line in a bonus prompt.
         tier2 = cards.portrait_prompt(
             features, False, foil_tier=2,

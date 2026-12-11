@@ -4,6 +4,7 @@ import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../widgets/common.dart';
+import '../widgets/player_name.dart';
 import 'player_stats_screen.dart';
 
 /// Admin-only crew management: list all players, see their crew roles, and
@@ -309,7 +310,11 @@ class _CrewManagementScreenState extends State<CrewManagementScreen> {
                     itemBuilder: (ctx, i) {
                       final p = _players![i];
                       return ListTile(
-                        title: Text(_name(p)),
+                        title: PlayerName(
+                          api: _api,
+                          discordId: p.discordId,
+                          displayName: _name(p),
+                        ),
                         subtitle: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [

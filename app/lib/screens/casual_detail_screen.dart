@@ -5,6 +5,7 @@ import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../widgets/common.dart';
 import '../widgets/course_art.dart';
+import '../widgets/player_name.dart';
 import 'altshot_detail_screen.dart';
 import 'casual_form_screen.dart';
 import 'casual_score_entry_screen.dart';
@@ -172,7 +173,11 @@ class _CasualDetailScreenState extends State<CasualDetailScreen> {
       dense: true,
       leading: Text('$rank',
           style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-      title: Text(name),
+      title: PlayerName(
+        api: _api,
+        discordId: (p['discord_id'] ?? p['player_discord_id'] ?? '').toString(),
+        displayName: name,
+      ),
       subtitle: status == 'in_progress'
           ? const Text('Live', style: TextStyle(color: Colors.green))
           : null,
@@ -314,11 +319,14 @@ class _CasualDetailScreenState extends State<CasualDetailScreen> {
               for (final p in tt.players)
                 ListTile(
                   contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.person),
-                  title: Text(p.handleName +
-                      (p.discordId == tt.creatorDiscordId
-                          ? ' (organizer)'
-                          : '')),
+                  title: PlayerName(
+                    api: _api,
+                    discordId: p.discordId,
+                    displayName: p.handleName +
+                        (p.discordId == tt.creatorDiscordId
+                            ? ' (organizer)'
+                            : ''),
+                  ),
                 ),
               if (tt.usesScorecards) ...[
                 const SizedBox(height: 16),
