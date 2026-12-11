@@ -449,6 +449,8 @@ class _FoilDimplesPainter extends CustomPainter {
 }
 
 /// Rarity badge colours, one per tier (gold for Rare, as in the mock).
+/// Mythic (Cayden, 2026-12-10 23:49 MST) is the top rung above
+/// Legendary — a vivid red, the warmest step past Legendary orange.
 Color _rarityColor(String rarity) {
   switch (rarity.toLowerCase()) {
     case 'uncommon':
@@ -459,6 +461,8 @@ Color _rarityColor(String rarity) {
       return const Color(0xFFC084FC);
     case 'legendary':
       return const Color(0xFFF97316);
+    case 'mythic':
+      return const Color(0xFFEF4444);
     case 'common':
     default:
       return const Color(0xFF9CA3AF);

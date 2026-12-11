@@ -1833,6 +1833,13 @@ class TradingCard {
   final String cardSeason;
   final String serial;
   final String rarity;
+
+  /// Base rarity from results (Common/Uncommon/Rare/Epic/Legendary),
+  /// before the foil blend. [rarity] is the DISPLAYED (blended)
+  /// rarity — base + foil tier, capped at Mythic (Cayden,
+  /// 2026-12-10 23:49 MST). Defaults to [rarity] when the server
+  /// does not send base_rarity.
+  final String baseRarity;
   final String edition;
   final String? mintedAt;
   final String? updatedAt;
@@ -1962,6 +1969,7 @@ class TradingCard {
     required this.cardSeason,
     required this.serial,
     required this.rarity,
+    String? baseRarity,
     required this.edition,
     this.mintedAt,
     this.updatedAt,
@@ -1984,7 +1992,7 @@ class TradingCard {
     this.foilTier = 0,
     this.hideStats = false,
     this.statsHidden = false,
-  });
+  }) : baseRarity = baseRarity ?? rarity;
 
   factory TradingCard.fromJson(Map<String, dynamic> j) {
     final statsRaw = j['stats'];
@@ -1999,6 +2007,7 @@ class TradingCard {
       cardSeason: (j['card_season'] ?? 'S1').toString(),
       serial: (j['serial'] ?? '').toString(),
       rarity: (j['rarity'] ?? 'common').toString().toLowerCase(),
+      baseRarity: (j['base_rarity'] as String?)?.toLowerCase(),
       edition: (j['edition'] ?? '1/1').toString(),
       mintedAt: j['minted_at']?.toString(),
       updatedAt: j['updated_at']?.toString(),

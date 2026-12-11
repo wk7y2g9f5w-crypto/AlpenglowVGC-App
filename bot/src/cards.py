@@ -15,7 +15,12 @@ Cayden's rulings (2026-12-09, see the spec in
   one season only. The 5+ top-10s path is season-scoped, parallel to
   Epic's "in a season" (Cayden, 2026-12-09: "5+ top tens become a
   Rare card"); if he later means career-total, the count becomes
-  cumulative.
+  cumulative. That is the BASE rarity. What the card SHOWS is the
+  BLEND (Cayden, 2026-12-10 23:49 MST): displayed rarity = base
+  rarity + foil tier, capped at Mythic (a new display-only top rung
+  above Legendary). The
+  base still drives ladder upgrades and the foil-odds lookup; only
+  the display blends. See blended_rarity().
 - Stats come from Golf+'s round-stats endpoint and are a frozen snapshot
   at mint time. Rounds played / holes / shots are deliberately NOT on the
   card (Cayden, 2026-12-09).
@@ -43,14 +48,45 @@ from datetime import datetime, timezone
 
 CARD_SEASON = "S1"
 
-RARITIES = ("common", "uncommon", "rare", "epic", "legendary")
+RARITIES = ("common", "uncommon", "rare", "epic", "legendary", "mythic")
+# The results ladder (no Mythic): the BASE rarity a card is stored
+# with. Mythic is display-only — a base can never be Mythic; it is
+# reached only when the foil bump carries the display to the cap.
+BASE_RARITIES = ("common", "uncommon", "rare", "epic", "legendary")
 RARITY_LABELS = {
     "common": "Common",
     "uncommon": "Uncommon",
     "rare": "Rare",
     "epic": "Epic",
     "legendary": "Legendary",
+    "mythic": "Mythic",
 }
+
+
+def blended_rarity(base_rarity, foil_tier) -> str:
+    """Displayed rarity for a card (Cayden, 2026-12-10 23:49 MST):
+    base rarity + foil tier, capped at Mythic.
+
+    The foil tier IS a rarity bump: Tier 1 lifts one rung, Tier 2
+    two, Tier 3 three, Tier 4 four. Common + T4 lands on
+    Legendary; Rare + T3 lands on Mythic; Epic (always at least
+    T1) always shows at least Legendary; Legendary (always at
+    least T2) always shows Mythic. No foil (tier 0) shows the base
+    unchanged. An unknown base falls back to Common; a Mythic base
+    (which the stored base can never be) stays Mythic."""
+    base = (base_rarity or "common").lower()
+    if base == "mythic":
+        return "mythic"
+    if base not in BASE_RARITIES:
+        base = "common"
+    try:
+        bump = int(foil_tier or 0)
+    except (TypeError, ValueError):
+        bump = 0
+    if bump <= 0:
+        return base
+    idx = min(len(RARITIES) - 1, BASE_RARITIES.index(base) + bump)
+    return RARITIES[idx]
 
 # Seeded avatar traits (Josh golf-ball-head style). Cap/jersey colours
 # start with the GGA team colours; the full combination + serial is what
@@ -760,20 +796,23 @@ def rarity_for_finishes(best_position, wins_by_season,
 # full textures, a premium gold dimpled border and silver-hue foil.
 # Roll each tier independently from highest (T4) to lowest (T1);
 # the card gets the highest tier it hits; if none hit, no foil.
-# Per-tier roll chances (1 in N) by card rarity:
-#   Common:    T1 1/24, T2 1/48, T3 1/175, T4 1/230
-#   Uncommon:    NO FOIL — Uncommon cards never roll for any tier
-#              (Cayden, 2026-12-10 14:45 MST)
-#   Rare:      T1 1/8,  T2 1/15, T3 1/32,  T4 1/90
+# Per-tier roll chances (1 in N) by card rarity — final tables
+# (Cayden, 2026-12-10 23:48 MST): Uncommon takes the OLD Common
+# odds, Common's odds are HALVED from that (the old "Uncommon
+# never foils" carve-out is gone — every rarity can pull a foil,
+# and rolls can still miss). The foil tier is also a RARITY bump
+# (Cayden, 2026-12-10 23:49 MST): displayed rarity = base rarity
+# + foil tier, capped at Mythic — see blended_rarity().
+#   Common:    T1 1/48,  T2 1/96,  T3 1/350, T4 1/460
+#   Uncommon:  T1 1/24,  T2 1/48,  T3 1/175, T4 1/230
+#   Rare:      T1 1/8,   T2 1/15,  T3 1/32,  T4 1/90
 #   Epic:      T1 1/1 (guaranteed at least T1), T2 1/5, T3 1/25,
 #              T4 1/75
 #   Legendary: T2 1/1 (guaranteed at least T2, no T1), T3 1/10,
 #              T4 1/25
 FOIL_TIER_ODDS = {
-    "common": {4: 230, 3: 175, 2: 48, 1: 24},
-    # Uncommon never foils (Cayden, 2026-12-10 14:45 MST): the
-    # empty table means roll_foil_tier returns 0 without rolling.
-    "uncommon": {},
+    "common": {4: 460, 3: 350, 2: 96, 1: 48},
+    "uncommon": {4: 230, 3: 175, 2: 48, 1: 24},
     "rare": {4: 90, 3: 32, 2: 15, 1: 8},
     "epic": {4: 75, 3: 25, 2: 5, 1: 1},
     "legendary": {4: 25, 3: 10, 2: 1},
@@ -863,11 +902,14 @@ def roll_foil_tier(rarity, pack_multiplier=1.0, rng=None) -> int:
 
     Rolls each tier independently from highest (T4) to lowest
     (T1) and returns the highest tier hit, or 0 for no foil.
-    Epic is guaranteed at least T1 (its T1 chance is 1/1) and
-    Legendary at least T2 (its T2 chance is 1/1, and it has no T1
-    roll). Foil is purely visual — it never changes stats or
-    serial — and it is re-determined whenever rarity is (ladder
-    upgrade, regen, re-pull). ``rng`` is injectable (a
+    Every rarity can roll — including Uncommon (old Common odds)
+    and Common (halved odds) — and a roll can still miss. Epic is
+    guaranteed at least T1 (its T1 chance is 1/1) and Legendary
+    at least T2 (its T2 chance is 1/1, and it has no T1 roll).
+    Foil never changes stats or serial, but it lifts the
+    DISPLAYED rarity (base + tier, capped at Mythic — see
+    blended_rarity), and it is re-determined whenever rarity is
+    (ladder upgrade, regen, re-pull). ``rng`` is injectable (a
     random.Random, or a fake with random()) so tests can force
     the roll without statistics; it defaults to the ``random``
     module. An unknown rarity falls back to the Common table.
@@ -875,8 +917,8 @@ def roll_foil_tier(rarity, pack_multiplier=1.0, rng=None) -> int:
     ``pack_multiplier`` (Cayden, 2026-12-10 23:01 MST) is the
     pack tier's odds multiplier — Bunker 1x, Rough 1.5x, Fairway
     2.25x, Green 3.375x, Ace 5.0625x (each tier 1.5x the last).
-    It DIVIDES each tier's odds denominator: a 1-in-24 chance at
-    1.5x becomes 1-in-16, at 5.0625x about 1-in-4.74. A chance
+    It DIVIDES each tier's odds denominator: a 1-in-48 chance at
+    1.5x becomes 1-in-32, at 5.0625x about 1-in-9.48. A chance
     that reaches 1 is a guarantee (capped, never over 1). Mint,
     ladder upgrades and the Cayden-only regen always roll at 1x
     (Bunker); only re-pulls use a higher multiplier, and only

@@ -141,7 +141,10 @@ class TestCardsPure(unittest.TestCase):
         # rolled independently from highest (T4) to lowest (T1);
         # the card gets the highest tier it hits, or 0 for no
         # foil. Epic is guaranteed at least T1, Legendary at least
-        # T2, Uncommon never foils. The roll is forced with a fake
+        # T2. Every rarity can roll — Uncommon takes the old
+        # Common odds and Common's odds are halved from that
+        # (Cayden, 2026-12-10 23:48 MST; the old "Uncommon never
+        # foils" carve-out is gone). The roll is forced with a fake
         # RNG (random() values), never statistics.
         class FixedRandom:
             def __init__(self, values):
@@ -162,14 +165,11 @@ class TestCardsPure(unittest.TestCase):
         leg = FixedRandom([0.99, 0.99, 0.0])
         self.assertEqual(cards.roll_foil_tier("legendary", rng=leg), 2)
         self.assertEqual(leg.calls, 3)
-        # Uncommon never rolls at all (Cayden, 2026-12-10 14:45
-        # MST: no foil for Uncommon).
-        class NeverRolls:
-            def random(self):
-                raise AssertionError("no roll for Uncommon")
-
-        self.assertEqual(
-            cards.roll_foil_tier("uncommon", rng=NeverRolls()), 0)
+        # Uncommon rolls with the old Common odds (T1 1/24): T4 /
+        # T3 / T2 miss, T1 hits -> 1, all four rolls made.
+        unc = FixedRandom([0.99, 0.99, 0.99, 0.0])
+        self.assertEqual(cards.roll_foil_tier("uncommon", rng=unc), 1)
+        self.assertEqual(unc.calls, 4)
         # Highest tier hit wins: Common, T4 miss, T3 hit -> T3,
         # and the T2/T1 rolls never happen.
         hit3 = FixedRandom([0.99, 0.0])
@@ -184,8 +184,13 @@ class TestCardsPure(unittest.TestCase):
         miss = FixedRandom([0.99, 0.99, 0.99, 0.99])
         self.assertEqual(cards.roll_foil_tier("common", rng=miss), 0)
         self.assertEqual(miss.calls, 4)
-        # The tables are the ruled odds (Common / Rare / Epic /
-        # Legendary); unknown rarities fall back to Common.
+        # The tables are the ruled odds (Common halved, Uncommon
+        # = old Common, Rare / Epic / Legendary unchanged);
+        # unknown rarities fall back to Common.
+        self.assertEqual(cards.FOIL_TIER_ODDS["common"],
+                         {4: 460, 3: 350, 2: 96, 1: 48})
+        self.assertEqual(cards.FOIL_TIER_ODDS["uncommon"],
+                         {4: 230, 3: 175, 2: 48, 1: 24})
         self.assertEqual(cards.FOIL_TIER_ODDS["rare"],
                          {4: 90, 3: 32, 2: 15, 1: 8})
         self.assertEqual(cards.FOIL_TIER_ODDS["epic"],
@@ -198,12 +203,54 @@ class TestCardsPure(unittest.TestCase):
         # The default RNG works (an int tier 0-4).
         self.assertIn(cards.roll_foil_tier("common"), (0, 1, 2, 3, 4))
 
+    def test_blended_rarity(self):
+        # Rarity/foil blend (Cayden, 2026-12-10 23:49 MST):
+        # displayed rarity = base rarity + foil tier, capped at
+        # Mythic. Common + T4 lands on Legendary, Rare + T3 lands
+        # on Mythic, Epic (always at least T1) always shows at
+        # least Legendary, Legendary (always at least T2) always
+        # shows Mythic. No foil shows the base unchanged.
+        b = cards.blended_rarity
+        for base in ("common", "uncommon", "rare", "epic",
+                     "legendary"):
+            self.assertEqual(b(base, 0), base)
+        self.assertEqual(b("common", 1), "uncommon")
+        self.assertEqual(b("common", 2), "rare")
+        self.assertEqual(b("common", 3), "epic")
+        self.assertEqual(b("common", 4), "legendary")
+        self.assertEqual(b("uncommon", 1), "rare")
+        self.assertEqual(b("uncommon", 2), "epic")
+        self.assertEqual(b("uncommon", 3), "legendary")
+        self.assertEqual(b("uncommon", 4), "mythic")
+        self.assertEqual(b("rare", 1), "epic")
+        self.assertEqual(b("rare", 2), "legendary")
+        self.assertEqual(b("rare", 3), "mythic")
+        self.assertEqual(b("rare", 4), "mythic")
+        self.assertEqual(b("epic", 1), "legendary")
+        self.assertEqual(b("epic", 2), "mythic")
+        self.assertEqual(b("epic", 4), "mythic")
+        self.assertEqual(b("legendary", 1), "mythic")
+        self.assertEqual(b("legendary", 2), "mythic")
+        self.assertEqual(b("legendary", 4), "mythic")
+        # Unknown bases fall back to Common; None foil is no
+        # foil; a Mythic value passed back in stays Mythic.
+        self.assertEqual(b("bogus", 1), "uncommon")
+        self.assertEqual(b("common", None), "common")
+        self.assertEqual(b("mythic", 4), "mythic")
+        # The ladder itself: Mythic sits above Legendary, and
+        # the base ladder has no Mythic.
+        self.assertEqual(cards.RARITIES[-1], "mythic")
+        self.assertEqual(cards.BASE_RARITIES,
+                         ("common", "uncommon", "rare", "epic",
+                          "legendary"))
+        self.assertEqual(cards.RARITY_LABELS["mythic"], "Mythic")
+
     def test_roll_foil_tier_pack_multiplier(self):
         # Pack-tier odds multiplier (Cayden, 2026-12-10 23:01
         # MST): each tier is 1.5x the last — Bunker 1x, Rough
         # 1.5x, Fairway 2.25x, Green 3.375x, Ace 5.0625x. The
         # multiplier divides each tier's odds denominator: Common
-        # T1 1/24 at 1.5x is 1/16, at 5.0625x about 1/4.74. A
+        # T1 1/48 at 1.5x is 1/32, at 5.0625x about 1/9.48. A
         # chance that reaches 1 is a guarantee (capped). Forced
         # with a fake RNG, never statistics.
         class FixedRandom:
@@ -213,30 +260,30 @@ class TestCardsPure(unittest.TestCase):
             def random(self):
                 return self.values.pop(0)
 
-        # Common T1 at 1.5x: T4 1.5/230, T3 1.5/175, T2 1.5/48,
-        # T1 1.5/24 = 0.0625. Values above each threshold until
+        # Common T1 at 1.5x: T4 1.5/460, T3 1.5/350, T2 1.5/96,
+        # T1 1.5/48 = 0.03125. Values above each threshold until
         # T1, then below it -> tier 1.
-        roll = FixedRandom([0.99, 0.99, 0.99, 0.05])
+        roll = FixedRandom([0.99, 0.99, 0.99, 0.03])
         self.assertEqual(
             cards.roll_foil_tier("common", pack_multiplier=1.5,
                                  rng=roll),
             1)
-        # Same values at 1x: T1 chance is 1/24 ≈ 0.0417, so 0.05
+        # Same values at 1x: T1 chance is 1/48 ≈ 0.0208, so 0.03
         # misses -> no foil.
-        roll = FixedRandom([0.99, 0.99, 0.99, 0.05])
+        roll = FixedRandom([0.99, 0.99, 0.99, 0.03])
         self.assertEqual(
             cards.roll_foil_tier("common", pack_multiplier=1.0,
                                  rng=roll),
             0)
-        # Common T1 at Ace (5.0625x): chance 5.0625/24 ≈ 0.211 —
-        # 0.20 hits T1 (after missing the higher tiers).
-        roll = FixedRandom([0.99, 0.99, 0.99, 0.20])
+        # Common T1 at Ace (5.0625x): chance 5.0625/48 ≈ 0.105 —
+        # 0.10 hits T1 (after missing the higher tiers).
+        roll = FixedRandom([0.99, 0.99, 0.99, 0.10])
         self.assertEqual(
             cards.roll_foil_tier("common", pack_multiplier=5.0625,
                                  rng=roll),
             1)
-        # 0.22 misses at Ace (0.22 > 0.2109) -> no foil.
-        roll = FixedRandom([0.99, 0.99, 0.99, 0.22])
+        # 0.11 misses at Ace (0.11 > 0.1055) -> no foil.
+        roll = FixedRandom([0.99, 0.99, 0.99, 0.11])
         self.assertEqual(
             cards.roll_foil_tier("common", pack_multiplier=5.0625,
                                  rng=roll),
@@ -484,7 +531,7 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
             self.db_path, GUILD, "111", "Alice")
         self.assertTrue(created1)
         self.assertEqual(card1["serial"], "GGA-S1-0001")
-        self.assertEqual(card1["rarity"], "common")
+        self.assertEqual(card1["base_rarity"], "common")
         self.assertEqual(card1["edition"], "1/1")
         self.assertEqual(card1["golfplus_username"], "Alice")
         self.assertEqual(card1["avatar_traits"],
@@ -829,11 +876,11 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
         sid = await self._season_with_points()
         card, _ = await db.mint_player_card(self.db_path, GUILD, "7",
                                             "Seven")
-        self.assertEqual(card["rarity"], "common")
+        self.assertEqual(card["base_rarity"], "common")
         await db.record_season_points(self.db_path, sid, 1,
                                       [("7", 1, 20)])
         refreshed = await db.refresh_card_rarity(self.db_path, GUILD, "7")
-        self.assertEqual(refreshed["rarity"], "rare")
+        self.assertEqual(refreshed["base_rarity"], "rare")
         self.assertEqual(refreshed["serial"], card["serial"])
         self.assertEqual(refreshed["id"], card["id"])
         self.assertIsNone(await db.refresh_card_rarity(
@@ -849,9 +896,9 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
             self.db_path, GUILD, ["7", "8", "nobody"])
         self.assertEqual(changed, 2)
         self.assertEqual((await db.get_player_card(
-            self.db_path, GUILD, "7"))["rarity"], "rare")
+            self.db_path, GUILD, "7"))["base_rarity"], "rare")
         self.assertEqual((await db.get_player_card(
-            self.db_path, GUILD, "8"))["rarity"], "uncommon")
+            self.db_path, GUILD, "8"))["base_rarity"], "uncommon")
 
     async def test_refresh_rarity_upgrade_snapshots_old_version(self):
         # The version BEFORE the ladder upgrade is saved as its own
@@ -861,7 +908,7 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
         stats = cards.parse_pro_stats(RANKS_PAYLOAD)
         card, _ = await db.mint_player_card(self.db_path, GUILD, "7",
                                             "Seven", stats=stats)
-        self.assertEqual(card["rarity"], "common")
+        self.assertEqual(card["base_rarity"], "common")
         await db.save_generated_portrait(self.db_path, GUILD, "7",
                                          b"portrait-bytes", "image/png")
         portrait = await db.get_generated_portrait(self.db_path, GUILD,
@@ -870,7 +917,7 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
                                       [("7", 1, 20)])
         refreshed = await db.refresh_card_rarity(self.db_path, GUILD,
                                                  "7")
-        self.assertEqual(refreshed["rarity"], "rare")
+        self.assertEqual(refreshed["base_rarity"], "rare")
         self.assertEqual(refreshed["serial"], card["serial"])
         versions = await db.list_card_versions(self.db_path, GUILD,
                                                "7")
@@ -890,7 +937,7 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
         await db.mint_player_card(self.db_path, GUILD, "7", "Seven")
         refreshed = await db.refresh_card_rarity(self.db_path, GUILD,
                                                  "7")
-        self.assertEqual(refreshed["rarity"], "common")
+        self.assertEqual(refreshed["base_rarity"], "common")
         self.assertEqual(await db.list_card_versions(self.db_path,
                                                      GUILD, "7"), [])
         # Still nothing after a second no-change refresh.
@@ -909,9 +956,9 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
             self.db_path, GUILD, ["7", "8", "nobody"])
         self.assertEqual(changed, 1)
         self.assertEqual((await db.get_player_card(
-            self.db_path, GUILD, "7"))["rarity"], "rare")
+            self.db_path, GUILD, "7"))["base_rarity"], "rare")
         self.assertEqual((await db.get_player_card(
-            self.db_path, GUILD, "8"))["rarity"], "common")
+            self.db_path, GUILD, "8"))["base_rarity"], "common")
         versions7 = await db.list_card_versions(self.db_path, GUILD,
                                                 "7")
         self.assertEqual(len(versions7), 1)
@@ -952,8 +999,11 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
         sid = await self._season_with_points()
         card, _ = await db.mint_player_card(
             self.db_path, GUILD, "7", "Seven")
-        self.assertEqual(card["rarity"], "common")
+        self.assertEqual(card["base_rarity"], "common")
         minted_tier = card["foil_tier"]
+        # The JSON rarity is the BLEND: base + foil tier.
+        self.assertEqual(card["rarity"],
+                         cards.blended_rarity("common", minted_tier))
         # Two wins in the season -> Epic.
         await db.record_season_points(self.db_path, sid, 1,
                                       [("7", 1, 20)])
@@ -961,7 +1011,12 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
                                       [("7", 1, 20)])
         refreshed = await db.refresh_card_rarity(self.db_path, GUILD,
                                                  "7")
-        self.assertEqual(refreshed["rarity"], "epic")
+        self.assertEqual(refreshed["base_rarity"], "epic")
+        # Blend: Epic base + at least Tier 1 shows at least
+        # Legendary.
+        self.assertEqual(refreshed["rarity"],
+                         cards.blended_rarity(
+                             "epic", refreshed["foil_tier"]))
         self.assertGreaterEqual(refreshed["foil_tier"], 1)
         versions = await db.list_card_versions(self.db_path, GUILD,
                                                "7")
@@ -988,7 +1043,7 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
                                return_value=0):
             refreshed = await db.refresh_card_rarity(
                 self.db_path, GUILD, "7")
-        self.assertEqual(refreshed["rarity"], "rare")
+        self.assertEqual(refreshed["base_rarity"], "rare")
         self.assertEqual(refreshed["foil_tier"], 0)
         versions = await db.list_card_versions(self.db_path, GUILD,
                                                "7")
@@ -1025,7 +1080,12 @@ class TestCardDb(unittest.IsolatedAsyncioTestCase):
                                        "card_regen")
         regenerated = await db.regenerate_card_stats(
             self.db_path, GUILD, "7", stats)
-        self.assertEqual(regenerated["rarity"], "epic")
+        self.assertEqual(regenerated["base_rarity"], "epic")
+        # Blend: Epic base + at least Tier 1 shows at least
+        # Legendary.
+        self.assertEqual(regenerated["rarity"],
+                         cards.blended_rarity(
+                             "epic", regenerated["foil_tier"]))
         # Epic guarantees at least Tier 1 (real roll, no mock).
         self.assertGreaterEqual(regenerated["foil_tier"], 1)
         versions = await db.list_card_versions(self.db_path, GUILD,

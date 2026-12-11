@@ -82,7 +82,7 @@ class CardsApiTestCase(ApiTestCase):
         self.assertTrue(body["created"])
         card = body["card"]
         self.assertEqual(card["serial"], "GGA-S1-0001")
-        self.assertEqual(card["rarity"], "common")
+        self.assertEqual(card["base_rarity"], "common")
         self.assertEqual(card["edition"], "1/1")
         self.assertEqual(card["golfplus_username"], "Alumec")
         self.assertEqual(card["stats"]["pro_handicap_display"], "+4.687")
@@ -127,6 +127,32 @@ class CardsApiTestCase(ApiTestCase):
             r = self._mint("456")
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["card"]["foil_tier"], 0)
+
+    def test_mint_card_json_blends_rarity_with_foil(self):
+        # Rarity/foil blend (Cayden, 2026-12-10 23:49 MST): the
+        # card JSON carries the DISPLAYED (blended) rarity in
+        # "rarity" and the results-ladder base in "base_rarity".
+        # Common base + forced Tier 3 foil shows as Epic.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        with mock.patch.object(db.cards, "roll_foil_tier",
+                               return_value=3):
+            r = self._mint("123")
+        self.assertEqual(r.status_code, 200, r.text)
+        card = r.json()["card"]
+        self.assertEqual(card["base_rarity"], "common")
+        self.assertEqual(card["foil_tier"], 3)
+        self.assertEqual(card["rarity"], "epic")
+        # No foil: displayed == base.
+        self._seed_profile(uid="456", username="Plain",
+                           golf_user_id=999998)
+        with mock.patch.object(db.cards, "roll_foil_tier",
+                               return_value=0):
+            r = self._mint("456")
+        self.assertEqual(r.status_code, 200, r.text)
+        card = r.json()["card"]
+        self.assertEqual(card["base_rarity"], "common")
+        self.assertEqual(card["rarity"], "common")
 
     def test_mint_alumec_card_no_longer_carries_josh_portrait(self):
         # Josh un-placed (Cayden, 2026-12-10): Alumec's minted card
@@ -381,7 +407,7 @@ class CardsApiTestCase(ApiTestCase):
         self._seed_profile()
         self._fake_stats(RANKS_PAYLOAD)
         card = self._mint("123").json()["card"]
-        self.assertEqual(card["rarity"], "rare")
+        self.assertEqual(card["base_rarity"], "rare")
 
     def test_mint_rarity_five_top_tens_one_season_is_rare(self):
         sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
@@ -393,7 +419,7 @@ class CardsApiTestCase(ApiTestCase):
         self._seed_profile()
         self._fake_stats(RANKS_PAYLOAD)
         card = self._mint("123").json()["card"]
-        self.assertEqual(card["rarity"], "rare")
+        self.assertEqual(card["base_rarity"], "rare")
 
     def test_mint_rarity_four_top_tens_stays_uncommon(self):
         sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
@@ -404,7 +430,7 @@ class CardsApiTestCase(ApiTestCase):
         self._seed_profile()
         self._fake_stats(RANKS_PAYLOAD)
         card = self._mint("123").json()["card"]
-        self.assertEqual(card["rarity"], "uncommon")
+        self.assertEqual(card["base_rarity"], "uncommon")
 
     def test_mint_rarity_top_tens_split_across_league_seasons_rare(self):
         sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
@@ -422,7 +448,7 @@ class CardsApiTestCase(ApiTestCase):
         self._seed_profile()
         self._fake_stats(RANKS_PAYLOAD)
         card = self._mint("123").json()["card"]
-        self.assertEqual(card["rarity"], "rare")
+        self.assertEqual(card["base_rarity"], "rare")
 
     # -- mint by username (in-app, no Discord verification) --------
     GOLF_USER = {"userId": 1341525, "username": "Alumec",
@@ -568,7 +594,7 @@ class CardsApiTestCase(ApiTestCase):
         other = self.client.get("/api/players/123/card",
                                 headers=self.h("456")).json()["card"]
         self.assertTrue(other["stats_hidden"])
-        self.assertEqual(other["rarity"], "common")
+        self.assertEqual(other["base_rarity"], "common")
         self.assertEqual(other["stats"]["pro_handicap_display"],
                          "+4.687")
         self.assertEqual(other["stats"]["strokes_gained"], 8.26)
@@ -617,7 +643,7 @@ class CardsApiTestCase(ApiTestCase):
         self._fake_stats(None)  # Golf+ unreachable at mint time.
         card = self._mint("123").json()["card"]
         self.assertTrue(card["stats"]["partial"])
-        self.assertEqual(card["rarity"], "common")
+        self.assertEqual(card["base_rarity"], "common")
         # A win lands after mint: rarity must NOT recompute on
         # refresh — a minted card is locked (Cayden, 2026-12-10).
         sid = run(db.create_season(self.db_path, GUILD, "Fall 2026",
@@ -633,7 +659,7 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(refreshed["serial"], "GGA-S1-0001")
         self.assertFalse(refreshed["stats"]["partial"])
         self.assertEqual(refreshed["stats"]["strokes_gained"], 8.26)
-        self.assertEqual(refreshed["rarity"], "common")
+        self.assertEqual(refreshed["base_rarity"], "common")
 
     def test_crew_refresh_is_idempotent(self):
         self._seed_profile()
@@ -734,7 +760,7 @@ class CardsApiTestCase(ApiTestCase):
         self._seed_profile()
         self._fake_stats(RANKS_PAYLOAD)
         card = self._mint("123").json()["card"]
-        self.assertEqual(card["rarity"], "common")
+        self.assertEqual(card["base_rarity"], "common")
         self.assertEqual(card["stats"]["strokes_gained"], 8.26)
         # Golf+ stats move and a win lands after mint: the regen
         # rewrites the frozen snapshot AND recomputes rarity.
@@ -753,7 +779,7 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(regenerated["stats"]["strokes_gained"], 5.5)
         self.assertEqual(
             regenerated["stats"]["pro_handicap_display"], "+2")
-        self.assertEqual(regenerated["rarity"], "rare")
+        self.assertEqual(regenerated["base_rarity"], "rare")
 
     def test_regen_non_owner_403_including_crew(self):
         self._seed_profile()
@@ -833,7 +859,7 @@ class CardsApiTestCase(ApiTestCase):
         self._fake_stats(RANKS_PAYLOAD)
         card = self._mint("123").json()["card"]
         self.assertEqual(card["stats"]["strokes_gained"], 8.26)
-        self.assertEqual(card["rarity"], "common")
+        self.assertEqual(card["base_rarity"], "common")
         run(db.save_generated_portrait(self.db_path, GUILD, "123",
                                        b"portrait-bytes", "image/png"))
         portrait = run(db.get_generated_portrait(self.db_path, GUILD,
@@ -848,7 +874,7 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(r.status_code, 200, r.text)
         live = r.json()["card"]
         self.assertEqual(live["stats"]["strokes_gained"], 5.5)
-        self.assertEqual(live["rarity"], "rare")
+        self.assertEqual(live["base_rarity"], "rare")
         versions = run(db.list_card_versions(self.db_path, GUILD,
                                              "123"))
         self.assertEqual(len(versions), 1)
@@ -892,7 +918,12 @@ class CardsApiTestCase(ApiTestCase):
         r = self._regen("123")
         self.assertEqual(r.status_code, 200, r.text)
         live = r.json()["card"]
-        self.assertEqual(live["rarity"], "epic")
+        self.assertEqual(live["base_rarity"], "epic")
+        # Blend: Epic base + at least Tier 1 shows at least
+        # Legendary.
+        self.assertEqual(live["rarity"],
+                         db.cards.blended_rarity(
+                             "epic", live["foil_tier"]))
         self.assertGreaterEqual(live["foil_tier"], 1)
         versions = run(db.list_card_versions(self.db_path, GUILD,
                                              "123"))
@@ -947,7 +978,7 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(len(charges), 1)  # the free regen's 0 row
         self.assertEqual(charges[0]["amount"], 0)
         card = run(db.get_player_card(self.db_path, GUILD, "123"))
-        self.assertEqual(card["rarity"], "common")
+        self.assertEqual(card["base_rarity"], "common")
         self.assertEqual(card["stats"]["strokes_gained"], 8.26)
         # And the paid regen is still available once he can pay:
         # lower the price below his 1,000-credit balance and it goes
@@ -1167,7 +1198,7 @@ class CardsApiTestCase(ApiTestCase):
         self._seed_profile()
         self._fake_stats(RANKS_PAYLOAD)
         card = self._mint("123").json()["card"]
-        self.assertEqual(card["rarity"], "common")
+        self.assertEqual(card["base_rarity"], "common")
         self.assertEqual(card["stats"]["strokes_gained"], 8.26)
         self.assertEqual(card["repull_cost_credits"], 0)
         self.assertEqual(card["free_repulls_available"], 0)
@@ -1195,7 +1226,9 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(repulled["stats"]["strokes_gained"], 5.5)
         self.assertEqual(
             repulled["stats"]["pro_handicap_display"], "+2")
-        self.assertEqual(repulled["rarity"], "rare")
+        self.assertEqual(repulled["base_rarity"], "rare")
+        # Blend: Rare base + mocked Tier 1 foil shows as Epic.
+        self.assertEqual(repulled["rarity"], "epic")
         self.assertEqual(repulled["foil_tier"], 1)
         # The free grant is consumed: none left for this player.
         self.assertEqual(repulled["free_repulls_available"], 0)

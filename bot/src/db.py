@@ -2290,6 +2290,16 @@ def card_to_json(row: dict | None) -> dict | None:
     # Foil tier (Cayden, 2026-12-10 14:41 MST): 0 = no foil, 1-4.
     # 0 when the column is missing (pre-migration rows).
     row["foil_tier"] = int(row.get("foil_tier") or 0)
+    # Rarity/foil blend (Cayden, 2026-12-10 23:49 MST): the row's
+    # stored `rarity` is the BASE rarity from results; the JSON
+    # `rarity` is the DISPLAYED (blended) rarity — base + foil
+    # tier, capped at Mythic — and `base_rarity` carries the base.
+    # Existing clients reading `rarity` keep working and show the
+    # blend; server-side logic that compares rarities must use
+    # `base_rarity`, never this blended value.
+    row["base_rarity"] = (row.get("rarity") or "common").lower()
+    row["rarity"] = cards.blended_rarity(row["base_rarity"],
+                                         row["foil_tier"])
     # Bundled generated portrait, when one exists for this player
     # (cards.AVATAR_PORTRAITS). None -> the app shows the trait-drawn
     # placeholder.
@@ -3391,9 +3401,10 @@ async def mint_player_card(db_path, guild_id, discord_id: str,
     guild_id = str(guild_id)
     rarity = await compute_card_rarity(db_path, guild_id, discord_id)
     # Foil tier (Cayden, 2026-12-10 14:41 MST): rolled once at
-    # mint from the rarity odds table (Uncommon never foils). The
-    # card never re-rolls its tier except when rarity is
-    # re-determined.
+    # mint from the rarity odds table. The card never re-rolls its
+    # tier except when rarity is re-determined. The tier also
+    # lifts the DISPLAYED rarity (base + tier, capped at Mythic);
+    # the stored rarity stays the base.
     foil_tier = cards.roll_foil_tier(rarity)
     if featured is not None:
         featured = cards.validate_featured(featured)
@@ -3479,7 +3490,11 @@ async def refresh_card_rarity(db_path, guild_id, discord_id: str,
     if card is None:
         return None
     rarity = await compute_card_rarity(db_path, guild_id, discord_id)
-    if rarity != card["rarity"]:
+    # Compare BASE rarities: card["rarity"] is the BLENDED display
+    # rarity (base + foil tier), so comparing the computed base
+    # against it would fire a spurious "upgrade" whenever the card
+    # has any foil at all.
+    if rarity != card["base_rarity"]:
         # History first (Cayden, 2026-12-10): the version BEFORE the
         # change is saved as its own copy, so the old card survives
         # for collections. Snapshot before the UPDATE, never after —
@@ -3524,7 +3539,11 @@ async def refresh_card_rarities_for_players(db_path, guild_id,
                 continue
             after = await refresh_card_rarity(db_path, guild_id,
                                               discord_id)
-            if after is not None and after["rarity"] != before["rarity"]:
+            # BASE rarities: the JSON "rarity" is the blended
+            # display value, which can move on a foil re-roll
+            # alone — only a base change counts here.
+            if (after is not None
+                    and after["base_rarity"] != before["base_rarity"]):
                 changed += 1
         except Exception:
             continue
@@ -3777,7 +3796,10 @@ async def snapshot_card_version(db_path, guild_id, discord_id: str,
         (str(guild_id), discord_id, card_season, card["serial"],
          json.dumps(card.get("stats"))
          if card.get("stats") is not None else None,
-         card["rarity"], int(card.get("foil_tier") or 0),
+         # The snapshot stores the BASE rarity + foil tier (the
+         # display recomputes the blend from those two); card
+         # ["rarity"] is the blended display value, never stored.
+         card["base_rarity"], int(card.get("foil_tier") or 0),
          json.dumps(card.get("featured"))
          if card.get("featured") is not None else None,
          portrait_version, card.get("avatar_asset"), reason,

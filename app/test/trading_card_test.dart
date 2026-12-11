@@ -159,6 +159,26 @@ void main() {
     expect(find.text('PERSONAL BESTS'), findsNothing);
   });
 
+  testWidgets('mythic card shows the MYTHIC badge in the top colour',
+      (WidgetTester tester) async {
+    // Rarity/foil blend (Cayden, 2026-12-10 23:49 MST): a
+    // Legendary base + Tier 2 foil displays as Mythic — the new
+    // top rung above Legendary. The JSON carries both the blended
+    // rarity and the base.
+    final json = _alumecCardJson()
+      ..['rarity'] = 'mythic'
+      ..['base_rarity'] = 'legendary'
+      ..['foil_tier'] = 2;
+    final card = TradingCard.fromJson(json);
+    expect(card.rarity, 'mythic');
+    expect(card.rarityLabel, 'MYTHIC');
+    expect(card.baseRarity, 'legendary');
+    await _pumpCard(tester, card);
+
+    expect(find.text('MYTHIC'), findsOneWidget);
+    expect(find.text('RARE'), findsNothing);
+  });
+
   testWidgets('tap flips to the back with the full stat breakdown',
       (WidgetTester tester) async {
     final card = TradingCard.fromJson(_alumecCardJson());
@@ -294,6 +314,8 @@ void main() {
   test('model parsing is defensive on empty payloads', () {
     final card = TradingCard.fromJson({});
     expect(card.rarity, 'common');
+    // base_rarity defaults to the displayed rarity when absent.
+    expect(card.baseRarity, 'common');
     expect(card.seasonLabel, 'SEASON 1');
     expect(card.stats, isNull);
     expect(card.featured, isNull);
