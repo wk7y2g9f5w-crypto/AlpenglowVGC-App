@@ -706,11 +706,12 @@ class _CardFace extends StatelessWidget {
   bool get _isFullArt => card.foilTier >= 3;
 
   /// Border thickness: the dimpled rings are thicker so the
-  /// dimples read (Tier 2 white golf ball 6px, Tier 4 gold
-  /// 5px); the plain glossy/rainbow edges stay 2px.
+  /// dimples read (Tier 2 white golf ball 12px, Tier 4 gold
+  /// 10px — both doubled, Cayden, 2026-12-11); the plain
+  /// glossy/rainbow edges stay 2px.
   double get _foilBorderWidth => switch (card.foilTier) {
-        2 => 6,
-        4 => 5,
+        2 => 12,
+        4 => 10,
         _ => 2,
       };
 

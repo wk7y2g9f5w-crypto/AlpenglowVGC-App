@@ -901,7 +901,7 @@ void main() {
     expect(find.byKey(const Key('foil-dimples')), findsNothing);
     expect(find.byKey(const Key('foil-shimmer')), findsOneWidget);
     expect(find.byKey(const Key('foil-nameplate')), findsOneWidget);
-    // Off-white neutral ring, 6px so the dimples read small.
+    // Off-white neutral ring, doubled to 12px (Cayden, 2026-12-11).
     expect(_gradientColors(tester, 'foil-border'), const [
       Color(0xFFD9D9D9),
       Color(0xFFFFFFFF),
@@ -912,7 +912,7 @@ void main() {
     expect(
         tester
             .widgetList<Padding>(find.byType(Padding))
-            .any((w) => w.padding == const EdgeInsets.all(6)),
+            .any((w) => w.padding == const EdgeInsets.all(12)),
         isTrue);
     // Foil identical to Tier 1: same shine, stops, nameplate.
     final shine = _shineGradient(tester);
@@ -1002,7 +1002,13 @@ void main() {
     expect(find.byKey(const Key('foil-dimples')), findsOneWidget);
     expect(find.byKey(const Key('foil-shimmer')), findsOneWidget);
     expect(find.byKey(const Key('foil-nameplate')), findsOneWidget);
-    // Gold border, purple-and-gold nameplate.
+    // Gold border doubled to 10px (Cayden, 2026-12-11),
+    // purple-and-gold nameplate.
+    expect(
+        tester
+            .widgetList<Padding>(find.byType(Padding))
+            .any((w) => w.padding == const EdgeInsets.all(10)),
+        isTrue);
     expect(_gradientColors(tester, 'foil-border'), const [
       Color(0xFFB8860B),
       Color(0xFFFFD700),
