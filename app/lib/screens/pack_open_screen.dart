@@ -147,12 +147,19 @@ class _PackOpenScreenState extends State<PackOpenScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // Full-screen dark stage: no scroll view, so drags belong to the
+    // pack (carousel swipe, seal tear) instead of fighting a scroller.
     return Scaffold(
+      backgroundColor: const Color(0xFF090B12),
       appBar: AppBar(
         title: const Text('Your card pack'),
+        backgroundColor: const Color(0xFF090B12),
+        foregroundColor: Colors.white,
+        elevation: 0,
+        scrolledUnderElevation: 0,
       ),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+      body: SafeArea(
+        top: false,
         child: PackOpening(
           card: widget.card,
           portraitFetcher: widget.portraitFetcher,

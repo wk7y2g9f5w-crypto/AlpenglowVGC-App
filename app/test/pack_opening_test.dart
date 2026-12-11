@@ -73,42 +73,51 @@ Widget _pumpPackOpening(WidgetTester tester, TradingCard card,
     Future<TradingCard> Function(String tierId)? rollCard,
     ValueChanged<TradingCard>? onRevealComplete,
     VoidCallback? onDone}) {
-  // Mirrors PackOpenScreen: the opening scrolls, so the carousel
-  // never overflows a short surface.
+  // Mirrors PackOpenScreen: a full-screen stage, no scroll view.
   return MaterialApp(
     home: Scaffold(
-      body: SingleChildScrollView(
-        child: PackOpening(
-          card: card,
-          packTier: _bunker,
-          availableTiers: availableTiers,
-          baseCost: baseCost,
-          rollCard: rollCard,
-          onRevealComplete: onRevealComplete,
-          onDone: onDone,
-        ),
+      body: PackOpening(
+        card: card,
+        packTier: _bunker,
+        availableTiers: availableTiers,
+        baseCost: baseCost,
+        rollCard: rollCard,
+        onRevealComplete: onRevealComplete,
+        onDone: onDone,
       ),
     ),
   );
 }
 
+/// Pumps [ms] of animation time in small frames (the reveal clock
+/// advances per frame and clamps big hitches, like a real device).
+Future<void> _pumpFor(WidgetTester tester, int ms) async {
+  for (var i = 0; i < ms ~/ 50; i++) {
+    await tester.pump(const Duration(milliseconds: 50));
+  }
+}
+
+/// Swipes the carousel one pack to the left.
+Future<void> _swipeCarousel(WidgetTester tester) async {
+  await tester.drag(find.byKey(const Key('pack-carousel')), const Offset(-200, 0));
+  await tester.pump();
+  await _pumpFor(tester, 600);
+}
+
 /// Drives one full pack opening in a test: tap a pack, slice across
-/// the seal, let the card back slide out, tap to speed up, flip.
+/// the seal, let the pack open and the card back emerge, tap to speed
+/// up, flip, and let the interactive card take over.
 Future<void> _openPack(WidgetTester tester, {int packIndex = 0}) async {
   await tester.tap(find.byKey(Key('pack-option-$packIndex')));
   await tester.pump();
   expect(find.byKey(const Key('pack-slice-zone')), findsOneWidget);
   await tester.drag(
       find.byKey(const Key('pack-slice-zone')), const Offset(300, 0));
-  // Flush the slice -> reveal-back transition (the drag's last
-  // update lands just before a frame), then run the 0.8s slide-in.
   await tester.pump();
-  await tester.pump(const Duration(milliseconds: 800));
-  // Tap to speed up (skips the 2.5s back timer) then run the flip.
+  // Seal lifts away; the card back starts emerging.
+  await _pumpFor(tester, 1000);
   await tester.tap(find.byKey(const Key('pack-reveal-back')));
-  await tester.pump();
-  await tester.pump(const Duration(milliseconds: 700));
-  await tester.pump(const Duration(milliseconds: 100));
+  await _pumpFor(tester, 3000);
 }
 
 void main() {
@@ -214,8 +223,7 @@ void main() {
     testWidgets('shows five IDENTICAL packs to choose from',
         (tester) async {
       await tester.pumpWidget(_pumpPackOpening(tester, _testCard()));
-      // The carousel is a PageView, so it builds lazily — the first
-      // two pages are in the tree, the rest as you swipe.
+      // Only packs near the centre are built; the rest as you swipe.
       expect(find.byKey(const Key('pack-option-0')), findsOneWidget);
       expect(find.byKey(const Key('pack-option-1')), findsOneWidget);
       expect(find.text('BUNKER'), findsWidgets);
@@ -224,9 +232,7 @@ void main() {
       expect(find.text('Pick a pack'), findsOneWidget);
       // Swipe through: every page is the same Bunker pack.
       for (var page = 2; page <= 5; page++) {
-        await tester.drag(find.byType(PageView), const Offset(-600, 0));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
+        await _swipeCarousel(tester);
         expect(find.text('Pack $page of 5'), findsOneWidget);
         expect(find.text('BUNKER'), findsWidgets);
       }
@@ -279,9 +285,7 @@ void main() {
       expect(find.text('Pack 1 of 5'), findsOneWidget);
       // Swipe to the last pack — still Ace.
       for (var page = 2; page <= 5; page++) {
-        await tester.drag(find.byType(PageView), const Offset(-600, 0));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 300));
+        await _swipeCarousel(tester);
       }
       expect(find.text('Pack 5 of 5'), findsOneWidget);
       expect(find.text('ACE'), findsWidgets);
@@ -321,7 +325,7 @@ void main() {
       await tester.drag(
           find.byKey(const Key('pack-slice-zone')), const Offset(300, 0));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 800));
+      await _pumpFor(tester, 1900);
       // Back first: the back's stat sections show, the front's
       // stat boxes do not, and the speed-up hint is up.
       expect(find.text('PERSONAL BESTS'), findsOneWidget);
@@ -329,14 +333,12 @@ void main() {
       expect(find.text('Tap to speed up'), findsOneWidget);
       // Tap to speed up -> flip -> front.
       await tester.tap(find.byKey(const Key('pack-reveal-back')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 700));
-      await tester.pump(const Duration(milliseconds: 100));
+      await _pumpFor(tester, 3000);
       expect(find.text('PRO HCP'), findsOneWidget);
       expect(find.byKey(const Key('pack-done')), findsOneWidget);
     });
 
-    testWidgets('without a tap the back flips on its own after ~2.5s',
+    testWidgets('without a tap the back flips on its own after the hold',
         (tester) async {
       await tester.pumpWidget(_pumpPackOpening(tester, _testCard()));
       await tester.tap(find.byKey(const Key('pack-option-0')));
@@ -344,12 +346,10 @@ void main() {
       await tester.drag(
           find.byKey(const Key('pack-slice-zone')), const Offset(300, 0));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 800));
+      await _pumpFor(tester, 1000);
       expect(find.text('Tap to speed up'), findsOneWidget);
-      // No tap: the timer fires and the flip runs on its own.
-      await tester.pump(const Duration(milliseconds: 2500));
-      await tester.pump(const Duration(milliseconds: 700));
-      await tester.pump(const Duration(milliseconds: 100));
+      // No tap: the hold ends and the flip runs on its own.
+      await _pumpFor(tester, 4500);
       expect(find.text('PRO HCP'), findsOneWidget);
       expect(find.byKey(const Key('pack-done')), findsOneWidget);
     });
@@ -430,16 +430,31 @@ void main() {
       await tester.pump();
       expect(rollCalls, 1);
       expect(rolledTier, 'bunker');
-      await tester.pump(const Duration(milliseconds: 800));
+      await _pumpFor(tester, 1000);
       await tester.tap(find.byKey(const Key('pack-reveal-back')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 700));
-      await tester.pump(const Duration(milliseconds: 100));
+      await _pumpFor(tester, 3000);
       // The reveal shows the ROLLED card (tier 2, blue glow).
       expect(revealed, isNotNull);
       expect(revealed!.foilTier, 2);
       final glow = tester.widget<PackGlow>(find.byType(PackGlow));
       expect(glow.color, const Color(0xFF3B82F6));
+    });
+
+    testWidgets('a short slice near an edge does not roll', (tester) async {
+      var rollCalls = 0;
+      await tester.pumpWidget(_pumpPackOpening(tester, _testCard(),
+          rollCard: (tierId) async {
+        rollCalls++;
+        return _testCard();
+      }));
+      await tester.tap(find.byKey(const Key('pack-option-0')));
+      await tester.pump();
+      final zone = tester.getRect(find.byKey(const Key('pack-slice-zone')));
+      await tester.dragFrom(
+          Offset(zone.right - 5, zone.center.dy), const Offset(30, 0));
+      await tester.pump();
+      expect(rollCalls, 0);
+      expect(find.byKey(const Key('pack-slice-zone')), findsOneWidget);
     });
 
     testWidgets('a failed roll shows the error and lets you retry',

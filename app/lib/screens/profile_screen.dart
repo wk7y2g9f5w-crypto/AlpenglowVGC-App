@@ -10,6 +10,7 @@ import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../services/timezones.dart';
 import '../widgets/common.dart';
+import '../widgets/repull_card_dialog.dart';
 import '../widgets/shot_stats_view.dart';
 import '../widgets/trading_card.dart';
 import 'pack_open_screen.dart';
@@ -294,8 +295,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
       builder: (context) => AlertDialog(
         title: const Text('Regenerate your card?'),
         content: Text(
-            'This re-pulls your Golf+ stats and recomputes rarity, '
-            'replacing what the card shows now. The first '
+            'This pulls fresh Golf+ stats, recalculates your base '
+            'rarity from your Alpenglow results, and re-rolls your '
+            'foil at regular odds. Your displayed rarity is your '
+            'base rarity plus your foil tier, up to Mythic. Your old '
+            'card is saved to history. The first '
             'regeneration each season is free; additional '
             'regenerations cost ${cost == 0 ? '0 credits for now' : '$cost credits each'}. '
             'The portrait is not touched.'),
@@ -347,29 +351,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
     if (card == null) return;
     final freeCount = card.freeRepullsAvailable;
     final cost = card.repullCostCredits;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Re-pull your card?'),
-        content: Text(
-            'This re-pulls your Golf+ stats, recomputes rarity and '
-            're-rolls the foil, replacing what the card shows now. '
-            'Your old card is saved to history. '
-            '${freeCount > 0 ? 'This re-pull is free — you have $freeCount free re-roll${freeCount == 1 ? '' : 's'} left (1 per tournament you\'re in).' : 'This re-pull costs ${cost == 0 ? '0 credits for now' : '$cost credits'}.'} '
-            'You\'ll open a pack to reveal the new card. '
-            'If it lands a foil, there\'s a 1-in-5 chance your '
-            'portrait regenerates at a championship venue.'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('Re-pull card'),
-          ),
-        ],
-      ),
+    final confirmed = await showRepullCardDialog(
+      context,
+      freeCount: freeCount,
+      cost: cost,
     );
     if (confirmed != true || _cardRepulling) return;
     setState(() => _cardRepulling = true);

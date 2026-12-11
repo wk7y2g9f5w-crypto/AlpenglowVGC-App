@@ -151,15 +151,15 @@ void main() {
       await tester.pump();
       await tester.drag(
           find.byKey(const Key('pack-slice-zone')), const Offset(300, 0));
-      // Flush the slice -> reveal-back transition (the drag's
-      // last update lands just before a frame), then run the
-      // 0.8s slide-in.
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 800));
+      // Run the open animation and the roll wait in small steps
+      // (the slice completes during the drag).
+      for (var i = 0; i < 20; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
       await tester.tap(find.byKey(const Key('pack-reveal-back')));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 700));
-      await tester.pump(const Duration(milliseconds: 100));
+      for (var i = 0; i < 60; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
       await tester.ensureVisible(find.byKey(const Key('pack-done')));
       await tester.pump();
       await tester.tap(find.byKey(const Key('pack-done')));
@@ -188,6 +188,17 @@ void main() {
       expect(find.text('Re-pull your card?'), findsOneWidget);
       expect(find.textContaining('This re-pull is free'), findsOneWidget);
       expect(find.textContaining('1 free re-roll'), findsOneWidget);
+      expect(
+          find.textContaining(
+              'base rarity plus your foil tier, up to Mythic'),
+          findsOneWidget);
+      expect(find.text('Tier 3 · Rainbow foil'), findsOneWidget);
+      expect(find.textContaining('Bunker pack at regular foil odds'),
+          findsOneWidget);
+      expect(
+          find.textContaining(
+              'Nothing is used or charged before you slice'),
+          findsOneWidget);
       expect(api.repullCalls, 0);
 
       await tester.tap(find.widgetWithText(
@@ -261,7 +272,9 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
       expect(find.text('Re-pull your card?'), findsOneWidget);
-      expect(find.textContaining('costs 500 credits'), findsOneWidget);
+      expect(find.textContaining('starts at 500 credits'), findsOneWidget);
+      expect(find.textContaining('higher pack tiers are available'),
+          findsOneWidget);
       expect(find.textContaining('This re-pull is free'), findsNothing);
     });
 
