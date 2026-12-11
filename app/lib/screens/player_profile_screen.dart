@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../models/models.dart';
 import '../services/api_client.dart';
 import '../widgets/trading_card.dart';
+import 'pack_open_screen.dart';
 
 /// Another player's public profile: their trading card, read-only
 /// (Cayden, 2026-12-09). Reached by long-pressing a player name
@@ -275,6 +276,18 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
     try {
       final result = await widget.api.repullMyTradingCard();
       if (!mounted) return;
+      await _load();
+      if (!mounted) return;
+      // A re-pull gets the pack opening too (Cayden, 2026-12-10
+      // 18:29 MST) — forced, because a re-pull keeps the same serial
+      // and the once-per-serial flag would otherwise suppress it.
+      // The snackbar waits until the pack closes so the player
+      // actually sees it.
+      await showCardPackOpening(context,
+          card: result.card,
+          portraitFetcher: widget.api.fetchCardPortrait,
+          force: true);
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
             content: Text(result.portraitBonus
@@ -282,7 +295,6 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
                     'appear on the card when ready.'
                 : 'Card re-pulled.')),
       );
-      await _load();
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(

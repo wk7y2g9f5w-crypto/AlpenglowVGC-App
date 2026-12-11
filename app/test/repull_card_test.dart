@@ -20,6 +20,7 @@ import 'package:alpenglow_vgc/services/api_client.dart';
 import 'package:alpenglow_vgc/widgets/trading_card.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// A 1x1 transparent PNG, for stubbing a generated portrait fetch.
 final Uint8List _pngBytes = base64Decode(
@@ -97,12 +98,38 @@ void main() {
     Future<void> pumpScreen(
         WidgetTester tester, _FakeApiClient api,
         {String discordId = '123'}) async {
+      // The re-pull flow opens the pack (SharedPreferences-backed
+      // once-per-serial flag) — mock prefs so the tracker loads.
+      SharedPreferences.setMockInitialValues({});
       await tester.pumpWidget(MaterialApp(
         home: PlayerProfileScreen(
             api: api, discordId: discordId, displayName: 'Alumec'),
       ));
       await tester.pump();
       await tester.pump();
+    }
+
+    /// Drives the pack opening that follows a successful re-pull:
+    /// pick a pack, slice the seal, let the animation finish, Done.
+    /// The success snackbar only appears once the pack closes.
+    Future<void> closePack(WidgetTester tester) async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(find.byKey(const Key('pack-option-0')));
+      await tester.pump();
+      await tester.drag(
+          find.byKey(const Key('pack-slice-zone')), const Offset(300, 0));
+      // Flush the slice -> opening transition (the drag's last
+      // update lands just before a frame), then run the 1.4s
+      // animation.
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1000));
+      await tester.pump(const Duration(milliseconds: 1000));
+      await tester.ensureVisible(find.byKey(const Key('pack-done')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('pack-done')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
     }
 
     testWidgets('own card: button present, confirm dialog says free, '
@@ -134,6 +161,9 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       expect(api.repullCalls, 1);
       expect(api.cardCalls, greaterThan(1));
+      // The re-pull opens the pack first; the snackbar waits until
+      // it closes (Cayden, 2026-12-10 18:29 MST).
+      await closePack(tester);
       expect(find.text('Card re-pulled.'), findsOneWidget);
     });
 
@@ -212,6 +242,9 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       await tester.pump(const Duration(milliseconds: 100));
       expect(api.repullCalls, 1);
+      // The re-pull opens the pack first; the bonus snackbar waits
+      // until it closes (Cayden, 2026-12-10 18:29 MST).
+      await closePack(tester);
       expect(find.textContaining('Bonus portrait generating'),
           findsOneWidget);
     });

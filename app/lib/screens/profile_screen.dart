@@ -12,6 +12,7 @@ import '../services/timezones.dart';
 import '../widgets/common.dart';
 import '../widgets/shot_stats_view.dart';
 import '../widgets/trading_card.dart';
+import 'pack_open_screen.dart';
 import 'round_history_screen.dart';
 
 /// Profile: timezone picker, Golf+ handle, my stats, my registrations.
@@ -180,6 +181,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
         _cardState = _CardState.ready;
       });
       _maybeStartPortraitPoll();
+      // First Profile view of a card minted elsewhere (Discord gate
+      // verification): the pack opening plays once for that card
+      // (Cayden, 2026-12-10 18:29 MST). showCardPackOpening checks
+      // the per-serial flag and no-ops when it was already opened
+      // (mint-by-username / re-pull paths show it directly).
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          showCardPackOpening(context,
+              card: card, portraitFetcher: _api.fetchCardPortrait);
+        }
+      });
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -218,7 +230,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
         _cardState = _CardState.ready;
       });
       _maybeStartPortraitPoll();
-      showSnack(context, 'Your trading card is ready.');
+      // New card, minted in-app: reveal it with the interactive
+      // pack opening (Cayden, 2026-12-10 18:29 MST) instead of a
+      // snackbar — the pack IS the announcement. The helper no-ops
+      // when this serial was already opened (idempotent re-mint).
+      showCardPackOpening(context,
+          card: card, portraitFetcher: _api.fetchCardPortrait);
     } on ApiException catch (e) {
       if (mounted) showSnack(context, friendlyApiMessage(e), error: true);
     } catch (e) {
@@ -363,6 +380,16 @@ class _ProfileScreenState extends State<ProfileScreen> {
         _cardState = _CardState.ready;
       });
       _maybeStartPortraitPoll();
+      // A re-pull gets the pack opening too (Cayden, 2026-12-10
+      // 18:29 MST) — forced, because a re-pull keeps the same serial
+      // and the once-per-serial flag would otherwise suppress it.
+      // The snackbar waits until the pack closes so the player
+      // actually sees it.
+      await showCardPackOpening(context,
+          card: result.card,
+          portraitFetcher: _api.fetchCardPortrait,
+          force: true);
+      if (!mounted) return;
       showSnack(
           context,
           result.portraitBonus
