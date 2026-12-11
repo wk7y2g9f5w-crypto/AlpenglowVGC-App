@@ -142,48 +142,48 @@ class TestCardsPure(unittest.TestCase):
         # the card gets the highest tier it hits, or 0 for no
         # foil. Epic is guaranteed at least T1, Legendary at least
         # T2, Uncommon never foils. The roll is forced with a fake
-        # RNG, never statistics.
-        class FixedRoll:
+        # RNG (random() values), never statistics.
+        class FixedRandom:
             def __init__(self, values):
                 self.values = list(values)
-                self.calls = []
+                self.calls = 0
 
-            def randrange(self, n):
-                self.calls.append(n)
+            def random(self):
+                self.calls += 1
                 return self.values.pop(0)
 
         # Epic with T4/T3/T2 missing still lands T1 (its T1
-        # chance is 1/1 — randrange(1) is always 0).
-        epic = FixedRoll([1, 1, 1, 0])
-        self.assertEqual(cards.roll_foil_tier("epic", epic), 1)
-        self.assertEqual(epic.calls, [75, 25, 5, 1])
+        # chance is 1/1 — a random() below 1.0 always hits).
+        epic = FixedRandom([0.99, 0.99, 0.99, 0.0])
+        self.assertEqual(cards.roll_foil_tier("epic", rng=epic), 1)
+        self.assertEqual(epic.calls, 4)
         # Legendary with T4/T3 missing lands T2 (its T2 chance is
         # 1/1) — and it has no T1 roll at all.
-        leg = FixedRoll([1, 1, 0])
-        self.assertEqual(cards.roll_foil_tier("legendary", leg), 2)
-        self.assertEqual(leg.calls, [25, 10, 1])
+        leg = FixedRandom([0.99, 0.99, 0.0])
+        self.assertEqual(cards.roll_foil_tier("legendary", rng=leg), 2)
+        self.assertEqual(leg.calls, 3)
         # Uncommon never rolls at all (Cayden, 2026-12-10 14:45
         # MST: no foil for Uncommon).
         class NeverRolls:
-            def randrange(self, n):
+            def random(self):
                 raise AssertionError("no roll for Uncommon")
 
         self.assertEqual(
-            cards.roll_foil_tier("uncommon", NeverRolls()), 0)
+            cards.roll_foil_tier("uncommon", rng=NeverRolls()), 0)
         # Highest tier hit wins: Common, T4 miss, T3 hit -> T3,
         # and the T2/T1 rolls never happen.
-        hit3 = FixedRoll([1, 0])
-        self.assertEqual(cards.roll_foil_tier("common", hit3), 3)
-        self.assertEqual(hit3.calls, [230, 175])
+        hit3 = FixedRandom([0.99, 0.0])
+        self.assertEqual(cards.roll_foil_tier("common", rng=hit3), 3)
+        self.assertEqual(hit3.calls, 2)
         # Common T4 hit -> 4, on the first roll.
-        hit4 = FixedRoll([0])
-        self.assertEqual(cards.roll_foil_tier("common", hit4), 4)
-        self.assertEqual(hit4.calls, [230])
+        hit4 = FixedRandom([0.0])
+        self.assertEqual(cards.roll_foil_tier("common", rng=hit4), 4)
+        self.assertEqual(hit4.calls, 1)
         # Common, every roll missing -> 0, with all four odds
         # rolled in highest-first order.
-        miss = FixedRoll([1, 1, 1, 1])
-        self.assertEqual(cards.roll_foil_tier("common", miss), 0)
-        self.assertEqual(miss.calls, [230, 175, 48, 24])
+        miss = FixedRandom([0.99, 0.99, 0.99, 0.99])
+        self.assertEqual(cards.roll_foil_tier("common", rng=miss), 0)
+        self.assertEqual(miss.calls, 4)
         # The tables are the ruled odds (Common / Rare / Epic /
         # Legendary); unknown rarities fall back to Common.
         self.assertEqual(cards.FOIL_TIER_ODDS["rare"],
@@ -192,10 +192,105 @@ class TestCardsPure(unittest.TestCase):
                          {4: 75, 3: 25, 2: 5, 1: 1})
         self.assertEqual(cards.FOIL_TIER_ODDS["legendary"],
                          {4: 25, 3: 10, 2: 1})
-        self.assertEqual(cards.roll_foil_tier("bogus", FixedRoll([0])),
+        self.assertEqual(cards.roll_foil_tier("bogus",
+                                              rng=FixedRandom([0.0])),
                          4)
         # The default RNG works (an int tier 0-4).
         self.assertIn(cards.roll_foil_tier("common"), (0, 1, 2, 3, 4))
+
+    def test_roll_foil_tier_pack_multiplier(self):
+        # Pack-tier odds multiplier (Cayden, 2026-12-10 23:01
+        # MST): each tier is 1.5x the last — Bunker 1x, Rough
+        # 1.5x, Fairway 2.25x, Green 3.375x, Ace 5.0625x. The
+        # multiplier divides each tier's odds denominator: Common
+        # T1 1/24 at 1.5x is 1/16, at 5.0625x about 1/4.74. A
+        # chance that reaches 1 is a guarantee (capped). Forced
+        # with a fake RNG, never statistics.
+        class FixedRandom:
+            def __init__(self, values):
+                self.values = list(values)
+
+            def random(self):
+                return self.values.pop(0)
+
+        # Common T1 at 1.5x: T4 1.5/230, T3 1.5/175, T2 1.5/48,
+        # T1 1.5/24 = 0.0625. Values above each threshold until
+        # T1, then below it -> tier 1.
+        roll = FixedRandom([0.99, 0.99, 0.99, 0.05])
+        self.assertEqual(
+            cards.roll_foil_tier("common", pack_multiplier=1.5,
+                                 rng=roll),
+            1)
+        # Same values at 1x: T1 chance is 1/24 ≈ 0.0417, so 0.05
+        # misses -> no foil.
+        roll = FixedRandom([0.99, 0.99, 0.99, 0.05])
+        self.assertEqual(
+            cards.roll_foil_tier("common", pack_multiplier=1.0,
+                                 rng=roll),
+            0)
+        # Common T1 at Ace (5.0625x): chance 5.0625/24 ≈ 0.211 —
+        # 0.20 hits T1 (after missing the higher tiers).
+        roll = FixedRandom([0.99, 0.99, 0.99, 0.20])
+        self.assertEqual(
+            cards.roll_foil_tier("common", pack_multiplier=5.0625,
+                                 rng=roll),
+            1)
+        # 0.22 misses at Ace (0.22 > 0.2109) -> no foil.
+        roll = FixedRandom([0.99, 0.99, 0.99, 0.22])
+        self.assertEqual(
+            cards.roll_foil_tier("common", pack_multiplier=5.0625,
+                                 rng=roll),
+            0)
+        # Cap at 1: Epic T2 at Ace is 5.0625/5 = 1.0125, capped
+        # to a guarantee — 0.99 hits T2 even though T4/T3 miss.
+        roll = FixedRandom([0.99, 0.99, 0.99])
+        self.assertEqual(
+            cards.roll_foil_tier("epic", pack_multiplier=5.0625,
+                                 rng=roll),
+            2)
+        # A non-positive multiplier falls back to 1x.
+        roll = FixedRandom([0.99, 0.99, 0.99, 0.05])
+        self.assertEqual(
+            cards.roll_foil_tier("common", pack_multiplier=0,
+                                 rng=roll),
+            0)
+
+    def test_pack_tiers(self):
+        # Pack tiers (Cayden, 2026-12-10 23:01 MST): low to high
+        # — Bunker, Rough, Fairway, Green, Ace — each tier 1.5x
+        # the last, so the cumulative multipliers are 1 / 1.5 /
+        # 2.25 / 3.375 / 5.0625. All costs are 0 for now (free,
+        # set later).
+        self.assertEqual(
+            [t["id"] for t in cards.PACK_TIERS],
+            ["bunker", "rough", "fairway", "green", "ace"])
+        self.assertEqual(
+            [t["odds_multiplier"] for t in cards.PACK_TIERS],
+            [1.0, 1.5, 2.25, 3.375, 5.0625])
+        self.assertTrue(all(t["cost_credits"] == 0
+                            for t in cards.PACK_TIERS))
+        self.assertEqual(cards.FREE_PACK_TIER_ID, "bunker")
+        # effective_pack_tier (Cayden, 2026-12-10 23:04 MST): a
+        # free opening is always Bunker, and a 0-cost tier is
+        # Bunker regardless of what the client asked for — a
+        # higher tier is only openable once Cayden has priced it.
+        self.assertEqual(
+            cards.effective_pack_tier("ace", True)["id"], "bunker")
+        self.assertEqual(
+            cards.effective_pack_tier("ace", False)["id"], "bunker")
+        self.assertEqual(
+            cards.effective_pack_tier("bunker", False)["id"], "bunker")
+        with self.assertRaises(ValueError):
+            cards.effective_pack_tier("nope", False)
+        # A priced tier IS honoured when paid — but never when
+        # free, even priced.
+        priced = [dict(t) for t in cards.PACK_TIERS]
+        priced[-1] = dict(priced[-1], cost_credits=500)
+        with mock.patch.object(cards, "PACK_TIERS", priced):
+            self.assertEqual(
+                cards.effective_pack_tier("ace", False)["id"], "ace")
+            self.assertEqual(
+                cards.effective_pack_tier("ace", True)["id"], "bunker")
 
     def test_roll_foil_portrait_bonus(self):
         # Foil portrait bonus (Cayden, 2026-12-10 10:19 MST): when

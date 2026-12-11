@@ -779,12 +779,86 @@ FOIL_TIER_ODDS = {
     "legendary": {4: 25, 3: 10, 2: 1},
 }
 
+# Pack tiers (Cayden, 2026-12-10 20:03 + 23:01 + 23:04 MST): the
+# pack a card is pulled from. Low to high — Bunker, Rough,
+# Fairway, Green, Ace (the top pack, called Ace; "champion" in the
+# first pack build was renamed). Each tier is 1.5x the last, so the
+# cumulative odds multipliers are Bunker 1x, Rough 1.5x, Fairway
+# 2.25x, Green 3.375x, Ace 5.0625x (Cayden: "we can always change
+# that if it isn't working" — keep the multipliers in THIS table so
+# they stay easy to tune).
+#
+# WHO GETS WHICH PACK (Cayden, 2026-12-10 23:04 MST):
+# - New players get the free BUNKER pack only — regular odds, no
+#   pack-tier picker at first mint.
+# - ANY FREE PACK IS A BUNKER PACK: free re-pulls (1 per
+#   tournament) are Bunker only, no picker. The pack-tier picker
+#   appears ONLY for PAID packs (extra re-pulls beyond the free
+#   one, once prices are set).
+# - Costs are all 0 for now, so in practice only Bunker is
+#   available until Cayden sets prices — the picker and the charge
+#   path are built anyway. The server enforces that a 0-cost /
+#   unpaid opening is Bunker regardless of what the client asks
+#   for (see effective_pack_tier).
+#
+# `cost_credits` is the tier's own price, on top of the re-pull
+# price (CARD_REPULL_COST_CREDITS) — 0 for now, set later. `colour`
+# is the tier's pack colour as a 0xFFRRGGBB int (the app draws the
+# pack gradient from it).
+PACK_TIERS = (
+    {"id": "bunker", "name": "Bunker", "colour": 0xFFF97316,
+     "cost_credits": 0, "odds_multiplier": 1.0},
+    {"id": "rough", "name": "Rough", "colour": 0xFFCA8A04,
+     "cost_credits": 0, "odds_multiplier": 1.5},
+    {"id": "fairway", "name": "Fairway", "colour": 0xFF22C55E,
+     "cost_credits": 0, "odds_multiplier": 2.25},
+    {"id": "green", "name": "Green", "colour": 0xFF0EA5E9,
+     "cost_credits": 0, "odds_multiplier": 3.375},
+    {"id": "ace", "name": "Ace", "colour": 0xFFA855F7,
+     "cost_credits": 0, "odds_multiplier": 5.0625},
+)
+
+# The free pack (Cayden, 2026-12-10 23:04 MST): any free pack is a
+# Bunker pack — new members and free re-pulls always open Bunker.
+FREE_PACK_TIER_ID = "bunker"
+
+
+def pack_tier_by_id(pack_tier_id):
+    """One pack tier by id, or None when unknown."""
+    for tier in PACK_TIERS:
+        if tier["id"] == (pack_tier_id or "").strip().lower():
+            return tier
+    return None
+
+
+def effective_pack_tier(pack_tier_id, is_free):
+    """The pack tier an opening actually uses (Cayden, 2026-12-10
+    23:04 MST): a free opening is always Bunker, and so is any
+    opening whose tier costs 0 — a higher tier is only available
+    once Cayden has priced it. The client can ask for Ace all it
+    wants; without a payment behind it, it opens Bunker. Raises
+    ValueError on an unknown tier id."""
+    tier = pack_tier_by_id(pack_tier_id)
+    if tier is None:
+        raise ValueError(f"unknown pack tier '{pack_tier_id}'")
+    if is_free or tier["cost_credits"] <= 0:
+        return pack_tier_by_id(FREE_PACK_TIER_ID)
+    return tier
+
+
+def pack_tier_odds_multiplier(pack_tier_id):
+    """Odds multiplier for a pack tier id (1.0 for Bunker /
+    unknown — unknown ids never reach a roll, they 422 first)."""
+    tier = pack_tier_by_id(pack_tier_id)
+    return float(tier["odds_multiplier"]) if tier else 1.0
+
+
 # Course scenes for Tier 2+ full-art portraits — one is picked at
 # random for each generation (Cayden, 2026-12-10 14:41 MST).
 FULL_ART_SCENES = ("mountain ranges", "forest trees", "flat horizons")
 
 
-def roll_foil_tier(rarity, rng=None) -> int:
+def roll_foil_tier(rarity, pack_multiplier=1.0, rng=None) -> int:
     """Foil-tier roll for a card of this rarity (Cayden, 2026-12-10).
 
     Rolls each tier independently from highest (T4) to lowest
@@ -794,17 +868,31 @@ def roll_foil_tier(rarity, rng=None) -> int:
     roll). Foil is purely visual — it never changes stats or
     serial — and it is re-determined whenever rarity is (ladder
     upgrade, regen, re-pull). ``rng`` is injectable (a
-    random.Random, or a fake with randrange) so tests can force
+    random.Random, or a fake with random()) so tests can force
     the roll without statistics; it defaults to the ``random``
-    module. An unknown rarity falls back to the Common table."""
+    module. An unknown rarity falls back to the Common table.
+
+    ``pack_multiplier`` (Cayden, 2026-12-10 23:01 MST) is the
+    pack tier's odds multiplier — Bunker 1x, Rough 1.5x, Fairway
+    2.25x, Green 3.375x, Ace 5.0625x (each tier 1.5x the last).
+    It DIVIDES each tier's odds denominator: a 1-in-24 chance at
+    1.5x becomes 1-in-16, at 5.0625x about 1-in-4.74. A chance
+    that reaches 1 is a guarantee (capped, never over 1). Mint,
+    ladder upgrades and the Cayden-only regen always roll at 1x
+    (Bunker); only re-pulls use a higher multiplier, and only
+    when the player paid for that pack tier — a free pack is
+    always Bunker (see effective_pack_tier)."""
     table = FOIL_TIER_ODDS.get((rarity or "").lower(),
                                FOIL_TIER_ODDS["common"])
     r = rng if rng is not None else random
+    mult = float(pack_multiplier or 1.0)
+    if mult <= 0:
+        mult = 1.0
     for tier in (4, 3, 2, 1):
         odds = table.get(tier)
         if odds is None:
             continue
-        if r.randrange(odds) == 0:
+        if r.random() < min(1.0, mult / odds):
             return tier
     return 0
 

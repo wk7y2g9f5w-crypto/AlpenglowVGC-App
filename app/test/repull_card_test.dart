@@ -5,7 +5,11 @@
 // lives on Profile and, when viewing your own card, on the
 // player-profile screen; everyone sees it (not Cayden-only like
 // the regen). Tapping it asks for confirmation first (it rewrites
-// the card), then re-pulls and reloads.
+// the card), then the pack flow runs: the roll happens when the
+// slice completes (backing out before the slice consumes nothing),
+// the card comes out back-first, flips, Done, and only then the
+// snackbar. A free re-pull is always the Bunker pack (no picker);
+// a paid re-pull offers the priced tiers (2026-12-10 23:04 MST).
 //
 // Note: TradingCardWidget runs a 16ms auto-spin timer, so tests pump
 // with explicit durations instead of pumpAndSettle (which never
@@ -48,11 +52,22 @@ Map<String, dynamic> _cardJson({int freeRepulls = 1, int cost = 0}) => {
       'free_repulls_available': freeRepulls,
     };
 
+const _pricedAce = PackTier(
+  id: 'ace',
+  name: 'Ace',
+  colour: 0xFFA855F7,
+  costCredits: 500,
+  oddsMultiplier: 5.0625,
+);
+
 class _FakeApiClient extends ApiClient {
   _FakeApiClient() : super(baseUrl: 'http://localhost:8420', token: 'x');
 
   int cardCalls = 0;
   int repullCalls = 0;
+
+  /// The pack tier the last re-pull was rolled with.
+  String? repulledTier;
 
   /// The viewer: a regular member by default; tests override.
   PlayerMe me = PlayerMe(
@@ -61,6 +76,10 @@ class _FakeApiClient extends ApiClient {
   /// The card the fake serves (free re-pull by default; tests
   /// override for the paid case).
   Map<String, dynamic> servedCard = _cardJson();
+
+  /// The tiers the fake serves (Bunker only by default; the paid
+  /// test serves a priced Ace too).
+  List<PackTier> servedTiers = const [PackTier.bunker];
 
   /// The re-pull result the fake returns: a free re-pull, no foil
   /// bonus, unless a test overrides it.
@@ -81,8 +100,13 @@ class _FakeApiClient extends ApiClient {
   Future<PlayerMe> getMe() async => me;
 
   @override
-  Future<CardRepullResult> repullMyTradingCard() async {
+  Future<List<PackTier>> getPackTiers() async => servedTiers;
+
+  @override
+  Future<CardRepullResult> repullMyTradingCard(
+      {String packTier = 'bunker'}) async {
     repullCalls++;
+    repulledTier = packTier;
     return repullResult;
   }
 
@@ -110,21 +134,32 @@ void main() {
     }
 
     /// Drives the pack opening that follows a successful re-pull:
-    /// pick a pack, slice the seal, let the animation finish, Done.
-    /// The success snackbar only appears once the pack closes.
-    Future<void> closePack(WidgetTester tester) async {
+    /// optionally pick a pack tier, tap a pack, slice the seal
+    /// (this is when the roll happens — nothing is consumed
+    /// before it), tap to speed up the back-first reveal, flip,
+    /// Done. The success snackbar only appears once the pack
+    /// closes.
+    Future<void> closePack(WidgetTester tester,
+        {String? pickTier}) async {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
+      if (pickTier != null) {
+        await tester.tap(find.byKey(Key('pack-tier-$pickTier')));
+        await tester.pump();
+      }
       await tester.tap(find.byKey(const Key('pack-option-0')));
       await tester.pump();
       await tester.drag(
           find.byKey(const Key('pack-slice-zone')), const Offset(300, 0));
-      // Flush the slice -> opening transition (the drag's last
-      // update lands just before a frame), then run the 1.4s
-      // animation.
+      // Flush the slice -> reveal-back transition (the drag's
+      // last update lands just before a frame), then run the
+      // 0.8s slide-in.
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 1000));
-      await tester.pump(const Duration(milliseconds: 1000));
+      await tester.pump(const Duration(milliseconds: 800));
+      await tester.tap(find.byKey(const Key('pack-reveal-back')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 700));
+      await tester.pump(const Duration(milliseconds: 100));
       await tester.ensureVisible(find.byKey(const Key('pack-done')));
       await tester.pump();
       await tester.tap(find.byKey(const Key('pack-done')));
@@ -133,7 +168,8 @@ void main() {
     }
 
     testWidgets('own card: button present, confirm dialog says free, '
-        'confirming re-pulls and reloads', (tester) async {
+        'confirming opens the pack and rolls at the slice',
+        (tester) async {
       final api = _FakeApiClient();
       await pumpScreen(tester, api);
       // The button lives below the card, so scroll it into view
@@ -159,11 +195,20 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
       await tester.pump(const Duration(milliseconds: 100));
-      expect(api.repullCalls, 1);
-      expect(api.cardCalls, greaterThan(1));
+      // The pack opens first; the roll happens at the slice, not
+      // at the confirm — so nothing is consumed yet.
+      expect(api.repullCalls, 0);
+      expect(find.byKey(const Key('pack-option-0')), findsOneWidget);
+      // A free re-pull is always Bunker — no tier picker.
+      expect(find.text('Choose your pack'), findsNothing);
+      expect(find.text('BUNKER'), findsWidgets);
       // The re-pull opens the pack first; the snackbar waits until
       // it closes (Cayden, 2026-12-10 18:29 MST).
       await closePack(tester);
+      expect(api.repullCalls, 1);
+      expect(api.repulledTier, 'bunker');
+      // The revealed card is used directly — no reload needed.
+      expect(api.cardCalls, 1);
       expect(find.text('Card re-pulled.'), findsOneWidget);
     });
 
@@ -220,6 +265,40 @@ void main() {
       expect(find.textContaining('This re-pull is free'), findsNothing);
     });
 
+    testWidgets('paid re-pull: picking the priced Ace tier rolls at '
+        '5.0625x', (tester) async {
+      final api = _FakeApiClient()
+        ..servedCard = _cardJson(freeRepulls: 0, cost: 500)
+        ..servedTiers = [PackTier.bunker, _pricedAce]
+        ..repullResult = CardRepullResult(
+            card: TradingCard.fromJson(
+                _cardJson(freeRepulls: 0, cost: 500)),
+            free: false,
+            costCharged: 1000,
+            foilTier: 0,
+            portraitBonus: false);
+      await pumpScreen(tester, api);
+      await tester.scrollUntilVisible(
+          find.text('Re-pull my card'), 200);
+      await tester.pump();
+      await tester.tap(find.text('Re-pull my card'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(find.widgetWithText(
+          FilledButton, 'Re-pull card'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+      // The picker appears for a paid re-pull with a priced tier.
+      expect(find.text('Choose your pack'), findsOneWidget);
+      expect(find.text('500 credits'), findsOneWidget);
+      expect(api.repullCalls, 0);
+      await closePack(tester, pickTier: 'ace');
+      expect(api.repullCalls, 1);
+      expect(api.repulledTier, 'ace');
+      expect(find.text('Card re-pulled.'), findsOneWidget);
+    });
+
     testWidgets('foil bonus re-pull says the portrait is generating',
         (tester) async {
       final api = _FakeApiClient()
@@ -241,10 +320,11 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
       await tester.pump(const Duration(milliseconds: 100));
-      expect(api.repullCalls, 1);
+      expect(api.repullCalls, 0);
       // The re-pull opens the pack first; the bonus snackbar waits
       // until it closes (Cayden, 2026-12-10 18:29 MST).
       await closePack(tester);
+      expect(api.repullCalls, 1);
       expect(find.textContaining('Bonus portrait generating'),
           findsOneWidget);
     });

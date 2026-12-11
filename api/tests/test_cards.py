@@ -1064,9 +1064,35 @@ class CardsApiTestCase(ApiTestCase):
     # re-pulls cost CARD_REPULL_COST_CREDITS each (0 for now). A foil
     # pull gets a 1-in-5 shot at a bonus championship-venue portrait.
 
-    def _repull(self, uid="123"):
+    def _repull(self, uid="123", pack_tier=None):
+        kwargs = {"headers": self.h(uid)}
+        if pack_tier is not None:
+            kwargs["json"] = {"pack_tier": pack_tier}
         return self.client.post("/api/players/me/card/repull",
-                                headers=self.h(uid))
+                                **kwargs)
+
+    def _patch_pack_tiers(self, tiers):
+        # Pack tiers are server-driven (cards.PACK_TIERS); swap
+        # the table, restore after the test.
+        orig = main.cards.PACK_TIERS
+        main.cards.PACK_TIERS = tiers
+        self.addCleanup(setattr, main.cards, "PACK_TIERS", orig)
+
+    def _priced_ace_tiers(self, ace_cost=500):
+        tiers = [dict(t) for t in main.cards.PACK_TIERS]
+        tiers[-1] = dict(tiers[-1], cost_credits=ace_cost)
+        return tiers
+
+    def _capture_foil_roll(self):
+        # Record every roll_foil_tier call (mint + re-pull) and
+        # force tier 1, so tests can assert the multiplier the
+        # re-pull actually rolled with.
+        mock_roll = mock.Mock(return_value=1)
+        patcher = mock.patch.object(db.cards, "roll_foil_tier",
+                                    mock_roll)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return mock_roll
 
     def _patch_repull_cost(self, cost):
         # Cost is server-driven (cards.CARD_REPULL_COST_CREDITS);
@@ -1458,6 +1484,97 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(r.json()["foil_tier"], 1)
         self.assertFalse(r.json()["portrait_bonus"])
         self.assertEqual(self.scheduled, [])
+
+    # -- pack tiers (Cayden, 2026-12-10 23:01 / 23:04 MST) --------
+    # The re-pull opens a pack; higher pack tiers have better foil
+    # odds (Bunker 1x, Rough 1.5x, Fairway 2.25x, Green 3.375x,
+    # Ace 5.0625x). A free re-pull is always Bunker (any free pack
+    # is a Bunker pack — no picker); a paid re-pull uses the picked
+    # tier, but only once Cayden has priced it — a 0-cost tier is
+    # Bunker regardless of what the client asks for.
+
+    def test_pack_tiers_endpoint(self):
+        r = self.client.get("/api/cards/pack-tiers",
+                            headers=self.h("123"))
+        self.assertEqual(r.status_code, 200, r.text)
+        tiers = r.json()["pack_tiers"]
+        self.assertEqual([t["id"] for t in tiers],
+                         ["bunker", "rough", "fairway", "green", "ace"])
+        self.assertEqual([t["name"] for t in tiers],
+                         ["Bunker", "Rough", "Fairway", "Green", "Ace"])
+        self.assertEqual([t["odds_multiplier"] for t in tiers],
+                         [1.0, 1.5, 2.25, 3.375, 5.0625])
+        self.assertTrue(all(t["cost_credits"] == 0 for t in tiers))
+        self.assertTrue(all(isinstance(t["colour"], int)
+                            for t in tiers))
+
+    def test_repull_free_forces_bunker_despite_requested_ace(self):
+        # Free re-pull + pack_tier "ace" in the body: the server
+        # forces Bunker (1x) — a free pack is a Bunker pack, and
+        # Ace costs 0 (unpriced) so it is Bunker anyway. The
+        # response says so (pack_tier "bunker").
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._register("123", self.t_open)
+        mock_roll = self._capture_foil_roll()
+        self._fake_bonus_roll(False)
+        r = self._repull("123", pack_tier="ace")
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertTrue(body["free"])
+        self.assertEqual(body["cost_charged"], 0)
+        self.assertEqual(body["pack_tier"], "bunker")
+        # The re-pull rolled with the Bunker multiplier (1.0) —
+        # the last roll_foil_tier call is the re-pull's (the first
+        # is the mint's, also 1x by default).
+        self.assertEqual(
+            mock_roll.call_args.kwargs.get("pack_multiplier"), 1.0)
+
+    def test_repull_paid_priced_ace_rolls_at_ace_odds_and_charges(self):
+        # Paid re-pull, Ace priced at 500: the picker tier is
+        # honoured — the roll uses the 5.0625x multiplier and the
+        # charge is the re-pull price (0) + the tier price (500).
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        run(db.ensure_starting_balance(self.db_path, "123"))
+        self._patch_pack_tiers(self._priced_ace_tiers(500))
+        mock_roll = self._capture_foil_roll()
+        self._fake_bonus_roll(False)
+        r = self._repull("123", pack_tier="ace")
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertFalse(body["free"])
+        self.assertEqual(body["cost_charged"], 500)
+        self.assertEqual(body["pack_tier"], "ace")
+        self.assertEqual(
+            mock_roll.call_args.kwargs.get("pack_multiplier"), 5.0625)
+        self.assertEqual(
+            run(db.get_wallet_balance(self.db_path, "123")), 500)
+
+    def test_repull_unknown_pack_tier_422(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        self._fake_bonus_roll(False)
+        r = self._repull("123", pack_tier="nope")
+        self.assertEqual(r.status_code, 422, r.text)
+
+    def test_repull_paid_ace_insufficient_balance_402(self):
+        # A priced Ace the player cannot afford is refused before
+        # any work: nothing rewritten, no charge.
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        card = self._mint("123").json()["card"]
+        self._patch_pack_tiers(self._priced_ace_tiers(1500))
+        self._fake_bonus_roll(False)
+        r = self._repull("123", pack_tier="ace")
+        self.assertEqual(r.status_code, 402, r.text)
+        self.assertEqual(r.json()["code"], "insufficient_credits")
+        live = run(db.get_player_card(self.db_path, GUILD, "123"))
+        self.assertEqual(live["stats"]["strokes_gained"],
+                         card["stats"]["strokes_gained"])
 
     def test_get_my_card_carries_free_repulls(self):
         # The card JSON carries the server-driven re-pull cost and

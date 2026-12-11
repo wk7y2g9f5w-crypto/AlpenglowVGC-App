@@ -2093,12 +2093,19 @@ class CardRepullResult {
   final int foilTier;
   final bool portraitBonus;
 
+  /// The pack tier the re-pull actually opened (Cayden, 2026-12-10
+  /// 23:01 + 23:04 MST): the EFFECTIVE tier — a free re-pull is
+  /// always Bunker, and a 0-cost tier is Bunker regardless of what
+  /// was asked for. Defaults to Bunker on older responses.
+  final String packTier;
+
   const CardRepullResult({
     required this.card,
     required this.free,
     required this.costCharged,
     required this.foilTier,
     required this.portraitBonus,
+    this.packTier = 'bunker',
   });
 
   factory CardRepullResult.fromJson(Map<String, dynamic> j) {
@@ -2111,7 +2118,74 @@ class CardRepullResult {
       costCharged: (j['cost_charged'] as num?)?.toInt() ?? 0,
       foilTier: (j['foil_tier'] as num?)?.toInt() ?? 0,
       portraitBonus: j['portrait_bonus'] == true,
+      packTier: (j['pack_tier'] as String?)?.trim().isNotEmpty == true
+          ? (j['pack_tier'] as String).trim().toLowerCase()
+          : 'bunker',
     );
+  }
+}
+
+/// One pack tier from GET /api/cards/pack-tiers (Cayden, 2026-12-10
+/// 23:01 MST): Bunker / Rough / Fairway / Green / Ace, low to high.
+/// Each tier is 1.5x the last — the odds multipliers are Bunker 1x,
+/// Rough 1.5x, Fairway 2.25x, Green 3.375x, Ace 5.0625x. `costCredits`
+/// is the tier's own price on top of the re-pull price (all 0 for
+/// now — free, set later); a tier is only openable once it is
+/// priced. `colour` is the tier's pack colour as a 0xFFRRGGBB int.
+class PackTier {
+  final String id;
+  final String name;
+  final int colour;
+  final int costCredits;
+  final double oddsMultiplier;
+
+  const PackTier({
+    required this.id,
+    required this.name,
+    required this.colour,
+    required this.costCredits,
+    required this.oddsMultiplier,
+  });
+
+  /// The free pack (Cayden, 2026-12-10 23:04 MST): any free pack
+  /// is a Bunker pack — new members and free re-pulls always open
+  /// Bunker. Fallback when the tier list cannot be fetched.
+  static const PackTier bunker = PackTier(
+    id: 'bunker',
+    name: 'Bunker',
+    colour: 0xFFF97316,
+    costCredits: 0,
+    oddsMultiplier: 1.0,
+  );
+
+  factory PackTier.fromJson(Map<String, dynamic> j) {
+    return PackTier(
+      id: (j['id'] as String?)?.trim().toLowerCase() ?? 'bunker',
+      name: (j['name'] as String?)?.trim().isNotEmpty == true
+          ? (j['name'] as String).trim()
+          : 'Bunker',
+      colour: (j['colour'] as num?)?.toInt() ?? 0xFFF97316,
+      costCredits: (j['cost_credits'] as num?)?.toInt() ?? 0,
+      oddsMultiplier:
+          (j['odds_multiplier'] as num?)?.toDouble() ?? 1.0,
+    );
+  }
+
+  /// A tier is openable when it is Bunker (the free pack) or it has
+  /// been priced — until Cayden sets prices, only Bunker is
+  /// available (Cayden, 2026-12-10 23:04 MST).
+  bool get isOpenable => id == 'bunker' || costCredits > 0;
+
+  /// "1.5× better foil odds" — the multiplier as the picker shows
+  /// it. Bunker is the baseline ("Regular odds").
+  String get oddsLabel {
+    if (oddsMultiplier <= 1.0) return 'Regular odds';
+    var s = oddsMultiplier.toStringAsFixed(4);
+    while (s.endsWith('0')) {
+      s = s.substring(0, s.length - 1);
+    }
+    if (s.endsWith('.')) s = s.substring(0, s.length - 1);
+    return '$s× better foil odds';
   }
 }
 

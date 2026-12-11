@@ -257,6 +257,7 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
             're-rolls the foil, replacing what the card shows now. '
             'Your old card is saved to history. '
             '${freeCount > 0 ? 'This re-pull is free — you have $freeCount free re-roll${freeCount == 1 ? '' : 's'} left (1 per tournament you\'re in).' : 'This re-pull costs ${cost == 0 ? '0 credits for now' : '$cost credits'}.'} '
+            'You\'ll open a pack to reveal the new card. '
             'If it lands a foil, there\'s a 1-in-5 chance your '
             'portrait regenerates at a championship venue.'),
         actions: [
@@ -274,23 +275,57 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
     if (confirmed != true) return;
     setState(() => _actionBusy = true);
     try {
-      final result = await widget.api.repullMyTradingCard();
-      if (!mounted) return;
-      await _load();
+      // Pack tiers (Cayden, 2026-12-10 23:01 + 23:04 MST): a free
+      // re-pull is always the free Bunker pack (no picker); a paid
+      // re-pull offers the priced tiers too — until Cayden sets
+      // prices, only Bunker is openable and the picker never
+      // appears. A failed tier fetch falls back to Bunker only.
+      final isFree = freeCount > 0;
+      List<PackTier> available = const [PackTier.bunker];
+      if (!isFree) {
+        try {
+          final tiers = await widget.api.getPackTiers();
+          final openable = tiers.where((t) => t.isOpenable).toList();
+          if (openable.isNotEmpty) available = openable;
+        } catch (_) {
+          available = const [PackTier.bunker];
+        }
+      }
       if (!mounted) return;
       // A re-pull gets the pack opening too (Cayden, 2026-12-10
-      // 18:29 MST) — forced, because a re-pull keeps the same serial
-      // and the once-per-serial flag would otherwise suppress it.
-      // The snackbar waits until the pack closes so the player
-      // actually sees it.
-      await showCardPackOpening(context,
-          card: result.card,
+      // 18:29 MST) — forced, because a re-pull keeps the same
+      // serial and the once-per-serial flag would otherwise
+      // suppress it. The roll happens when the slice completes,
+      // inside the pack flow — backing out before the slice
+      // consumes nothing.
+      CardRepullResult? repullResult;
+      final revealed = await showCardPackOpening(context,
+          card: card,
           portraitFetcher: widget.api.fetchCardPortrait,
+          packTier: PackTier.bunker,
+          availableTiers: available,
+          baseCost: cost,
+          rollCard: (tierId) async {
+            repullResult =
+                await widget.api.repullMyTradingCard(packTier: tierId);
+            return repullResult!.card;
+          },
           force: true);
       if (!mounted) return;
+      if (revealed != null) {
+        setState(() => _card = revealed);
+      } else if (repullResult != null) {
+        // Backed out after the roll: the card changed server-side,
+        // so reload it plainly (no pack — the ceremony already
+        // happened).
+        await _load();
+        if (!mounted) return;
+      } else {
+        return;
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-            content: Text(result.portraitBonus
+            content: Text(repullResult?.portraitBonus == true
                 ? 'Card re-pulled. Bonus portrait generating — it will '
                     'appear on the card when ready.'
                 : 'Card re-pulled.')),

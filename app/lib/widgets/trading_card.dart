@@ -243,6 +243,48 @@ class _TradingCardWidgetState extends State<TradingCardWidget> {
   }
 }
 
+/// One card face, rendered statically (no spin, no flip, no
+/// buttons below it).
+///
+/// Used by the pack opening's Rips-style reveal (Cayden, 2026-12-10
+/// 20:03 MST): the card slides out card-BACK first, then flips to
+/// the front. The interactive TradingCardWidget owns the spin/flip
+/// once the reveal is done; this is just one face at a fixed size.
+class StaticCardFace extends StatelessWidget {
+  final TradingCard card;
+  final bool front;
+  final double width;
+  final double height;
+  final bool statsHidden;
+  final PortraitFetcher? portraitFetcher;
+
+  const StaticCardFace({
+    super.key,
+    required this.card,
+    required this.front,
+    required this.width,
+    required this.height,
+    this.statsHidden = false,
+    this.portraitFetcher,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: width,
+      height: height,
+      child: _CardFace(
+        card: card,
+        front: front,
+        width: width,
+        height: height,
+        statsHidden: statsHidden,
+        portraitFetcher: portraitFetcher,
+      ),
+    );
+  }
+}
+
 /// One face of the card under a Y rotation. The hidden face is kept out
 /// of the tree (Opacity 0 still paints) so the two faces never bleed
 /// through each other mid-turn.

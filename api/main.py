@@ -7687,8 +7687,33 @@ async def regenerate_player_card(discord_id: str,
             "free": free}
 
 
+class CardRepullRequest(BaseModel):
+    # Pack tier to open the re-pull from (Cayden, 2026-12-10
+    # 23:01 MST): higher tiers have better foil odds (Bunker 1x,
+    # Rough 1.5x, Fairway 2.25x, Green 3.375x, Ace 5.0625x).
+    # Defaults to Bunker — a free re-pull is always Bunker (any
+    # free pack is a Bunker pack, Cayden 2026-12-10 23:04 MST),
+    # and a 0-cost tier is Bunker regardless of what the client
+    # asks for (the server enforces it). Optional so older app
+    # builds that post no body keep working.
+    pack_tier: str = "bunker"
+
+
+@app.get("/api/cards/pack-tiers")
+async def list_pack_tiers(user: CurrentUser) -> dict:
+    """The pack tiers a re-pull can open (Cayden, 2026-12-10
+    23:01 MST): Bunker / Rough / Fairway / Green / Ace, each with
+    its colour, its cost in Wallet credits (all 0 for now — free,
+    set later) and its foil-odds multiplier. Server-driven so the
+    app never hard-codes the tiers or their prices; the picker
+    shows these. A tier is only actually openable once it is
+    priced — until then every opening is Bunker."""
+    return {"pack_tiers": [dict(t) for t in cards.PACK_TIERS]}
+
+
 @app.post("/api/players/me/card/repull")
-async def repull_my_card(user: CurrentUser) -> dict:
+async def repull_my_card(user: CurrentUser,
+                         body: CardRepullRequest | None = None) -> dict:
     """Re-pull the caller's OWN card in place (same serial) — the
     player-facing re-roll (Cayden, 2026-12-10 10:19 MST). Each
     re-pull refreshes the stats from Golf+, recomputes rarity from
@@ -7710,6 +7735,19 @@ async def repull_my_card(user: CurrentUser) -> dict:
     and consumes nothing; the 503 path charges nothing and consumes
     no grant. 404 when the player has no gate profile or no card
     (a re-pull never mints).
+
+    Pack tier (Cayden, 2026-12-10 23:01 + 23:04 MST): the re-pull
+    opens a pack, and higher pack tiers have better foil odds —
+    Bunker 1x, Rough 1.5x, Fairway 2.25x, Green 3.375x, Ace
+    5.0625x (each tier 1.5x the last). The tier comes from the
+    request body (`pack_tier`, default Bunker). A FREE re-pull is
+    always Bunker — any free pack is a Bunker pack, no picker —
+    and a 0-cost tier is Bunker regardless of what the client
+    asked for, so a higher tier is only openable once Cayden has
+    priced it. The paid charge is the re-pull price plus the
+    tier's own price (both 0 for now). Unknown tiers 422. The
+    response carries the EFFECTIVE tier actually opened
+    (`pack_tier`), which is what the pack animation must show.
 
     Foil portrait bonus (Cayden, 2026-12-10 10:19 MST): when the
     re-pull lands a foil (new foil_tier >= 1), an additional 1-in-5
@@ -7753,7 +7791,25 @@ async def repull_my_card(user: CurrentUser) -> dict:
     free_available = await db.count_free_repulls_available(
         DB_PATH, GUILD_ID, pid)
     free = free_available > 0
-    cost = 0 if free else cards.CARD_REPULL_COST_CREDITS
+    # Pack tier (Cayden, 2026-12-10 23:01 + 23:04 MST): the re-pull
+    # opens a pack, and higher pack tiers have better foil odds
+    # (Bunker 1x, Rough 1.5x, Fairway 2.25x, Green 3.375x, Ace
+    # 5.0625x). A free re-pull is always Bunker — any free pack is
+    # a Bunker pack, no picker — and a 0-cost tier is Bunker
+    # regardless of what the client asked for (the server enforces
+    # it, so a higher tier is only openable once Cayden has priced
+    # it). Unknown tiers 422. The paid charge is the re-pull price
+    # plus the tier's own price (both 0 for now).
+    try:
+        effective_tier = cards.effective_pack_tier(
+            body.pack_tier if body is not None else "bunker", free)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(e),
+        )
+    cost = 0 if free else (cards.CARD_REPULL_COST_CREDITS
+                           + effective_tier["cost_credits"])
     if cost > 0:
         balance = await db.get_wallet_balance(DB_PATH, pid)
         if balance < cost:
@@ -7779,7 +7835,9 @@ async def repull_my_card(user: CurrentUser) -> dict:
     # change is saved as its own copy, so the old card survives for
     # collections. Snapshot before the rewrite, never after.
     await db.snapshot_card_version(DB_PATH, GUILD_ID, pid, "card_repull")
-    card = await db.regenerate_card_stats(DB_PATH, GUILD_ID, pid, stats)
+    card = await db.regenerate_card_stats(
+        DB_PATH, GUILD_ID, pid, stats,
+        pack_multiplier=effective_tier["odds_multiplier"])
     if card is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -7813,7 +7871,8 @@ async def repull_my_card(user: CurrentUser) -> dict:
     card["free_repulls_available"] = (
         await db.count_free_repulls_available(DB_PATH, GUILD_ID, pid))
     return {"card": card, "free": free, "cost_charged": cost,
-            "foil_tier": foil_tier, "portrait_bonus": portrait_bonus}
+            "foil_tier": foil_tier, "portrait_bonus": portrait_bonus,
+            "pack_tier": effective_tier["id"]}
 
 
 @app.post("/api/players/{discord_id}/card/featured")

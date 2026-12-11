@@ -3586,7 +3586,8 @@ async def fill_card_stats(db_path, guild_id, discord_id: str,
 
 async def regenerate_card_stats(db_path, guild_id, discord_id: str,
                                 stats: dict,
-                                card_season: str = cards.CARD_SEASON
+                                card_season: str = cards.CARD_SEASON,
+                                pack_multiplier: float = 1.0
                                 ) -> dict | None:
     """Full card regeneration (Cayden-only): overwrite the stats
     snapshot UNCONDITIONALLY and recompute rarity from current
@@ -3599,7 +3600,14 @@ async def regenerate_card_stats(db_path, guild_id, discord_id: str,
     2026-12-10 13:15 MST). The portrait is never touched here — no
     reset, no regeneration, no eligibility change — and neither are
     the stored features, the stash claim, or the featured round.
-    Returns the card, or None when the player has none."""
+    Returns the card, or None when the player has none.
+
+    ``pack_multiplier`` (Cayden, 2026-12-10 23:01 MST) is the pack
+    tier's odds multiplier for the foil re-roll — Bunker 1x,
+    Rough 1.5x, Fairway 2.25x, Green 3.375x, Ace 5.0625x. The
+    Cayden-only regen always rolls at 1x; only the player re-pull
+    passes a higher multiplier, and only when the player paid for
+    that pack tier (a free re-pull is always Bunker 1x)."""
     card = await get_player_card(db_path, guild_id, discord_id,
                                  card_season)
     if card is None:
@@ -3609,7 +3617,8 @@ async def regenerate_card_stats(db_path, guild_id, discord_id: str,
     # 2026-12-10 14:41 MST): a fresh roll from the tier odds
     # table. The endpoint snapshots the pre-regen version first,
     # so the old foil tier survives in history.
-    foil_tier = cards.roll_foil_tier(rarity)
+    foil_tier = cards.roll_foil_tier(rarity,
+                                     pack_multiplier=pack_multiplier)
     await _execute(
         db_path,
         "UPDATE player_cards SET stats_json = ?, rarity = ?,"

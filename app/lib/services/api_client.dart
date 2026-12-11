@@ -848,18 +848,38 @@ class ApiClient {
   /// stacking; extra re-pulls cost the server-driven price (0 for
   /// now). A foil pull gets a 1-in-5 shot at a bonus portrait
   /// regeneration at a championship venue (scheduled in the
-  /// background — the response never waits for it). Throws
+  /// background — the response never waits for it). [packTier] is
+  /// the pack to open the re-pull from (Cayden, 2026-12-10 23:01
+  /// MST) — Bunker 1x, Rough 1.5x, Fairway 2.25x, Green 3.375x,
+  /// Ace 5.0625x; a free re-pull is always Bunker, and a 0-cost
+  /// tier is Bunker regardless of what is asked for. Throws
   /// ApiException with code "card_not_found" (no card yet),
   /// "insufficient_credits" (402, paid re-pull unaffordable) or
   /// "golfplus_unavailable" (503, Golf+ unreachable — nothing
   /// consumed).
-  Future<CardRepullResult> repullMyTradingCard() async {
-    final body = await _post('/api/players/me/card/repull');
+  Future<CardRepullResult> repullMyTradingCard(
+      {String packTier = 'bunker'}) async {
+    final body = await _post('/api/players/me/card/repull',
+        {'pack_tier': packTier});
     if (body is! Map<String, dynamic>) {
       throw ApiException('Card re-pull returned no card',
           statusCode: 200);
     }
     return CardRepullResult.fromJson(body);
+  }
+
+  /// The pack tiers a re-pull can open (GET /api/cards/pack-tiers,
+  /// Cayden 2026-12-10 23:01 MST) — Bunker / Rough / Fairway /
+  /// Green / Ace, each with its colour, cost and odds multiplier.
+  /// Server-driven so the app never hard-codes the tiers.
+  Future<List<PackTier>> getPackTiers() async {
+    final body = await _get('/api/cards/pack-tiers');
+    final list = (body as Map<String, dynamic>?)?['pack_tiers'];
+    if (list is! List) return const [];
+    return list
+        .whereType<Map<String, dynamic>>()
+        .map(PackTier.fromJson)
+        .toList();
   }
 
   /// Mint the caller's card from a Golf+ username typed in the app
