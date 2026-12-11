@@ -49,6 +49,7 @@ const _courseArt = {
   'te-arai-north': 'Te Arai North',
   'alpine': 'Alpine',
   'bethpage-black': 'Bethpage Black',
+  'grass-clippings': 'Grass Clippings',
 };
 
 /// Asset path for a course's background art, or null when the course has
