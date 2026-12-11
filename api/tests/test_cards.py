@@ -1564,6 +1564,64 @@ class CardsApiTestCase(ApiTestCase):
         self.assertEqual(
             mock_roll.call_args.kwargs.get("pack_multiplier"), 1.0)
 
+    def test_repull_cayden_free_ace_is_real_and_consumes_grant(self):
+        # Cayden-only exception (2026-12-11): authenticated by his
+        # Discord ID server-side, a free grant can open Ace for real
+        # at 5.0625x. It still refreshes stats, snapshots history,
+        # consumes the grant, and records the 0-credit ledger row.
+        self._seed_profile(uid=self.CAYDEN)
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint(self.CAYDEN)
+        self._register(self.CAYDEN, self.t_open)
+        self._fake_stats({**RANKS_PAYLOAD, "strokesGained": 5.5})
+        mock_roll = self._capture_foil_roll()
+        self._fake_bonus_roll(False)
+        r = self._repull(self.CAYDEN, pack_tier="ace")
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertTrue(body["free"])
+        self.assertEqual(body["cost_charged"], 0)
+        self.assertEqual(body["pack_tier"], "ace")
+        self.assertEqual(body["card"]["stats"]["strokes_gained"], 5.5)
+        self.assertEqual(
+            mock_roll.call_args.kwargs.get("pack_multiplier"), 5.0625)
+        self.assertEqual(body["card"]["free_repulls_available"], 0)
+        versions = run(db.list_card_versions(
+            self.db_path, GUILD, self.CAYDEN))
+        self.assertEqual([v["reason"] for v in versions], ["card_repull"])
+        charges = [e for e in run(db.get_wallet_entries(
+            self.db_path, self.CAYDEN)) if e["type"] == "card_repull"]
+        self.assertEqual([c["amount"] for c in charges], [0])
+
+    def test_repull_cayden_zero_cost_higher_tier_and_unknown_422(self):
+        self._seed_profile(uid=self.CAYDEN)
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint(self.CAYDEN)
+        mock_roll = self._capture_foil_roll()
+        self._fake_bonus_roll(False)
+        bad = self._repull(self.CAYDEN, pack_tier="nope")
+        self.assertEqual(bad.status_code, 422, bad.text)
+        r = self._repull(self.CAYDEN, pack_tier="green")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse(r.json()["free"])
+        self.assertEqual(r.json()["cost_charged"], 0)
+        self.assertEqual(r.json()["pack_tier"], "green")
+        self.assertEqual(
+            mock_roll.call_args.kwargs.get("pack_multiplier"), 3.375)
+
+    def test_repull_non_cayden_zero_cost_ace_still_bunker(self):
+        self._seed_profile()
+        self._fake_stats(RANKS_PAYLOAD)
+        self._mint("123")
+        mock_roll = self._capture_foil_roll()
+        self._fake_bonus_roll(False)
+        r = self._repull("123", pack_tier="ace")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertFalse(r.json()["free"])
+        self.assertEqual(r.json()["pack_tier"], "bunker")
+        self.assertEqual(
+            mock_roll.call_args.kwargs.get("pack_multiplier"), 1.0)
+
     def test_repull_paid_priced_ace_rolls_at_ace_odds_and_charges(self):
         # Paid re-pull, Ace priced at 500: the picker tier is
         # honoured — the roll uses the 5.0625x multiplier and the

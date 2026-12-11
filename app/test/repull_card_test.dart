@@ -30,10 +30,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 final Uint8List _pngBytes = base64Decode(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==');
 
-Map<String, dynamic> _cardJson({int freeRepulls = 1, int cost = 0}) => {
+Map<String, dynamic> _cardJson(
+        {int freeRepulls = 1, int cost = 0, String discordId = '123'}) => {
       'id': 1,
       'guild_id': '1552784688576466994',
-      'discord_id': '123',
+      'discord_id': discordId,
       'golfplus_username': 'Alumec',
       'card_season': 'S1',
       'serial': 'GGA-S1-0001',
@@ -51,6 +52,34 @@ Map<String, dynamic> _cardJson({int freeRepulls = 1, int cost = 0}) => {
       'repull_cost_credits': cost,
       'free_repulls_available': freeRepulls,
     };
+
+const _allPacks = <PackTier>[
+  PackTier.bunker,
+  PackTier(
+      id: 'rough',
+      name: 'Rough',
+      colour: 0xFFCA8A04,
+      costCredits: 0,
+      oddsMultiplier: 1.5),
+  PackTier(
+      id: 'fairway',
+      name: 'Fairway',
+      colour: 0xFF22C55E,
+      costCredits: 0,
+      oddsMultiplier: 2.25),
+  PackTier(
+      id: 'green',
+      name: 'Green',
+      colour: 0xFF0EA5E9,
+      costCredits: 0,
+      oddsMultiplier: 3.375),
+  PackTier(
+      id: 'ace',
+      name: 'Ace',
+      colour: 0xFFA855F7,
+      costCredits: 0,
+      oddsMultiplier: 5.0625),
+];
 
 const _pricedAce = PackTier(
   id: 'ace',
@@ -310,6 +339,93 @@ void main() {
       expect(api.repullCalls, 1);
       expect(api.repulledTier, 'ace');
       expect(find.text('Card re-pulled.'), findsOneWidget);
+    });
+
+    testWidgets('Cayden free re-pull can pick any of five packs',
+        (tester) async {
+      final api = _FakeApiClient()
+        ..me = PlayerMe(
+            discordId: PlayerMe.caydenDiscordId,
+            displayName: 'Alumec',
+            isCrew: true)
+        ..servedCard =
+            _cardJson(discordId: PlayerMe.caydenDiscordId)
+        ..servedTiers = _allPacks
+        ..repullResult = CardRepullResult(
+            card: TradingCard.fromJson(
+                _cardJson(discordId: PlayerMe.caydenDiscordId)),
+            free: true,
+            costCharged: 0,
+            foilTier: 0,
+            portraitBonus: false);
+      await pumpScreen(tester, api,
+          discordId: PlayerMe.caydenDiscordId);
+      await tester.scrollUntilVisible(
+          find.text('Re-pull my card'), 200);
+      await tester.pump();
+      await tester.tap(find.text('Re-pull my card'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.textContaining('choose any of the five packs'),
+          findsOneWidget);
+      expect(find.textContaining('actual foil odds'), findsOneWidget);
+      expect(find.textContaining('Bunker pack at regular foil odds'),
+          findsNothing);
+      await tester.tap(find.widgetWithText(
+          FilledButton, 'Re-pull card'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text('Choose your pack'), findsOneWidget);
+      expect(find.text('Higher tiers give you better foil odds.'),
+          findsOneWidget);
+      for (final tier in _allPacks) {
+        expect(find.byKey(Key('pack-tier-${tier.id}')), findsOneWidget);
+        expect(find.text(tier.name), findsOneWidget);
+      }
+      expect(find.text('Free'), findsNWidgets(5));
+      expect(api.repullCalls, 0);
+      await closePack(tester, pickTier: 'ace');
+      expect(api.repullCalls, 1);
+      expect(api.repulledTier, 'ace');
+    });
+
+    testWidgets('Cayden 0-credit re-pull still sees all packs',
+        (tester) async {
+      final api = _FakeApiClient()
+        ..me = PlayerMe(
+            discordId: PlayerMe.caydenDiscordId,
+            displayName: 'Alumec',
+            isCrew: true)
+        ..servedCard = _cardJson(
+            freeRepulls: 0, discordId: PlayerMe.caydenDiscordId)
+        ..servedTiers = _allPacks;
+      await pumpScreen(tester, api,
+          discordId: PlayerMe.caydenDiscordId);
+      await tester.scrollUntilVisible(
+          find.text('Re-pull my card'), 200);
+      await tester.pump();
+      await tester.tap(find.text('Re-pull my card'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.textContaining('costs 0 credits for now'),
+          findsOneWidget);
+      expect(find.textContaining('choose any of the five packs'),
+          findsOneWidget);
+      await tester.tap(find.widgetWithText(
+          FilledButton, 'Re-pull card'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text('Choose your pack'), findsOneWidget);
+      expect(find.byKey(const Key('pack-tier-green')), findsOneWidget);
+      expect(find.byKey(const Key('pack-tier-ace')), findsOneWidget);
+      expect(api.repullCalls, 0);
+      await tester.ensureVisible(find.byKey(const Key('pack-skip')));
+      await tester.tap(find.byKey(const Key('pack-skip')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(api.repullCalls, 0);
     });
 
     testWidgets('foil bonus re-pull says the portrait is generating',

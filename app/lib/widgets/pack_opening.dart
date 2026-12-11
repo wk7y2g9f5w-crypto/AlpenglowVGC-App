@@ -541,6 +541,11 @@ class PackOpening extends StatefulWidget {
   /// tier.cost per tier. 0 for mint / first-view openings.
   final int baseCost;
 
+  /// True when a free grant covers this opening. The picker then
+  /// shows every tier as Free, even if prices are set later (only
+  /// Cayden currently gets a picker on a free re-pull).
+  final bool freeOpening;
+
   /// Rolls the card for a re-pull (called with the chosen tier id
   /// when the slice completes; the returned card is the one
   /// revealed). Null for mint / first-view openings — the card was
@@ -564,6 +569,7 @@ class PackOpening extends StatefulWidget {
     required this.packTier,
     this.availableTiers = const [],
     this.baseCost = 0,
+    this.freeOpening = false,
     this.rollCard,
     this.onRevealComplete,
     this.onDone,
@@ -1154,10 +1160,10 @@ class _PackOpeningState extends State<PackOpening>
             style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
           ),
           const SizedBox(height: 6),
-          const Text(
-            'Higher tiers cost more — and give you better foil odds.',
+          Text(
+            _pickerSubtitle,
             textAlign: TextAlign.center,
-            style: TextStyle(color: Colors.white60, fontSize: 14),
+            style: const TextStyle(color: Colors.white60, fontSize: 14),
           ),
           const SizedBox(height: 20),
           ...widget.availableTiers.map((tier) {
@@ -1224,7 +1230,15 @@ class _PackOpeningState extends State<PackOpening>
     );
   }
 
-  int _tierPrice(PackTier tier) => widget.baseCost + tier.costCredits;
+  int _tierPrice(PackTier tier) =>
+      widget.freeOpening ? 0 : widget.baseCost + tier.costCredits;
+
+  String get _pickerSubtitle {
+    final prices = widget.availableTiers.map(_tierPrice).toSet();
+    return prices.length > 1
+        ? 'Higher tiers cost more — and give you better foil odds.'
+        : 'Higher tiers give you better foil odds.';
+  }
 
   String _priceLabel(PackTier tier) {
     final price = _tierPrice(tier);

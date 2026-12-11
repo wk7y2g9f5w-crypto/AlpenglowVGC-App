@@ -7744,9 +7744,13 @@ async def repull_my_card(user: CurrentUser,
     always Bunker — any free pack is a Bunker pack, no picker —
     and a 0-cost tier is Bunker regardless of what the client
     asked for, so a higher tier is only openable once Cayden has
-    priced it. The paid charge is the re-pull price plus the
-    tier's own price (both 0 for now). Unknown tiers 422. The
-    response carries the EFFECTIVE tier actually opened
+    priced it. The one exception is Cayden re-pulling his own card
+    (2026-12-11): authenticated server-side by Discord ID, he may
+    open any known tier for real even on a free grant or at 0
+    credits, with that tier's actual multiplier. The paid charge is
+    the re-pull price plus the tier's own price (both 0 for now);
+    a free grant still charges 0 and is consumed on success.
+    Unknown tiers 422. The response carries the EFFECTIVE tier actually opened
     (`pack_tier`), which is what the pack animation must show.
 
     Foil portrait bonus (Cayden, 2026-12-10 10:19 MST): when the
@@ -7802,7 +7806,8 @@ async def repull_my_card(user: CurrentUser,
     # plus the tier's own price (both 0 for now).
     try:
         effective_tier = cards.effective_pack_tier(
-            body.pack_tier if body is not None else "bunker", free)
+            body.pack_tier if body is not None else "bunker", free,
+            allow_all_packs=(pid == cards.CARD_REGEN_OWNER_ID))
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,

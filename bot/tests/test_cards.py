@@ -329,6 +329,16 @@ class TestCardsPure(unittest.TestCase):
             cards.effective_pack_tier("bunker", False)["id"], "bunker")
         with self.assertRaises(ValueError):
             cards.effective_pack_tier("nope", False)
+        # Cayden-only exception (API derives allow_all_packs from
+        # the authenticated ID): every known tier is honoured free
+        # or at 0 credits, unknown still raises.
+        for tier in cards.PACK_TIERS:
+            self.assertEqual(cards.effective_pack_tier(
+                tier["id"], True, allow_all_packs=True)["id"], tier["id"])
+            self.assertEqual(cards.effective_pack_tier(
+                tier["id"], False, allow_all_packs=True)["id"], tier["id"])
+        with self.assertRaises(ValueError):
+            cards.effective_pack_tier("nope", True, allow_all_packs=True)
         # A priced tier IS honoured when paid — but never when
         # free, even priced.
         priced = [dict(t) for t in cards.PACK_TIERS]

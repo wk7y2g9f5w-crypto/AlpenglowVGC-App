@@ -65,6 +65,7 @@ Future<TradingCard?> showCardPackOpening(
   PackTier packTier = PackTier.bunker,
   List<PackTier> availableTiers = const [],
   int baseCost = 0,
+  bool freeOpening = false,
   Future<TradingCard> Function(String tierId)? rollCard,
   bool force = false,
 }) async {
@@ -84,6 +85,7 @@ Future<TradingCard?> showCardPackOpening(
           packTier: packTier,
           availableTiers: availableTiers,
           baseCost: baseCost,
+          freeOpening: freeOpening,
           rollCard: rollCard,
           onRevealed: (c) => revealed = c,
           onOpened: () => tracker.markOpened(card.serial),
@@ -106,6 +108,7 @@ class PackOpenScreen extends StatefulWidget {
   final PackTier packTier;
   final List<PackTier> availableTiers;
   final int baseCost;
+  final bool freeOpening;
   final Future<TradingCard> Function(String tierId)? rollCard;
 
   /// Called once when the flip finishes, with the revealed card.
@@ -122,6 +125,7 @@ class PackOpenScreen extends StatefulWidget {
     this.packTier = PackTier.bunker,
     this.availableTiers = const [],
     this.baseCost = 0,
+    this.freeOpening = false,
     this.rollCard,
     this.onRevealed,
     required this.onOpened,
@@ -166,6 +170,7 @@ class _PackOpenScreenState extends State<PackOpenScreen> {
           packTier: widget.packTier,
           availableTiers: widget.availableTiers,
           baseCost: widget.baseCost,
+          freeOpening: widget.freeOpening,
           rollCard: widget.rollCard,
           onRevealComplete: _notifyRevealed,
           onDone: () {

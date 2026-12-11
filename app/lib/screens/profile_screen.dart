@@ -346,31 +346,35 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// pull gets a 1-in-5 shot at a bonus portrait regeneration at
   /// a championship venue. Confirmation first: this rewrites the
   /// card.
-  Future<void> _repullCard() async {
+  Future<void> _repullCard(PlayerMe me) async {
     final card = _card;
     if (card == null) return;
     final freeCount = card.freeRepullsAvailable;
     final cost = card.repullCostCredits;
+    final isCayden = me.discordId == PlayerMe.caydenDiscordId;
     final confirmed = await showRepullCardDialog(
       context,
       freeCount: freeCount,
       cost: cost,
+      canChooseAllPacks: isCayden,
     );
     if (confirmed != true || _cardRepulling) return;
     setState(() => _cardRepulling = true);
     try {
-      // Pack tiers (Cayden, 2026-12-10 23:01 + 23:04 MST): a free
-      // re-pull is always the free Bunker pack (no picker); a paid
-      // re-pull offers the priced tiers too — until Cayden sets
-      // prices, only Bunker is openable and the picker never
-      // appears. A failed tier fetch falls back to Bunker only.
+      // Pack tiers: normal players get Bunker on a free re-pull
+      // and only priced/openable tiers when paid. Cayden alone may
+      // do real re-pulls from all five packs even free or at 0
+      // credits (2026-12-11); the server re-checks his authenticated
+      // ID. A failed tier fetch falls back to Bunker only.
       final isFree = freeCount > 0;
       List<PackTier> available = const [PackTier.bunker];
-      if (!isFree) {
+      if (isCayden || !isFree) {
         try {
           final tiers = await _api.getPackTiers();
-          final openable = tiers.where((t) => t.isOpenable).toList();
-          if (openable.isNotEmpty) available = openable;
+          final offered = isCayden
+              ? tiers
+              : tiers.where((t) => t.isOpenable).toList();
+          if (offered.isNotEmpty) available = offered;
         } catch (_) {
           available = const [PackTier.bunker];
         }
@@ -389,6 +393,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
           packTier: PackTier.bunker,
           availableTiers: available,
           baseCost: cost,
+          freeOpening: isFree,
           rollCard: (tierId) async {
             repullResult =
                 await _api.repullMyTradingCard(packTier: tierId);
@@ -516,7 +521,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
               alignment: Alignment.centerLeft,
               child: OutlinedButton.icon(
                 onPressed:
-                    _cardRepulling ? null : () => _repullCard(),
+                    _cardRepulling ? null : () => _repullCard(me),
                 icon: _cardRepulling
                     ? const SizedBox(
                         width: 18,

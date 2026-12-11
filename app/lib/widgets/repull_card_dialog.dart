@@ -11,9 +11,26 @@ Future<bool?> showRepullCardDialog(
   BuildContext context, {
   required int freeCount,
   required int cost,
+  bool canChooseAllPacks = false,
 }) {
   final String packText;
-  if (freeCount > 0) {
+  if (canChooseAllPacks && freeCount > 0) {
+    packText =
+        'This re-pull is free — you have $freeCount free '
+        're-roll${freeCount == 1 ? '' : 's'} left '
+        '(1 per tournament you\'re in). You can choose any of the '
+        'five packs, and the pack you pick uses its actual foil odds.';
+  } else if (canChooseAllPacks && cost == 0) {
+    packText =
+        'This re-pull costs 0 credits for now. You can choose any '
+        'of the five packs, and the pack you pick uses its actual '
+        'foil odds.';
+  } else if (canChooseAllPacks) {
+    packText =
+        'This re-pull starts at $cost credits. You can choose any '
+        'of the five packs, and the pack you pick uses its actual '
+        'foil odds; higher tiers may cost more.';
+  } else if (freeCount > 0) {
     packText =
         'This re-pull is free — you have $freeCount free '
         're-roll${freeCount == 1 ? '' : 's'} left '

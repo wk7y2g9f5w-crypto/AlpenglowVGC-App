@@ -870,16 +870,23 @@ def pack_tier_by_id(pack_tier_id):
     return None
 
 
-def effective_pack_tier(pack_tier_id, is_free):
+def effective_pack_tier(pack_tier_id, is_free, allow_all_packs=False):
     """The pack tier an opening actually uses (Cayden, 2026-12-10
     23:04 MST): a free opening is always Bunker, and so is any
     opening whose tier costs 0 — a higher tier is only available
     once Cayden has priced it. The client can ask for Ace all it
-    wants; without a payment behind it, it opens Bunker. Raises
-    ValueError on an unknown tier id."""
+    wants; without a payment behind it, it opens Bunker.
+
+    ``allow_all_packs`` is the narrow Cayden-only real-re-pull
+    exception (2026-12-11): the API derives it from the authenticated
+    Discord ID, never from the client, and it honours any known tier
+    even on a free grant or while prices are 0. Raises ValueError on
+    an unknown tier id either way."""
     tier = pack_tier_by_id(pack_tier_id)
     if tier is None:
         raise ValueError(f"unknown pack tier '{pack_tier_id}'")
+    if allow_all_packs:
+        return tier
     if is_free or tier["cost_credits"] <= 0:
         return pack_tier_by_id(FREE_PACK_TIER_ID)
     return tier

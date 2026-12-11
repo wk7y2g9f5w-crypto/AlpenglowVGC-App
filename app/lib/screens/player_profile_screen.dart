@@ -252,26 +252,30 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
     if (card == null) return;
     final freeCount = card.freeRepullsAvailable;
     final cost = card.repullCostCredits;
+    final isCayden = _isCayden && _isOwnCard;
     final confirmed = await showRepullCardDialog(
       context,
       freeCount: freeCount,
       cost: cost,
+      canChooseAllPacks: isCayden,
     );
     if (confirmed != true) return;
     setState(() => _actionBusy = true);
     try {
-      // Pack tiers (Cayden, 2026-12-10 23:01 + 23:04 MST): a free
-      // re-pull is always the free Bunker pack (no picker); a paid
-      // re-pull offers the priced tiers too — until Cayden sets
-      // prices, only Bunker is openable and the picker never
-      // appears. A failed tier fetch falls back to Bunker only.
+      // Pack tiers: normal players get Bunker on a free re-pull
+      // and only priced/openable tiers when paid. Cayden alone may
+      // do real re-pulls from all five packs even free or at 0
+      // credits (2026-12-11); the server re-checks his authenticated
+      // ID. A failed tier fetch falls back to Bunker only.
       final isFree = freeCount > 0;
       List<PackTier> available = const [PackTier.bunker];
-      if (!isFree) {
+      if (isCayden || !isFree) {
         try {
           final tiers = await widget.api.getPackTiers();
-          final openable = tiers.where((t) => t.isOpenable).toList();
-          if (openable.isNotEmpty) available = openable;
+          final offered = isCayden
+              ? tiers
+              : tiers.where((t) => t.isOpenable).toList();
+          if (offered.isNotEmpty) available = offered;
         } catch (_) {
           available = const [PackTier.bunker];
         }
@@ -290,6 +294,7 @@ class _PlayerProfileScreenState extends State<PlayerProfileScreen> {
           packTier: PackTier.bunker,
           availableTiers: available,
           baseCost: cost,
+          freeOpening: isFree,
           rollCard: (tierId) async {
             repullResult =
                 await widget.api.repullMyTradingCard(packTier: tierId);
