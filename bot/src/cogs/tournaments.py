@@ -1332,9 +1332,7 @@ class Tournaments(commands.Cog):
         names = []
         entries = []
         for r in ranked[:3]:
-            pid = r["player_discord_id"]
-            p = await db.get_player(self.bot.db_path, pid)
-            name = db.display_name_of(p, pid)
+            name = r["name"]
             names.append(name)
             entries.append({"name": name, "to_par": r.get("to_par")})
         guild = interaction.guild

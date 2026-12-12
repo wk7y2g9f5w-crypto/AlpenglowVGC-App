@@ -146,16 +146,16 @@ async def detect_score_events(
         if (t.get("format") or "stroke") == "stroke":
             ranked, _ = await lr._stroke_ranked(
                 db_path, t, include_in_progress=True)
-            top3 = [r["player_discord_id"] for r in ranked[:3]]
+            top3 = [(r["player_discord_id"]
+                     or f"placeholder:{r['placeholder_id']}")
+                    for r in ranked[:3]]
             prev = await db.get_leaderboard_snapshot(db_path, tournament_id)
             await db.set_leaderboard_snapshot(db_path, tournament_id, top3)
             if prev and prev != top3 and len(top3) >= 2:
                 names = []
                 entries = []
                 for r in ranked[:3]:
-                    pid = r["player_discord_id"]
-                    p = await db.get_player(db_path, pid)
-                    name = db.display_name_of(p, pid)
+                    name = r["name"]
                     names.append(name)
                     entries.append({
                         "name": name,

@@ -112,7 +112,7 @@ class _ScoreEntryScreenState extends State<ScoreEntryScreen> {
       if (!mounted) return;
       final labels = <String>{};
       for (final p in players) {
-        if (!p.registered) continue;
+        if (p.isPlaceholder || !p.registered) continue;
         final label =
             (p.golfplusHandle.isNotEmpty ? p.golfplusHandle : p.displayName)
                 .trim();

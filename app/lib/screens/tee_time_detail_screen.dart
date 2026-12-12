@@ -409,7 +409,9 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
       for (final w in tt.witnesses) w.discordId,
     };
     final options =
-        players.where((p) => !taken.contains(p.discordId)).toList();
+        players
+            .where((p) => !p.isPlaceholder && !taken.contains(p.discordId))
+            .toList();
     if (!mounted) return;
     if (options.isEmpty) {
       showSnack(context, 'No one else available to add as witness.');

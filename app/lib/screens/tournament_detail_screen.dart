@@ -2292,6 +2292,7 @@ class _AddTeamMemberDialogState extends State<_AddTeamMemberDialog> {
           }
           final options = (snap.data ?? [])
               .where((p) =>
+                  !p.isPlaceholder &&
                   p.registered && !widget.excludeIds.contains(p.discordId))
               .toList();
           if (options.isEmpty) {
@@ -2441,7 +2442,7 @@ class _FormTeamDialogState extends State<_FormTeamDialog> {
                     return const Center(child: CircularProgressIndicator());
                   }
                   final options = (snap.data ?? [])
-                      .where((p) => p.registered)
+                      .where((p) => !p.isPlaceholder && p.registered)
                       .toList();
                   if (options.isEmpty) {
                     return const Text('No registered players yet.',
@@ -2494,6 +2495,7 @@ class _FormTeamDialogState extends State<_FormTeamDialog> {
                   }
                   final options = (snap.data ?? [])
                       .where((p) =>
+                          !p.isPlaceholder &&
                           p.registered &&
                           p.discordId != _effectivePlayer1)
                       .toList();

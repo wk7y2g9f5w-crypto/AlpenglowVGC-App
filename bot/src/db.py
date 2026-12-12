@@ -6208,11 +6208,17 @@ async def delete_tournament(db_path, tournament_id) -> None:
     for r in tt_rows:
         await delete_tee_time(db_path, r["id"])
     for table in ("scorecards", "matches", "tournament_leaders",
-                  "season_points", "season_tournaments", "registrations",
-                  "teams", "rounds"):
+                  "season_points", "placeholder_season_points",
+                  "imported_scores", "squabbit_sources",
+                  "placeholder_entries", "season_tournaments",
+                  "registrations", "teams", "rounds"):
         await _execute(
             db_path, f"DELETE FROM {table} WHERE tournament_id = ?",
             (tournament_id,))
+    await _execute(
+        db_path,
+        "UPDATE league_placeholders SET anchor_tournament_id = NULL"
+        " WHERE anchor_tournament_id = ?", (tournament_id,))
     await _execute(
         db_path, "DELETE FROM tournaments WHERE id = ?", (tournament_id,))
 
