@@ -105,7 +105,11 @@ class AnnounceTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(posted)
         self.assertEqual(len(channel.sent), 1)
         self.assertEqual(channel.sent[0]["content"], "@everyone")
-        self.assertIsNotNone(channel.sent[0]["view"])
+        # No Register button on new announcements (automatic
+        # registration); only an optional app link may ride along.
+        view = channel.sent[0]["view"]
+        labels = [b.label for b in view.children] if view else []
+        self.assertNotIn("✅ Register", labels)
 
     async def test_post_announcement_wrong_status(self):
         await db.set_tournament_status(self.db_path, self.tid,

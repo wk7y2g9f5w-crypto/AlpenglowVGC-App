@@ -1,18 +1,21 @@
-"""The Tee Sheet: persistent, auto-updating boards for registration and tee times.
+"""The Tee Sheet: persistent, auto-updating tournament and tee-time boards.
 
 Two bot-managed messages live in the tee-sheet channel (#⛳️tee-times):
 
-- the **registration board** lists tournaments open for registration, each
-  with a Register button;
+- the **tournaments board** (legacy board kind ``register``) lists current
+  and upcoming tournaments, informational only — registration is
+  automatic by league / Teams roster, so it carries no buttons;
 - the **tee sheet** lists upcoming tee times across the active tournaments,
   each with a Request button (the tee-time creator approves, as usual).
 
 Both boards refresh automatically after every event that changes them:
 tee time created/joined/left, join request sent/decided, registration
-changes, and tournament created/started/completed.
+syncs, and tournament created/started/completed.
 
-Buttons are persistent (timeout=None + custom_id) so the board survives bot
-restarts. View instances are cached on the bot and re-registered in
+Tee-time buttons are persistent (timeout=None + custom_id) so the board
+survives bot restarts. A legacy view still answers Register buttons on
+board messages posted before automatic registration, until refresh
+strips them. View instances are cached on the bot and re-registered in
 ``startup``; refreshes rebuild the buttons on the cached instance rather
 than swapping instances, so ``add_view`` mappings never go stale.
 """
@@ -25,12 +28,12 @@ import discord
 
 from src import db
 from src import scoring_logic as sl
-from src.cogs.common import find_teesheet_channel
+from src.cogs.common import automatic_eligibility_text, find_teesheet_channel
 
 REGISTER_KIND = "register"
 TEESHEET_KIND = "teesheet"
 
-MAX_REGISTER_BUTTONS = 10
+MAX_TOURNAMENTS_SHOWN = 10
 MAX_TEETIME_BUTTONS = 10
 # Tee times that started more than this long ago drop off the board.
 STALE_AFTER = timedelta(hours=3)
@@ -46,14 +49,17 @@ FORMAT_LABELS = {
 
 # ------------------------------------------------------------- persistent views
 class BoardRegisterView(discord.ui.View):
-    """Persistent Register buttons for the registration board."""
+    """LEGACY dispatch only for Register buttons on board messages
+    posted before automatic registration. Never attached to a new or
+    refreshed board (refresh edits with view=None, stripping them);
+    a tap only re-runs the automatic sync and reports eligibility."""
 
     def __init__(self):
         super().__init__(timeout=None)
 
     def rebuild(self, tournaments: list[dict]) -> None:
         self.clear_items()
-        for t in tournaments[:MAX_REGISTER_BUTTONS]:
+        for t in tournaments[:25]:  # discord.py view item cap
             btn = discord.ui.Button(
                 label=f"✅ Register: {t['name'][:50]}",
                 style=discord.ButtonStyle.success,
@@ -65,9 +71,9 @@ class BoardRegisterView(discord.ui.View):
     @staticmethod
     def _make_register(tournament_id: int):
         async def _on_register(interaction: discord.Interaction):
-            from src.cogs.registration import do_register
+            from src.cogs.registration import handle_legacy_register_button
 
-            await do_register(interaction, tournament_id)
+            await handle_legacy_register_button(interaction, tournament_id)
             await maybe_refresh(interaction.client, str(interaction.guild_id))
 
         return _on_register
@@ -224,28 +230,34 @@ async def _rounds_line(db_path: str, tournament_id: int) -> str:
 
 
 async def build_register_board(bot, guild_id):
-    """Returns (embed, tournaments) for the registration board."""
-    tournaments = await db.list_tournaments(
-        bot.db_path, guild_id, statuses=["registration_open"]
+    """Returns (embed, tournaments) for the informational tournaments
+    board. The stored kind stays ``register`` so the existing board
+    message is edited in place (and its old buttons stripped)."""
+    rows = await db.list_tournaments(
+        bot.db_path, guild_id, statuses=["registration_open", "in_progress"]
     )
-    embed = discord.Embed(title="📋 Open for Registration", color=0x1B6CA8)
+    tournaments = [t for t in rows if not db.tournament_is_historical(t)]
+    embed = discord.Embed(title="📋 Current & Upcoming Tournaments",
+                          color=0x1B6CA8)
     if not tournaments:
-        embed.description = (
-            "No tournaments open for registration right now. Check back soon!"
-        )
+        embed.description = "No current or upcoming tournaments right now. Check back soon!"
     else:
         embed.description = (
-            "Tap **Register** under the event you want — "
-            "play in none, some, or all of them."
-        )
-    for t in tournaments[:MAX_REGISTER_BUTTONS]:
+            "Registration is **automatic** — eligible players are in by "
+            "league or Teams roster, with no sign-up step. Grab a tee "
+            "time with `/tee_time create` or request one from `/tee_times`.")
+    for t in tournaments[:MAX_TOURNAMENTS_SHOWN]:
+        await db.sync_automatic_registrations(bot.db_path,
+                                              tournament_id=t["id"])
         roster = await db.get_roster(bot.db_path, t["id"])
         dates = sl.format_date_range(t.get("start_date"), t.get("end_date"))
         fmt = FORMAT_LABELS.get(t["format"], t["format"])
         rounds_line = await _rounds_line(bot.db_path, t["id"])
-        value = (f"{fmt} • {t['holes']} holes • {t['course']}\n"
+        league = db.LEAGUE_LABELS.get(t.get("league"), t.get("league") or "")
+        value = (f"{league} • {fmt} • {t['holes']} holes • {t['course']}\n"
                  f"⛳ {sl.format_settings(t)}\n"
-                 f"🗓️ {dates}\n👥 {len(roster)} registered")
+                 f"🗓️ {dates}\n👥 {len(roster)} automatically registered "
+                 f"({automatic_eligibility_text(t)})")
         if rounds_line:
             value += f"\n{rounds_line}"
         embed.add_field(
@@ -265,8 +277,8 @@ async def build_teesheet_board(bot, guild_id):
     embed = discord.Embed(title="🕐 Tee Sheet", color=0x2E7D32)
     if not rows:
         embed.description = (
-            "No tee times yet. Registered for a tournament? "
-            "Create one with `/tee_time create`."
+            "No tee times yet. Eligible players are automatically "
+            "registered — create one with `/tee_time create`."
         )
         return embed, []
     embed.description = (
@@ -332,6 +344,17 @@ def get_view(bot, guild_id: str, kind: str) -> discord.ui.View:
     return view
 
 
+def _board_view(bot, guild_id, kind, payload):
+    """View to post/edit a board with. The tournaments board gets
+    None, which also strips legacy Register buttons from the existing
+    message; only the tee sheet carries buttons."""
+    if kind == REGISTER_KIND:
+        return None
+    view = get_view(bot, guild_id, kind)
+    view.rebuild(payload)
+    return view
+
+
 async def refresh_boards(bot, guild_id: str) -> dict:
     """Rebuild both board messages in place; re-posts if one was deleted.
 
@@ -352,8 +375,7 @@ async def refresh_boards(bot, guild_id: str) -> dict:
             if not rec:
                 continue
             embed, payload = await builder(bot, guild_id)
-            view = get_view(bot, guild_id, kind)
-            view.rebuild(payload)
+            view = _board_view(bot, guild_id, kind, payload)
             channel = bot.get_channel(int(rec["channel_id"]))
             if channel is None:
                 raise RuntimeError(
@@ -381,8 +403,7 @@ async def post_boards(bot, guild_id: str, channel) -> None:
     for kind, builder in ((REGISTER_KIND, build_register_board),
                           (TEESHEET_KIND, build_teesheet_board)):
         embed, payload = await builder(bot, guild_id)
-        view = get_view(bot, guild_id, kind)
-        view.rebuild(payload)
+        view = _board_view(bot, guild_id, kind, payload)
         msg = await channel.send(embed=embed, view=view)
         try:
             await msg.pin()
@@ -397,7 +418,12 @@ async def startup(bot, guild_id: str) -> None:
     If no board has been posted yet and a tee-sheet channel exists, post
     the boards there automatically.
     """
-    get_view(bot, guild_id, REGISTER_KIND)
+    # Legacy Register-button dispatch for a pre-automatic board
+    # message; the refresh below strips those buttons from it.
+    legacy = get_view(bot, guild_id, REGISTER_KIND)
+    legacy.rebuild(await db.list_tournaments(
+        bot.db_path, guild_id,
+        statuses=["registration_open", "in_progress", "completed"]))
     get_view(bot, guild_id, TEESHEET_KIND)
     has_register = await db.get_board(bot.db_path, guild_id, REGISTER_KIND)
     has_teesheet = await db.get_board(bot.db_path, guild_id, TEESHEET_KIND)

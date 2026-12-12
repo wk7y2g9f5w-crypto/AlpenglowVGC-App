@@ -23,6 +23,8 @@ from src.cogs.common import (
     inprogress_tournament_autocomplete,
     is_admin,
     is_crew,
+    not_eligible_message,
+    sync_and_is_registered,
     require_admin,
     resolve_tournament,
     viewer_tee_time_when,
@@ -740,10 +742,10 @@ async def _save_scorecard(bot: commands.Bot, interaction: discord.Interaction,
             f"❌ You're not in the **{tt['label']}** tee time.", ephemeral=True
         )
         return
-    if not await db.is_registered(db_path, t["id"], card_owner_id):
+    if not await sync_and_is_registered(db_path, t, card_owner_id):
         await interaction.followup.send(
-            "❌ The selected player isn't registered for "
-            f"**{t['name']}**.", ephemeral=True
+            not_eligible_message(t, subject="The selected player is"),
+            ephemeral=True,
         )
         return
     if not await db.is_player_in_tee_time(db_path, tt["id"], card_owner_id):
@@ -1275,7 +1277,8 @@ class Scoring(commands.Cog):
                         await db.delete_scorecard(self.bot.db_path, card["id"])
                         team_note = (f" Team **{team['name']}**'s card was"
                                      " also removed.")
-        await db.unregister_player(self.bot.db_path, t["id"], tid)
+        # No manual unregister: registration is automatic by league /
+        # roster, so a DQ removes scores and the tee time only.
         tt = await db.get_player_tee_time(self.bot.db_path, t["id"], tid)
         if tt:
             await db.leave_tee_time(self.bot.db_path, tt["id"], tid)
@@ -1353,9 +1356,10 @@ class Scoring(commands.Cog):
         is_creator = team["created_by"] == str(interaction.user.id)
         if not is_creator and not await require_admin(interaction):
             return
-        if not await db.is_registered(self.bot.db_path, t["id"], str(member.id)):
+        if not await sync_and_is_registered(
+                self.bot.db_path, t, str(member.id)):
             await interaction.response.send_message(
-                f"❌ {member.display_name} isn't registered for **{t['name']}**.",
+                not_eligible_message(t, subject=f"{member.display_name} is"),
                 ephemeral=True,
             )
             return

@@ -24,6 +24,8 @@ from src.cogs.common import (
     active_tournament_autocomplete,
     inprogress_tournament_autocomplete,
     is_admin,
+    not_eligible_message,
+    sync_and_is_registered,
     resolve_tournament,
     resolve_tz,
     admin_role_mention,
@@ -213,9 +215,9 @@ async def request_join_flow(interaction: discord.Interaction, tee_time_id: int) 
             f"❌ **{t['name']}** is already complete.", ephemeral=True
         )
         return
-    if not await db.is_registered(db_path, t["id"], user_id):
+    if not await sync_and_is_registered(db_path, t, user_id):
         await interaction.response.send_message(
-            f"❌ Register for **{t['name']}** first (`/register`).", ephemeral=True
+            not_eligible_message(t), ephemeral=True
         )
         return
     existing = await db.get_player_tee_time(db_path, t["id"], user_id)
@@ -354,11 +356,11 @@ async def _decide_join_request_flow(interaction: discord.Interaction, accept: bo
 
     # Accept: re-validate everything, since the world may have changed while
     # the request sat pending.
-    if not await db.is_registered(db_path, t["id"], req["player_discord_id"]):
+    if not await sync_and_is_registered(db_path, t, req["player_discord_id"]):
         await db.decide_join_request(db_path, request_id, "declined", decider_id)
         await _disable_request_buttons(interaction, "Declined ❌")
         await interaction.response.send_message(
-            f"❌ **{requester_name}** is no longer registered — request declined.",
+            f"❌ **{requester_name}** is no longer eligible — request declined.",
             ephemeral=True,
         )
         return
@@ -525,10 +527,10 @@ class TeeTimes(commands.Cog):
         if err:
             await interaction.response.send_message(err, ephemeral=True)
             return
-        if not await db.is_registered(self.bot.db_path, t["id"],
-                                      str(interaction.user.id)):
+        if not await sync_and_is_registered(
+                self.bot.db_path, t, str(interaction.user.id)):
             await interaction.response.send_message(
-                f"❌ Register for **{t['name']}** first (`/register`).", ephemeral=True
+                not_eligible_message(t), ephemeral=True
             )
             return
         tz_name = await db.get_timezone(self.bot.db_path, str(interaction.user.id))

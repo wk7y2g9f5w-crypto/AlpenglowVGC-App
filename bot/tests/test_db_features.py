@@ -379,15 +379,18 @@ class TestTeeSheetBoards(TempDbTest):
         rec = await db.get_board(self.db_path, "g1", "register")
         self.assertEqual(rec["channel_id"], "chan2")  # upsert replaces
 
-    async def test_register_board_lists_open_tournaments(self):
+    async def test_register_board_lists_current_tournaments(self):
+        # Informational only since automatic registration: current and
+        # upcoming, no buttons (see test_discord_automatic_registration).
         bot = self._fake_bot()
-        await self._make_tournament(name="Open Cup", status="registration_open")
-        await self._make_tournament(name="Live Cup", status="in_progress")
+        await self._make_tournament(name="Open Cup", status="registration_open",
+                                    start="2099-01-01", end="2099-01-07")
+        await self._make_tournament(name="Live Cup", status="in_progress",
+                                    start="2099-01-01", end="2099-01-07")
         embed, tournaments = await ts_mod.build_register_board(bot, "guild1")
         names = [t["name"] for t in tournaments]
         self.assertIn("Open Cup", names)
-        self.assertNotIn("Live Cup", names)
-        self.assertIn("Open Cup", embed.fields[0].name)
+        self.assertIn("Live Cup", names)
 
     async def test_teesheet_board_shows_tee_times_grouped(self):
         bot = self._fake_bot()

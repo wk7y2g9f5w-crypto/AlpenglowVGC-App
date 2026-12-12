@@ -16,7 +16,8 @@ DB_PATH: str = os.getenv("DB_PATH", "tournament_bot.db")
 
 # Optional: public download link for the companion app (e.g. TestFlight).
 # When set, tournament announcements in #✍️event-signups show a "Get the app"
-# link button instead of the Discord-native Register button.
+# link button. Announcements never carry a Register button —
+# registration is automatic by league / Teams roster.
 APP_DOWNLOAD_URL: str = os.getenv("APP_DOWNLOAD_URL", "").strip()
 
 # Role that gates admin commands (auto-created if missing and the bot has

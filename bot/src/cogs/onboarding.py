@@ -1,6 +1,6 @@
 """New-player onboarding: the /setup walkthrough.
 
-/setup gives newcomers a 30-second pre-registration checklist:
+/setup gives newcomers a 30-second checklist:
 1. pick their timezone (optional since 2026-10-12 — unset defaults to
    Eastern, but tee times are entered and shown in their own zone),
 2. link their Golf+ username (optional; shows on boards and rosters).
@@ -18,7 +18,7 @@ def setup_checklist_text(tz_name: str | None, handle: str | None) -> str:
     lines = ["**Alpenglow VGC setup** — 30 seconds, then you're ready to play."]
     lines.append(
         "✅ **Timezone:** {}".format(tz_name) if tz_name
-        else "⬜ **Timezone:** pick yours below — required before you can register"
+        else "⬜ **Timezone:** pick yours below (unset defaults to Eastern)"
     )
     lines.append(
         "✅ **Golf+ username:** {}".format(handle) if handle
@@ -26,8 +26,10 @@ def setup_checklist_text(tz_name: str | None, handle: str | None) -> str:
     )
     if tz_name:
         lines.append(
-            "\nYou're all set — grab a tournament from the **#⛳️tee-times** board "
-            "or `/tournament list`, then hit Register. See you at golden hour. :sunset:"
+            "\nYou're all set — registration is automatic by league or "
+            "Teams roster. See the **#⛳️tee-times** board or "
+            "`/tournament list`, then grab a tee time. See you at golden "
+            "hour. :sunset:"
         )
     else:
         lines.append("\nPick your timezone below to finish setup.")

@@ -13,6 +13,7 @@ from src import scoring_logic as sl
 from src import teesheet as ts
 from src.cogs.common import (
     active_tournament_autocomplete,
+    automatic_eligibility_text,
     any_tournament_autocomplete,
     is_crew,
     open_tournament_autocomplete,
@@ -147,7 +148,10 @@ class NoSeasonConfirmView(discord.ui.View):
 
 
 class RegisterView(discord.ui.View):
-    """Persistent Register button posted on tournament announcements."""
+    """LEGACY dispatch only for Register buttons on announcements
+    posted before automatic registration. New announcements never
+    attach it; a tap only re-runs the automatic sync and reports
+    eligibility."""
 
     def __init__(self, tournament_id: int):
         super().__init__(timeout=None)
@@ -164,7 +168,7 @@ class RegisterView(discord.ui.View):
         from src.cogs import registration as reg_cog
 
         tournament_id = int(interaction.data["custom_id"].split(":", 1)[1])
-        await reg_cog.do_register(interaction, tournament_id)
+        await reg_cog.handle_legacy_register_button(interaction, tournament_id)
 
 
 def build_tournament_announce_embed(
@@ -181,6 +185,7 @@ def build_tournament_announce_embed(
     green_speed: str,
     pars: Optional[str],
     pars_auto: bool = False,
+    league: Optional[str] = None,
 ) -> discord.Embed:
     """Shared announcement embed for bot- and app-created tournaments.
 
@@ -192,7 +197,7 @@ def build_tournament_announce_embed(
     embed = discord.Embed(
         title=f"⛳ {name.strip()}",
         description=(description or "").strip()
-        or "A new tournament is open for registration!",
+        or "A new tournament is on the schedule!",
         color=0x1B6CA8,
     )
     embed.add_field(name="Format", value=fmt_label, inline=True)
@@ -237,46 +242,48 @@ def build_tournament_announce_embed(
         par_total = sum(int(p) for p in pars.split(","))
         par_label = f"{par_total} (course pars)" if pars_auto else str(par_total)
         embed.add_field(name="Par", value=par_label, inline=True)
+    how_to = (
+        "Registration is **automatic** — "
+        f"{automatic_eligibility_text({'league': league})} are already "
+        "in, with no sign-up step. Grab a tee time with "
+        "`/tee_time create` or request to join an open one from "
+        "`/tee_times` (the tee-time creator approves requests).")
     if config.APP_DOWNLOAD_URL:
-        how_to = ("Hit **📲 Get the app** below to download the companion app "
-                  "and register there.")
-    else:
-        how_to = ("Hit **✅ Register** below, then grab a tee time with "
-                  "`/tee_time create` or request to join an open one from "
-                  "`/tee_times` (the tee-time creator approves requests).")
+        how_to += " **📲 Get the app** below for the companion app."
     embed.add_field(name="How to join", value=how_to, inline=False)
     if format in TEAM_FORMATS:
         # Cayden 2026-10-12: team events must say up front that a team
         # comes before any tee time — booking one without a team is
         # refused, and members were hitting that cold.
-        embed.add_field(
-            name="👥 Teams first",
-            value=("This is a team event — **you have to set up a team "
-                   "before you can create a tee time**. Form one with "
-                   "`/team create` here in Discord, or in the app under "
-                   "the tournament's **Teams** tab. Only the team's "
-                   "creator can put it on a tee time."),
-            inline=False,
-        )
+        teams_text = (
+            "GGA Teams rosters are set by admins — rostered players are "
+            "automatically registered, and only a team's own members "
+            "can create its tee times."
+            if league == "gga_teams" else
+            "This is a team event — **you have to set up a team "
+            "before you can create a tee time**. Form one with "
+            "`/team create` here in Discord, or in the app under "
+            "the tournament's **Teams** tab. Only the team's "
+            "creator can put it on a tee time.")
+        embed.add_field(name="👥 Teams first", value=teams_text,
+                        inline=False)
     embed.set_footer(text=f"Tournament ID: {tournament_id}")
     return embed
 
 
-def announcement_view(tournament_id: int) -> discord.ui.View:
-    """Button row for a tournament announcement.
-
-    Discord-native Register button today; when APP_DOWNLOAD_URL is configured
-    it becomes an app-download link button instead.
-    """
+def announcement_view(tournament_id: int):
+    """Button row for a new tournament announcement: no Register
+    button (registration is automatic). Only an optional app-download
+    link when APP_DOWNLOAD_URL is configured."""
     if config.APP_DOWNLOAD_URL:
         view = discord.ui.View(timeout=None)
         view.add_item(discord.ui.Button(
-            label="📲 Get the app to register",
+            label="📲 Get the app",
             style=discord.ButtonStyle.link,
             url=config.APP_DOWNLOAD_URL,
         ))
         return view
-    return RegisterView(tournament_id)
+    return None
 
 
 def signup_channel(bot: commands.Bot, guild_id: str):
@@ -326,6 +333,7 @@ async def post_signup_announcement(
         green_speed=t.get("green_speed", "pro"),
         pars=pars,
         pars_auto=pars_auto,
+        league=t.get("league"),
     )
     await channel.send(
         content="@everyone", embed=embed, view=announcement_view(tournament_id)
@@ -432,9 +440,11 @@ class Tournaments(commands.Cog):
         self.bot = bot
 
     async def cog_load(self):
-        # Re-attach persistent Register buttons after a restart.
+        # Legacy dispatch for Register buttons on announcements
+        # posted before automatic registration (new posts have none).
         for t in await db.list_tournaments_by_status(
-            self.bot.db_path, ["registration_open"]
+            self.bot.db_path,
+            ["registration_open", "in_progress", "completed"]
         ):
             self.bot.add_view(RegisterView(t["id"]))
         self._drain_outbox.start()
@@ -447,8 +457,8 @@ class Tournaments(commands.Cog):
         """Pick up tournaments created/completed via the companion app API.
 
         The API can't touch Discord, so it enqueues events here:
-        - tournament_created -> announcement in #✍️event-signups, persistent
-          Register button, Tee Sheet refresh.
+        - tournament_created -> announcement in #✍️event-signups (no
+          Register button; registration is automatic), Tee Sheet refresh.
         - tournament_completed -> final standings post in #✍️event-signups.
         - tournament_ended -> Tee Sheet refresh (silent close, no post).
         - scorecard_submitted -> leaderboard board re-render (app/API
@@ -474,7 +484,6 @@ class Tournaments(commands.Cog):
                     tid = int(row["payload"].get("tournament_id", 0))
                     t = await db.get_tournament(self.bot.db_path, tid)
                     if t and t["status"] == "registration_open":
-                        self.bot.add_view(RegisterView(tid))
                         posted = await post_signup_announcement(
                             self.bot, t["guild_id"], tid)
                         if not posted:
@@ -797,8 +806,6 @@ class Tournaments(commands.Cog):
                     self.bot.db_path, season_row["id"], tid)
             except Exception as e:  # noqa: BLE001 - creation must survive
                 print(f"season link failed for tournament {tid}: {e}")
-        self.bot.add_view(RegisterView(tid))
-
         # Real rounds carry the default-split dates from create_tournament.
         created_rounds = await db.list_rounds(self.bot.db_path, tid)
         embed = build_tournament_announce_embed(
@@ -814,6 +821,7 @@ class Tournaments(commands.Cog):
             green_speed=green_speed,
             pars=pars_clean,
             pars_auto=pars_auto,
+            league=league,
         )
         channel = signup_channel(self.bot, str(interaction.guild_id))
         view = announcement_view(tid)
@@ -920,8 +928,9 @@ class Tournaments(commands.Cog):
             return
         embed = discord.Embed(title="⛳ Tournaments", color=0x1B6CA8)
         embed.description = (
-            "Pick the event(s) you want — play in none, some, or all of them.\n"
-            "Register, then grab a tee time with `/tee_time create` or request "
+            "Registration is automatic by league or Teams roster — "
+            "no sign-up step.\n"
+            "Grab a tee time with `/tee_time create` or request "
             "to join one from `/tee_times`."
         )
         for t in rows[:25]:
@@ -1118,6 +1127,11 @@ class Tournaments(commands.Cog):
             await interaction.response.send_message(
                 "Nothing changed.", ephemeral=True)
             return
+        # A date edit can move the historical boundary; league edits
+        # already sync inside db.update_tournament. Sync either way
+        # (historical events are left untouched by the sync).
+        await db.sync_automatic_registrations(
+            self.bot.db_path, tournament_id=t["id"])
         await ts.maybe_refresh(self.bot, str(interaction.guild_id))
         await interaction.response.send_message(
             f"✅ **{name.strip()[:80] if name and name.strip() else t['name']}** "
@@ -1257,10 +1271,8 @@ class Tournaments(commands.Cog):
             await interaction.followup.send(
                 f"❌ Reset failed: {e}", ephemeral=True)
             return
-        # Re-register persistent Register buttons under the new IDs and
-        # refresh the tee-sheet board so no stale IDs remain.
-        for new_id in sorted(report["renumbered"].values()):
-            self.bot.add_view(RegisterView(new_id))
+        # Refresh the tee-sheet board so no stale IDs remain. Legacy
+        # announcement buttons still carry old IDs (noted below).
         try:
             await ts.maybe_refresh(self.bot, str(interaction.guild_id))
         except Exception:  # noqa: BLE001 - board refresh is best-effort
@@ -1353,11 +1365,11 @@ class Tournaments(commands.Cog):
             )
 
     @tournament.command(name="announce",
-                        description="Re-post a tournament's signup "
+                        description="Re-post a tournament's "
                                     "announcement in #✍️event-signups (admin)")
     @app_commands.autocomplete(tournament=open_tournament_autocomplete)
     @app_commands.describe(
-        tournament="Defaults to the single tournament open for registration")
+        tournament="Defaults to the single current tournament")
     async def tournament_announce(self, interaction: discord.Interaction,
                                   tournament: Optional[int] = None):
         """Re-post the signup announcement for a registration-open
@@ -1385,12 +1397,11 @@ class Tournaments(commands.Cog):
             )
             return
         await interaction.response.defer(ephemeral=True)
-        self.bot.add_view(RegisterView(t["id"]))
         posted = await post_signup_announcement(
             self.bot, str(interaction.guild_id), t["id"])
         if posted:
             await interaction.followup.send(
-                f"✅ Signup announcement for **{t['name']}** posted in "
+                f"✅ Announcement for **{t['name']}** posted in "
                 f"{channel.mention}.",
                 ephemeral=True,
             )

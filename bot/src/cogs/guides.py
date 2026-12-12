@@ -22,7 +22,7 @@ def build_player_embed() -> discord.Embed:
     embed = discord.Embed(
         title="📖 Player Command Guide",
         description=(
-            "Everything you need to play: register, book tee times, submit "
+            "Everything you need to play: book tee times, submit "
             "scores, and check the boards.\nMost commands take a "
             "`tournament` option — if only one fits, it's picked for you."
         ),

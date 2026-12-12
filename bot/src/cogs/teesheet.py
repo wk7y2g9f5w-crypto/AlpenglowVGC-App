@@ -77,7 +77,7 @@ class TeeSheet(commands.Cog):
                 f"❌ Refresh failed: {e}", ephemeral=True
             )
             return
-        names = {ts.REGISTER_KIND: "Open for Registration",
+        names = {ts.REGISTER_KIND: "Current & Upcoming Tournaments",
                  ts.TEESHEET_KIND: "Tee Sheet"}
         failed = [(names.get(k, k), err)
                   for k, err in results.items() if err]

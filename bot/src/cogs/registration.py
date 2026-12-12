@@ -1,7 +1,13 @@
-"""Player registration: /register, /unregister, /roster + the Register button.
+"""Automatic registration in Discord: /roster + legacy buttons.
 
-Eligibility is per-event registration: only registered players can join tee
-times and submit scores.
+Registration matches the app (Cayden 2026-12-11): there are no
+/register or /unregister commands and new posts carry no Register
+button. ProTour placement, a Golf+ name (GGAccessible), or a GGA
+Teams roster spot decides eligibility via db.sync_automatic_
+registrations; historical events are unchanged. Buttons on
+already-posted messages only re-run that sync and report the result
+— they can never manually add an ineligible player or remove an
+eligible one.
 """
 from typing import Optional
 
@@ -10,16 +16,18 @@ from discord import app_commands
 from discord.ext import commands
 
 from src import db
-from src import teesheet as ts
 from src.cogs.common import (
-    open_tournament_autocomplete,
     active_tournament_autocomplete,
+    automatic_eligibility_text,
     resolve_tournament,
+    sync_and_is_registered,
 )
 
 
-async def do_register(interaction: discord.Interaction, tournament_id: int) -> None:
-    """Shared registration flow used by /register and the Register button."""
+async def handle_legacy_register_button(
+        interaction: discord.Interaction, tournament_id: int) -> None:
+    """Persistent handler for Register buttons posted before automatic
+    registration. Syncs the rules; never registers/unregisters by hand."""
     db_path = interaction.client.db_path
     t = await db.get_tournament(db_path, tournament_id)
     if not t or t["guild_id"] != str(interaction.guild_id):
@@ -27,100 +35,39 @@ async def do_register(interaction: discord.Interaction, tournament_id: int) -> N
             "❌ That tournament wasn't found in this server.", ephemeral=True
         )
         return
-    if t["status"] != "registration_open":
+    registered = await sync_and_is_registered(
+        db_path, t, str(interaction.user.id))
+    if db.tournament_is_historical(t):
         await interaction.response.send_message(
-            f"❌ Registration for **{t['name']}** is closed "
-            f"(status: {t['status'].replace('_', ' ')}).",
+            f"**{t['name']}** has ended, so its roster is historical. "
+            "Registration is automatic now — there is no button to tap "
+            "for current or future events.",
             ephemeral=True,
         )
         return
-
-    # No timezone gate (Cayden 2026-10-12): an unset timezone defaults
-    # to Eastern everywhere times are parsed or shown. The upsert keeps
-    # the player row /setup expects.
-    member = interaction.user
-    await db.upsert_player(db_path, str(member.id),
-                           member.display_name[:80])
-    new = await db.register_player(db_path, t["id"], str(interaction.user.id))
-
-    # Per-tournament participant role: "⛳ <tournament name>"
-    role_name = f"⛳ {t['name']}"[:100]
-    role = discord.utils.get(interaction.guild.roles, name=role_name)
-    role_note = ""
-    if role is None:
-        try:
-            role = await interaction.guild.create_role(
-                name=role_name, reason=f"Participant role for {t['name']}"
-            )
-        except discord.Forbidden:
-            role_note = ("\n⚠️ I couldn't create your participant role — an admin "
-                         "should check my role position (it must sit above roles I assign).")
-    if role is not None:
-        try:
-            if isinstance(member, discord.Member):
-                await member.add_roles(role)
-        except discord.Forbidden:
-            role_note = ("\n⚠️ I couldn't assign your participant role — an admin "
-                         "should move my role above it in Server Settings → Roles.")
-
-    if not new:
+    if registered:
         await interaction.response.send_message(
-            f"You're already registered for **{t['name']}**. ✅{role_note}",
+            f"✅ You're automatically registered for **{t['name']}** — "
+            "no sign-up step needed. Grab a tee time with "
+            "`/tee_time create` or join one via `/tee_times`.",
             ephemeral=True,
         )
-        return
-    await interaction.response.send_message(
-        f"✅ You're registered for **{t['name']}**! "
-        f"Next: grab a tee time with `/tee_time create` or join one via `/tee_times`.{role_note}",
-        ephemeral=True,
-    )
-    await ts.maybe_refresh(interaction.client, str(interaction.guild_id))
+    else:
+        await interaction.response.send_message(
+            f"Registration for **{t['name']}** is automatic, and you're "
+            "not currently eligible. This event is for "
+            f"{automatic_eligibility_text(t)}.",
+            ephemeral=True,
+        )
 
 
 class Registration(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @app_commands.command(name="register", description="Register for a tournament")
-    @app_commands.autocomplete(tournament=open_tournament_autocomplete)
-    @app_commands.describe(tournament="Defaults to the tournament open for registration")
-    async def register(self, interaction: discord.Interaction,
-                       tournament: Optional[int] = None):
-        t, err = await resolve_tournament(interaction, tournament,
-                                          ["registration_open"])
-        if err:
-            await interaction.response.send_message(err, ephemeral=True)
-            return
-        await do_register(interaction, t["id"])
-
-    @app_commands.command(name="unregister", description="Withdraw from a tournament")
-    @app_commands.autocomplete(tournament=active_tournament_autocomplete)
-    @app_commands.describe(tournament="Defaults to the single active tournament")
-    async def unregister(self, interaction: discord.Interaction,
-                         tournament: Optional[int] = None):
-        t, err = await resolve_tournament(
-            interaction, tournament, ["registration_open", "in_progress"]
-        )
-        if err:
-            await interaction.response.send_message(err, ephemeral=True)
-            return
-        removed = await db.unregister_player(
-            self.bot.db_path, t["id"], str(interaction.user.id)
-        )
-        # Also drop them from all their tee times, if any.
-        await db.leave_all_tee_times(self.bot.db_path, t["id"],
-                                     str(interaction.user.id))
-        if removed:
-            await interaction.response.send_message(
-                f"✅ You've been withdrawn from **{t['name']}**.", ephemeral=True
-            )
-        else:
-            await interaction.response.send_message(
-                f"You weren't registered for **{t['name']}**.", ephemeral=True
-            )
-        await ts.maybe_refresh(self.bot, str(interaction.guild_id))
-
-    @app_commands.command(name="roster", description="Show registered players")
+    @app_commands.command(
+        name="roster",
+        description="Show automatically registered players")
     @app_commands.autocomplete(tournament=active_tournament_autocomplete)
     @app_commands.describe(tournament="Defaults to the single active tournament")
     async def roster(self, interaction: discord.Interaction,
@@ -131,6 +78,10 @@ class Registration(commands.Cog):
         if err:
             await interaction.response.send_message(err, ephemeral=True)
             return
+        # Current/future rosters always reflect the automatic rules;
+        # the sync itself leaves historical events untouched.
+        await db.sync_automatic_registrations(
+            self.bot.db_path, tournament_id=t["id"])
         roster = await db.get_roster(self.bot.db_path, t["id"])
         embed = discord.Embed(
             title=f"📋 {t['name']} — Roster ({len(roster)})",
@@ -143,7 +94,9 @@ class Registration(commands.Cog):
             if len(roster) > 50:
                 embed.set_footer(text=f"…and {len(roster) - 50} more")
         else:
-            embed.description = "Nobody registered yet."
+            embed.description = (
+                "Nobody is automatically registered yet. This event is "
+                f"for {automatic_eligibility_text(t)}.")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
 

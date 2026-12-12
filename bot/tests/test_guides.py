@@ -42,10 +42,12 @@ class TestGuideContent(unittest.TestCase):
 
     def test_player_guide_covers_core_flows(self):
         text = gc.guide_text(gc.PLAYER_COMMANDS)
-        for cmd in ("/register", "/tee_time create", "/submit_score",
+        for cmd in ("/roster", "/tee_time create", "/submit_score",
                     "/leaderboard", "/sidequest log", "/stats",
                     "/season standings"):
             self.assertIn(cmd, text)
+        self.assertNotIn("/register", text)
+        self.assertNotIn("/unregister", text)
 
     def test_grouped_preserves_category_order(self):
         groups = gc.grouped(gc.PLAYER_COMMANDS)

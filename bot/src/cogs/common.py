@@ -52,6 +52,39 @@ async def viewer_tee_time_when(db_path, discord_id: str,
     return f" {when}" if when else ""
 
 
+def automatic_eligibility_text(tournament: dict) -> str:
+    """Who automatic registration puts in this league's events."""
+    league = (tournament or {}).get("league")
+    if league == "gga_teams":
+        return ("players on a GGA Teams roster (everyone else stays on "
+                "the waitlist until an admin places them)")
+    if league == "ggaccessible":
+        return "every player with a Golf+ name in the app"
+    if league == "protour":
+        return ("players placed in ProTour (handicap 5 or better) with "
+                "a Golf+ name in the app")
+    return "eligible players, by league or Teams roster"
+
+
+def not_eligible_message(tournament: dict, subject: str = "You're") -> str:
+    return (f"❌ {subject} not eligible for **{tournament['name']}**. "
+            "Registration is automatic — this event is for "
+            f"{automatic_eligibility_text(tournament)}.")
+
+
+async def sync_and_is_registered(db_path, tournament: dict,
+                                 discord_id: str) -> bool:
+    """Re-run automatic registration for one player/event, then check.
+
+    Never a manual add: the shared db sync only registers players the
+    league/roster rules make eligible, and leaves historical events
+    untouched.
+    """
+    await db.sync_automatic_registrations(
+        db_path, discord_id=str(discord_id), tournament_id=tournament["id"])
+    return await db.is_registered(db_path, tournament["id"], str(discord_id))
+
+
 async def is_admin(interaction: discord.Interaction) -> bool:
     """True if the user has the admin role, the Tournament Director role,
     or Manage Server permission.

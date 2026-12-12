@@ -21,9 +21,9 @@ until an admin verifies them.
   still accepted. Each tournament records Golf+ round settings: tee position
   (Front/Middle/Back), pin position (Black/White/Red), wind (Low/Moderate/
   Severe), and green speed (Very Fast/Pro).
-- **Registration** — `/register` (or the ✅ button on the announcement).
-  Eligibility = registered for that event. Players get a `⛳ <tournament>`
-  role.
+- **Registration** — automatic, matching the app: ProTour placement,
+  a Golf+ name (GGAccessible), or a GGA Teams roster spot. No commands
+  or buttons; `/roster` shows who is in.
 - **Tee times** — `/tee_time create` (times in your local timezone, set with
   `/set_timezone`); joining someone else's
   tee time sends them a request they approve with ✅/❌ buttons
@@ -149,11 +149,11 @@ absent, and every card shows its verification status.
 
 | Command | Who | What |
 |---|---|---|
-| `/tournament create` | Admin | New tournament (format, holes, course, start/end dates, optional pars) + announcement with Register button |
+| `/tournament create` | Admin | New tournament (format, holes, course, start/end dates, optional pars) + announcement (no Register button) |
 | `/tournament list` | Anyone | Tournaments with format, dates, and statuses — pick which to play |
 | `/tournament start` | Admin | Opens play, posts + pins the live leaderboard |
 | `/tournament complete` | Admin | Closes it, posts final standings (pending join requests expire) |
-| `/register`, `/unregister`, `/roster` | Anyone | Per-event eligibility and roster |
+| `/roster` | Anyone | Automatically registered players (by league / Teams roster) |
 | `/tee_time create` | Registered | Create a tee time (`YYYY-MM-DD`, `HH:MM` your local time); you auto-join |
 | `/tee_times` | Anyone | Tee sheet with Request / Leave buttons (requests need creator approval) |
 | `/tee_time request` | Registered | Request to join someone's tee time |
@@ -202,8 +202,8 @@ src/
   leaderboard_render.py single leaderboard renderer (command + auto-refresh)
   cogs/
     common.py           admin gate, tournament autocomplete/resolution
-    tournaments.py      /tournament group + Register button
-    registration.py     /register /unregister /roster
+    tournaments.py      /tournament group + legacy button dispatch
+    registration.py     /roster + legacy Register-button handler
     teetimes.py         /tee_time group, /tee_times, reminder loop,
                       join-request approvals
     scoring.py          /submit_score modal, cards, /team group, admin tools

@@ -10,6 +10,8 @@ from src import leaderboard_render
 from src.cogs.common import (
     active_tournament_autocomplete,
     inprogress_tournament_autocomplete,
+    not_eligible_message,
+    sync_and_is_registered,
     require_admin,
     resolve_tournament,
 )
@@ -139,10 +141,10 @@ class Matches(commands.Cog):
             )
             return
         for pid, label in ((me, "You"), (opp, opponent.display_name)):
-            if not await db.is_registered(self.bot.db_path, t["id"], pid):
+            if not await sync_and_is_registered(self.bot.db_path, t, pid):
                 await interaction.response.send_message(
-                    f"❌ {label} {'are' if pid == me else 'is'} not registered for "
-                    f"**{t['name']}**.",
+                    not_eligible_message(
+                        t, subject=f"{label} {'are' if pid == me else 'is'}"),
                     ephemeral=True,
                 )
                 return
