@@ -1091,6 +1091,7 @@ async def init_db(db_path: str) -> None:
     # Repair them on every startup; the sweep is idempotent.
     await claim_placeholders_for_existing_players(db_path)
     await sync_automatic_registrations(db_path)
+    await repair_gga_teams_tee_time_capacities(db_path)
 
 
 async def _migrate(db_path: str) -> None:
@@ -5758,14 +5759,72 @@ async def count_player_round_tee_times(db_path, tournament_id, discord_id,
     return row["c"] if row else 0
 
 
+async def gga_teams_round_format(db_path, tournament_id,
+                                 round_number) -> str | None:
+    """'scramble'/'strokeplay' for a GGA Teams round, else None.
+
+    The round's explicit format wins; a single-format Teams event
+    inherits scramble/stroke from the tournament. This is the shared
+    boundary for app, API and Discord tee-time capacity rules.
+    """
+    t = await get_tournament(db_path, tournament_id)
+    if t is None or t.get("league") != "gga_teams":
+        return None
+    rnd = await get_round(db_path, tournament_id, round_number)
+    fmt = (rnd or {}).get("format")
+    if fmt in ("scramble", "strokeplay"):
+        return fmt
+    return {"scramble": "scramble", "stroke": "strokeplay"}.get(
+        t.get("format"))
+
+
+async def repair_gga_teams_tee_time_capacities(db_path, today=None) -> dict:
+    """Idempotent startup repair for remaining GGA Teams tee times.
+
+    Strokeplay is always open to four individual players. Scramble
+    sheets with at most one rep become one-team sheets. A legacy sheet
+    that somehow already contains multiple reps is left exactly as-is
+    (never delete/rewrite players) and counted in the report.
+    Historical tournaments are untouched.
+    """
+    report = {"strokeplay_fixed": 0, "scramble_fixed": 0,
+              "scramble_multi_team_left": 0}
+    tournaments = await _fetchall(
+        db_path, "SELECT * FROM tournaments WHERE league = 'gga_teams'")
+    for t in tournaments:
+        if tournament_is_historical(t, today=today):
+            continue
+        for tt in await list_tee_times(db_path, t["id"]):
+            fmt = await gga_teams_round_format(
+                db_path, t["id"], tt.get("round_number") or 1)
+            if fmt == "strokeplay" and tt.get("max_players") != 4:
+                await _execute(
+                    db_path,
+                    "UPDATE tee_times SET max_players = 4 WHERE id = ?",
+                    (tt["id"],))
+                report["strokeplay_fixed"] += 1
+            elif fmt == "scramble":
+                players = await get_tee_time_players(db_path, tt["id"])
+                if len(players) > 1:
+                    report["scramble_multi_team_left"] += 1
+                elif tt.get("max_players") != 1:
+                    await _execute(
+                        db_path,
+                        "UPDATE tee_times SET max_players = 1 WHERE id = ?",
+                        (tt["id"],))
+                    report["scramble_fixed"] += 1
+    return report
+
+
 async def join_tee_time_as_team(db_path, tee_time_id, discord_id,
                                 team_id) -> str:
     """Join a tournament tee time repping a tournament team (alt-shot).
 
-    One player per team per sheet; up to 2 teams per tee time; a player may
-    rep up to 3 different teams in one round. Returns 'ok', 'missing',
-    'started', 'already', 'not_on_team', 'team_taken' (team already repped
-    on this sheet), 'full' (2 teams), or 'round_cap' (3 teams this round).
+    One player per team per sheet. Legacy formats allow up to 2 teams;
+    a GGA Teams scramble allows exactly one 3-player team, and its
+    strokeplay rounds are individual. Returns 'ok', 'missing', 'started',
+    'already', 'not_on_team', 'team_taken', 'full', 'individual_round',
+    or 'round_cap'.
     """
     tt = await get_tee_time(db_path, tee_time_id)
     if tt is None:
@@ -5773,6 +5832,10 @@ async def join_tee_time_as_team(db_path, tee_time_id, discord_id,
     if tt.get("started_at"):
         return "started"
     rn = tt.get("round_number") or 1
+    gga_format = await gga_teams_round_format(
+        db_path, tt["tournament_id"], rn)
+    if gga_format == "strokeplay":
+        return "individual_round"
     team = await get_team(db_path, team_id)
     if team is None or team["tournament_id"] != tt["tournament_id"]:
         return "missing"
@@ -5796,7 +5859,7 @@ async def join_tee_time_as_team(db_path, tee_time_id, discord_id,
     )
     if other is not None:
         return "team_round_conflict"
-    if len(players) >= 2:
+    if len(players) >= (1 if gga_format == "scramble" else 2):
         return "full"
     if await count_player_round_tee_times(db_path, tt["tournament_id"],
                                          discord_id, rn,
@@ -5815,6 +5878,12 @@ async def join_tee_time_as_team(db_path, tee_time_id, discord_id,
 async def create_tee_time(db_path, tournament_id, label, starts_at, max_players,
                           created_by, channel_id, round_number: int = 1) -> int:
     round_number = max(1, min(5, int(round_number or 1)))
+    gga_format = await gga_teams_round_format(
+        db_path, tournament_id, round_number)
+    if gga_format == "scramble":
+        max_players = 1  # one team rep; the team itself has 3 players
+    elif gga_format == "strokeplay":
+        max_players = 4  # always open to four individual players
     lastrowid, _ = await _execute(
         db_path,
         "INSERT INTO tee_times (tournament_id, label, starts_at, max_players,"
@@ -5846,8 +5915,32 @@ async def update_tee_time(db_path, tee_time_id, *, label=None,
                           starts_at=None, round_number=None) -> bool:
     """Update a tee time's label, start time (ISO string) and/or round.
 
-    Returns True when a row was actually changed.
+    Returns True when a row was actually changed. Moving a GGA Teams
+    sheet between rounds also resets its fixed capacity, and refuses
+    (ValueError) a move whose current occupants cannot fit the target
+    round's scramble/strokeplay shape.
     """
+    capacity = None
+    if round_number is not None:
+        tt = await get_tee_time(db_path, tee_time_id)
+        if tt is not None:
+            target = max(1, min(5, int(round_number)))
+            fmt = await gga_teams_round_format(
+                db_path, tt["tournament_id"], target)
+            if fmt:
+                players = await get_tee_time_players(db_path, tee_time_id)
+                if fmt == "scramble" and (
+                        len(players) > 1
+                        or any(not p.get("team_id") for p in players)):
+                    raise ValueError(
+                        "A GGA Teams scramble tee time holds one team only.")
+                if fmt == "strokeplay" and (
+                        len(players) > 4
+                        or any(p.get("team_id") for p in players)):
+                    raise ValueError(
+                        "A GGA Teams strokeplay tee time holds up to four "
+                        "individual players.")
+                capacity = 1 if fmt == "scramble" else 4
     sets, params = [], []
     if label is not None:
         sets.append("label = ?")
@@ -5858,6 +5951,9 @@ async def update_tee_time(db_path, tee_time_id, *, label=None,
     if round_number is not None:
         sets.append("round_number = ?")
         params.append(max(1, min(5, int(round_number))))
+    if capacity is not None:
+        sets.append("max_players = ?")
+        params.append(capacity)
     if not sets:
         return False
     params.append(tee_time_id)
@@ -6227,13 +6323,21 @@ async def join_tee_time(db_path, tee_time_id, discord_id) -> str:
     players = await get_tee_time_players(db_path, tee_time_id)
     if any(p["discord_id"] == discord_id for p in players):
         return "already"
+    gga_format = await gga_teams_round_format(
+        db_path, tt["tournament_id"], tt.get("round_number") or 1)
+    if gga_format == "scramble":
+        return "team_only"
+    if gga_format == "strokeplay" and not await is_real_team_member(
+            db_path, tt["tournament_id"], discord_id):
+        return "not_team_member"
     conflict = await tee_time_for_round(
         db_path, tt["tournament_id"], tt.get("round_number") or 1, discord_id,
         exclude_tee_time_id=tee_time_id,
     )
     if conflict is not None:
         return "round_conflict"
-    if len(players) >= (tt["max_players"] or 4):
+    capacity = 4 if gga_format == "strokeplay" else (tt["max_players"] or 4)
+    if len(players) >= capacity:
         return "full"
     await _execute(
         db_path,
@@ -6491,7 +6595,24 @@ async def create_join_request(db_path, tee_time_id, discord_id,
     players = await get_tee_time_players(db_path, tee_time_id)
     if any(p["discord_id"] == discord_id for p in players):
         return "already"
-    if len(players) >= (tt["max_players"] or 4):
+    gga_format = await gga_teams_round_format(
+        db_path, tt["tournament_id"], tt.get("round_number") or 1)
+    if gga_format == "scramble":
+        # Nobody may request into a separate team's scramble sheet.
+        # An empty sheet may still receive a team request.
+        if players:
+            return "full"
+        if team_id is None:
+            return "team_only"
+    elif gga_format == "strokeplay":
+        if not await is_real_team_member(
+                db_path, tt["tournament_id"], discord_id):
+            return "not_team_member"
+        team_id = None  # individual cards, regardless of team
+    capacity = (1 if gga_format == "scramble"
+                else 4 if gga_format == "strokeplay"
+                else (tt["max_players"] or 4))
+    if len(players) >= capacity:
         return "full"
     existing = await _fetchone(
         db_path,

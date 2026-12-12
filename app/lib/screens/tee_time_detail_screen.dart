@@ -727,6 +727,8 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
           final canEnterScores = inIt || data.isAdmin || onSheetTeam;
           final isWitness = tt.witnesses
               .any((w) => w.discordId == widget.myDiscordId);
+          final ggaScramble =
+              widget.tournament.isGgaScrambleRound(tt.roundNumber);
           final pending = data.requests
               .where((r) => r.status.toLowerCase() == 'pending')
               .toList();
@@ -763,7 +765,8 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
                   const SizedBox(height: 4),
                   Text(formatLocal(tt.startsAtUtc),
                       style: const TextStyle(color: Colors.white70)),
-                  Text('${tt.spotsFilled}/${tt.maxPlayers} players',
+                  Text(widget.tournament.teeTimeCapacityLabel(
+                      tt.roundNumber, tt.spotsFilled, tt.maxPlayers),
                       style: const TextStyle(color: Colors.white70)),
                 ],
               ),
@@ -950,14 +953,15 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  if (!inIt && !tt.isFull && !tt.isStarted)
+                  if (!inIt && !tt.isFull && !tt.isStarted &&
+                      !(ggaScramble && tt.players.isNotEmpty))
                     ElevatedButton.icon(
                       onPressed: () => _joinOrRequest(tt,
                           request: false, isAdmin: data.isAdmin),
                       icon: const Icon(Icons.add),
                       label: const Text('Join'),
                     ),
-                  if (!inIt && tt.isFull && !tt.isStarted)
+                  if (!inIt && tt.isFull && !tt.isStarted && !ggaScramble)
                     OutlinedButton.icon(
                       onPressed: () => _joinOrRequest(tt,
                           request: true, isAdmin: data.isAdmin),
@@ -965,6 +969,7 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
                       label: const Text('Request to join'),
                     ),
                   if (_isTeamFormat &&
+                      !ggaScramble &&
                       data.isAdmin &&
                       !tt.isStarted &&
                       tt.players.length < 2)

@@ -121,7 +121,7 @@ class TeamScoringApiTestCase(ApiTestCase):
         return r.json()
 
     def _finish_two_squads(self, vikings_r2=None, bears_r2=None):
-        """Two 3-player squads, one sheet, both rounds carded.
+        """Two 3-player squads, separate scramble sheets, both rounds carded.
 
         Vikings (1,2,3) shoot all 4s; Bears (4,5,6) all 5s. R1 is the
         shared scramble card; R2 is three solo cards per team. Pass
@@ -133,28 +133,41 @@ class TeamScoringApiTestCase(ApiTestCase):
         bears = self._mk_squad("4", "5", "6")
         run(db.set_tournament_status(self.db_path, self.tid, "in_progress"))
         tt = self._tt("1", vikings["id"]).json()
-        r = self.client.post(f"/api/tee-times/{tt['id']}/join",
-                             headers=self.h("4"),
-                             json={"team_id": bears["id"]})
-        self.assertEqual(r.status_code, 200, r.text)
+        bears_tt = self._tt("4", bears["id"], label="Bears").json()
         run(db.start_tournament_tee_time(self.db_path, tt["id"], "1"))
-        # R1 scramble: one shared card per team.
-        r = self._card(tt["id"], "1", vikings["id"], [4] * 18, 1)
-        self.assertEqual(r.status_code, 200, r.text)
-        r = self._card(tt["id"], "4", bears["id"], [5] * 18, 1)
-        self.assertEqual(r.status_code, 200, r.text)
-        # R2 strokeplay: one card per member (filed by the rep — score
-        # entry is open, the team just has to be on the sheet).
-        for uid, scores in (vikings_r2 or {"1": [4] * 18, "2": [4] * 18,
-                                           "3": [4] * 18}).items():
-            r = self._card(tt["id"], "1", vikings["id"], scores, 2,
-                           player_id=uid)
+        run(db.start_tournament_tee_time(self.db_path, bears_tt["id"], "4"))
+        # A one-team scramble sheet is a solo tee time under the
+        # existing witness rule, so its card stays pending until crew
+        # verification (the normal verify pile) — verify it here, as
+        # crew would, before checking the board.
+        for sheet, uid, team, scores in (
+                (tt, "1", vikings, [4] * 18),
+                (bears_tt, "4", bears, [5] * 18)):
+            r = self._card(sheet["id"], uid, team["id"], scores, 1)
             self.assertEqual(r.status_code, 200, r.text)
-        for uid, scores in (bears_r2 or {"4": [5] * 18, "5": [5] * 18,
-                                         "6": [5] * 18}).items():
-            r = self._card(tt["id"], "4", bears["id"], scores, 2,
-                           player_id=uid)
-            self.assertEqual(r.status_code, 200, r.text)
+            run(db.verify_scorecard(
+                self.db_path, r.json()["card"]["id"], "123"))
+        # R2: individual sheets/cards (mixed teams are allowed; one
+        # sheet per player keeps this scoring fixture simple).
+        for team, cards in (
+                (vikings, vikings_r2 or {"1": [4] * 18, "2": [4] * 18,
+                                         "3": [4] * 18}),
+                (bears, bears_r2 or {"4": [5] * 18, "5": [5] * 18,
+                                     "6": [5] * 18})):
+            for uid, scores in cards.items():
+                r = self._tt(uid, None, round_number=2, max_players=1,
+                             label=f"R2 {uid}")
+                self.assertEqual(r.status_code, 200, r.text)
+                sheet = r.json()
+                self.assertEqual(sheet["max_players"], 4)
+                run(db.start_tournament_tee_time(
+                    self.db_path, sheet["id"], uid))
+                r = self._card(sheet["id"], uid, team["id"], scores, 2,
+                               player_id=uid)
+                self.assertEqual(r.status_code, 200, r.text)
+                # Solo sheet: pending until crew verification.
+                run(db.verify_scorecard(
+                    self.db_path, r.json()["card"]["id"], "123"))
         return vikings, bears, tt
 
     # -- creation + validation ----------------------------------------

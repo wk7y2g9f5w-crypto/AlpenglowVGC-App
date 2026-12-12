@@ -312,6 +312,28 @@ class Tournament {
   /// round, so this is a safe fallback for locally-built tournaments).
   String? roundFormat(int n) => roundByNumber(n)?.format ?? format;
 
+  /// GGA Teams tee-time shape for a round, else null. Scramble is one
+  /// 3-player team; strokeplay is always four individual players.
+  String? ggaTeamsRoundFormat(int n) {
+    if (league != 'gga_teams') return null;
+    final f = roundFormat(n);
+    if (f == 'scramble' || f == 'strokeplay') return f;
+    return f == 'stroke' ? 'strokeplay' : null;
+  }
+
+  bool isGgaScrambleRound(int n) => ggaTeamsRoundFormat(n) == 'scramble';
+  bool isGgaStrokeplayRound(int n) =>
+      ggaTeamsRoundFormat(n) == 'strokeplay';
+
+  /// The max-players picker exists only where capacity is a choice.
+  bool showTeeTimeMaxSelector(int n, {required bool needsTeam}) =>
+      !needsTeam && !isGgaStrokeplayRound(n);
+
+  String teeTimeCapacityLabel(int n, int filled, int maxPlayers) =>
+      isGgaScrambleRound(n) && filled > 0
+          ? '1/1 team (3 players)'
+          : '$filled/$maxPlayers players';
+
   /// True for a Mixed tournament — every round carries its own format.
   bool get isMixed => format == 'mixed';
 

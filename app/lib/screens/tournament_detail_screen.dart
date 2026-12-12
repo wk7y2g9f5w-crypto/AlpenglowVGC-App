@@ -1128,7 +1128,9 @@ class _TeeTimesTabState extends State<_TeeTimesTab> {
                   ],
                 ),
                 const SizedBox(height: 12),
-                if (!needsTeam(roundNumber))
+                if (widget.tournament.showTeeTimeMaxSelector(
+                    roundNumber,
+                    needsTeam: needsTeam(roundNumber)))
                   Row(
                     mainAxisAlignment:
                         MainAxisAlignment.spaceBetween,
@@ -1155,10 +1157,19 @@ class _TeeTimesTabState extends State<_TeeTimesTab> {
                       ),
                     ],
                   ),
-                if (needsTeam(roundNumber))
+                if (widget.tournament.isGgaStrokeplayRound(roundNumber))
                   const Text(
-                    'One rep per team · up to 2 teams per tee time.',
-                    style: TextStyle(
+                    'Always open to 4 players. Any rostered Teams League '
+                    'player can join, regardless of team.',
+                    style: TextStyle(color: Colors.grey, fontSize: 12),
+                  ),
+                if (needsTeam(roundNumber))
+                  Text(
+                    widget.tournament.isGgaScrambleRound(roundNumber)
+                        ? 'One 3-player team per tee time. No other team '
+                            'can join.'
+                        : 'One rep per team · up to 2 teams per tee time.',
+                    style: const TextStyle(
                         color: Colors.grey, fontSize: 12),
                   ),
               ],
@@ -1250,7 +1261,7 @@ class _TeeTimesTabState extends State<_TeeTimesTab> {
                     widget.tournament.courseForRound(tt.roundNumber),
                 title: tt.label,
                 line1:
-                    '${formatLocal(tt.startsAtUtc)} · ${tt.spotsFilled}/${tt.maxPlayers} players${tt.roundNumber > 1 ? ' · Round ${tt.roundNumber}' : ''}${isCreator ? ' · yours' : ''}',
+                    '${formatLocal(tt.startsAtUtc)} · ${widget.tournament.teeTimeCapacityLabel(tt.roundNumber, tt.spotsFilled, tt.maxPlayers)}${tt.roundNumber > 1 ? ' · Round ${tt.roundNumber}' : ''}${isCreator ? ' · yours' : ''}',
                 trailing: inIt
                     ? const Icon(Icons.check, color: Colors.green)
                     : tt.isFull

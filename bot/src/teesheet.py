@@ -92,7 +92,8 @@ class BoardTeeSheetView(discord.ui.View):
         for t, tee_times in sections:
             for tt in tee_times:
                 # Started rounds lock joining — no Request button.
-                if tt.get("started_at"):
+                if tt.get("started_at") or tt.get(
+                        "gga_round_format") == "scramble":
                     continue
                 custom_id = f"board_ttreq:{tt['id']}"
                 if custom_id in seen:
@@ -184,6 +185,8 @@ async def _upcoming_tee_times(db_path, guild_id):
                         continue
                 except ValueError:
                     pass
+            tt["gga_round_format"] = await db.gga_teams_round_format(
+                db_path, t["id"], tt.get("round_number") or 1)
             players = await db.get_tee_time_players(db_path, tt["id"])
             pending = await db.list_pending_join_requests(db_path, tt["id"])
             out.append((t, tt, players, pending))
@@ -193,7 +196,9 @@ async def _upcoming_tee_times(db_path, guild_id):
 
 def _tee_time_value(tt: dict, players: list[dict], pending: list[dict]) -> str:
     spots = tt["max_players"] - len(players)
-    status = f"{len(players)}/{tt['max_players']} players"
+    status = ("1/1 team (3 players)"
+              if tt.get("gga_round_format") == "scramble" and players
+              else f"{len(players)}/{tt['max_players']} players")
     if spots <= 0:
         status += " — **FULL**"
     if pending:

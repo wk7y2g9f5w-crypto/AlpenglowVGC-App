@@ -511,34 +511,84 @@ class GgaTeamsApiTestCase(ApiTestCase):
         self.assertEqual(r.status_code, 409)
         self.assertEqual(r.json()["code"], "round_conflict")
 
-    def test_join_singles_tee_time_blocked(self):
-        team = self._mk_squad("1", "2", "3")
-        self._submit_r1_card(team["id"])
-        r = self._tt("1", None, round_number=2)
+    def _four_teams_with_r1_cards(self):
+        """Players 1-5 each on a different team, R1 cards submitted."""
+        self._ensure_gga()
+        teams = {}
+        for uid in ("1", "2", "3", "4", "5"):
+            team_id = run(db.create_team(
+                self.db_path, self.tid, f"Team {uid}", uid))
+            run(db.add_team_member(self.db_path, team_id, uid))
+            run(db._execute(
+                self.db_path,
+                "INSERT INTO scorecards (tournament_id, round_number, team_id,"
+                " holes_json, total, status, submitted_at)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (self.tid, 1, team_id, "[4]", 4, "verified",
+                 db.utcnow_iso())))
+            teams[uid] = team_id
+        return teams
+
+    def test_singles_always_four_mixed_teams_and_fifth_refused(self):
+        self._four_teams_with_r1_cards()
+        r = self._tt("1", None, round_number=2, max_players=1)
         self.assertEqual(r.status_code, 200, r.text)
         tt = r.json()
-        # Another player (even a teammate) cannot join an individual card.
+        self.assertEqual(tt["max_players"], 4)
+        # Direct joins from three other teams; no same-team restriction.
+        for uid in ("2", "3"):
+            r = self.client.post(f"/api/tee-times/{tt['id']}/join",
+                                 headers=self.h(uid))
+            self.assertEqual(r.status_code, 200, r.text)
+        # Fourth player, also another team, through request/approve.
+        r = self.client.post(f"/api/tee-times/{tt['id']}/request",
+                             headers=self.h("4"))
+        self.assertEqual(r.status_code, 200, r.text)
+        req = run(db.get_pending_request(self.db_path, tt["id"], "4"))
+        r = self.client.post(
+            f"/api/tee-times/{tt['id']}/requests/{req['id']}/approve",
+            headers=self.h("1"))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["status"], "accepted")
+        self.assertEqual(
+            {p["discord_id"] for p in run(
+                db.get_tee_time_players(self.db_path, tt["id"]))},
+            {"1", "2", "3", "4"})
         r = self.client.post(f"/api/tee-times/{tt['id']}/join",
-                             headers=self.h("2"))
-        self.assertEqual(r.status_code, 403)
-        self.assertEqual(r.json()["code"], "singles_tee_time")
-        # An outsider is blocked the same way.
+                             headers=self.h("5"))
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["code"], "tee_time_full")
+        # Unrostered/waitlist player remains ineligible.
         r = self.client.post(f"/api/tee-times/{tt['id']}/join",
                              headers=self.h("8"))
         self.assertEqual(r.status_code, 403)
-        self.assertEqual(r.json()["code"], "singles_tee_time")
+        self.assertEqual(r.json()["code"], "not_team_member")
+        # 2+ actual players cover the witness rule.
+        r = self.client.post(f"/api/tee-times/{tt['id']}/start",
+                             headers=self.h("1"))
+        self.assertEqual(r.status_code, 200, r.text)
 
-    def test_join_scramble_tee_time_blocks_non_members(self):
+    def test_scramble_one_team_direct_request_and_admin_refused(self):
         team = self._mk_squad("1", "2", "3")
-        r = self._tt("1", team["id"])
+        other = self._mk_squad("4", "5", "6")
+        r = self._tt("1", team["id"], max_players=4)
         self.assertEqual(r.status_code, 200, r.text)
         tt = r.json()
-        # A non-member cannot join the scramble sheet at all.
+        self.assertEqual(tt["max_players"], 1)
+        for uid, path, body in (
+                ("4", "join", {"team_id": other["id"]}),
+                ("4", "request", {"team_id": other["id"]}),
+                ("2", "join", {"team_id": team["id"]})):
+            r = self.client.post(f"/api/tee-times/{tt['id']}/{path}",
+                                 headers=self.h(uid), json=body)
+            self.assertEqual(r.status_code, 409, r.text)
+            self.assertEqual(r.json()["code"], "one_team_only")
+        self._admin_only("7")
         r = self.client.post(f"/api/tee-times/{tt['id']}/join",
-                             headers=self.h("4"),
-                             json={"team_id": team["id"]})
-        self.assertEqual(r.status_code, 403)
-        self.assertEqual(r.json()["code"], "not_on_team")
+                             headers=self.h("7"),
+                             json={"team_id": other["id"]})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(r.json()["code"], "one_team_only")
 
     # -- admin season roster management --------------------------------
     def _season_teams(self, count=3, missing_last=False):

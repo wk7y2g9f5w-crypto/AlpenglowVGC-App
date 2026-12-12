@@ -3003,7 +3003,8 @@ async def create_tee_time(
     # card. A gga_teams round without an explicit format falls through
     # to the existing Mixed team flow below.
     is_gga = t.get("league") == "gga_teams"
-    gga_round_format = round_row.get("format") if is_gga else None
+    gga_round_format = await db.gga_teams_round_format(
+        DB_PATH, t["id"], body.round_number) if is_gga else None
     gga_scramble = is_gga and gga_round_format == "scramble"
     gga_singles = is_gga and gga_round_format == "strokeplay"
     rep_id = user["discord_id"]
@@ -3226,7 +3227,8 @@ async def create_tee_time(
         t["id"],
         body.label,
         starts.isoformat(),
-        2 if team_join else body.max_players,
+        (1 if gga_scramble else 4 if gga_singles
+         else 2 if team_join else body.max_players),
         user["discord_id"],
         None,  # channel_id: bot-only field
         round_number=body.round_number,
@@ -3264,27 +3266,39 @@ class TeeTimeJoin(BaseModel):
 async def join_tee_time(tee_time_id: int, user: CurrentUser,
                         body: TeeTimeJoin | None = None) -> dict:
     tt, t = await _tee_time_or_404(tee_time_id)
-    # GGA Teams singles (strokeplay) rounds are individual cards: no
-    # one else may join them. The creator auto-joined at creation, so
-    # a re-join by someone already on the sheet still falls through
-    # to the normal 'already' result below.
-    if t.get("league") == "gga_teams":
-        round_row = await db.get_round(
-            DB_PATH, t["id"], tt.get("round_number") or 1)
-        if round_row is not None and round_row.get("format") == "strokeplay":
-            players = await db.get_tee_time_players(DB_PATH, tt["id"])
-            if not any(p["discord_id"] == user["discord_id"]
-                       for p in players):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail={
-                        "code": "singles_tee_time",
-                        "message": "This is an individual tee time — "
-                                   "no one else can join it.",
-                    },
-                )
-    team_id = body.team_id if body else None
-    is_team_format = t.get("format") in TEAM_FORMATS
+    # GGA Teams (Cayden 2026-12-11): scramble is exactly one 3-player
+    # team and nobody joins a separate team's sheet; strokeplay is
+    # always open to four individual players, and any rostered Teams
+    # League member may join regardless of team.
+    gga_format = await db.gga_teams_round_format(
+        DB_PATH, t["id"], tt.get("round_number") or 1)
+    gga_singles = gga_format == "strokeplay"
+    my_team = None
+    if gga_format == "scramble":
+        players = await db.get_tee_time_players(DB_PATH, tt["id"])
+        if any(p["discord_id"] == user["discord_id"] for p in players):
+            return {"joined": True, "already": True}
+        if players:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "one_team_only",
+                        "message": "A Teams scramble tee time holds one "
+                                   "3-player team only."},
+            )
+    elif gga_singles:
+        my_team = await db.get_player_team(
+            DB_PATH, t["id"], user["discord_id"])
+        if my_team is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "not_team_member",
+                        "message": "Only a player on a Teams League roster "
+                                   "can join this tee time."},
+            )
+    team_id = None if gga_singles else (body.team_id if body else None)
+    is_team_format = (gga_format == "scramble"
+                      or (not gga_singles
+                          and t.get("format") in TEAM_FORMATS))
     if is_team_format:
         if team_id is None:
             raise HTTPException(
@@ -3357,6 +3371,20 @@ async def join_tee_time(tee_time_id: int, user: CurrentUser,
                         ),
                     },
                 )
+        elif gga_singles:
+            if rnd > 1 and not await db.has_completed_round_team_card(
+                DB_PATH, t["id"], my_team["id"], rnd - 1
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": "previous_round_incomplete",
+                        "message": (
+                            f"Your team hasn't submitted Round {rnd - 1} yet — "
+                            "tournament rounds are played in order."
+                        ),
+                    },
+                )
         else:
             await _require_previous_round_played(t["id"], user["discord_id"], rnd)
     if is_team_format:
@@ -3372,6 +3400,16 @@ async def join_tee_time(tee_time_id: int, user: CurrentUser,
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "tee_time_full"},
+        )
+    if result in ("team_only", "individual_round"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "one_team_only" if result == "team_only" else result},
+        )
+    if result == "not_team_member":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "not_team_member"},
         )
     if result == "not_on_team":
         raise HTTPException(
@@ -3770,10 +3808,16 @@ async def update_tee_time(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)
             )
         starts_at = starts.isoformat()
-    changed = await db.update_tee_time(
-        DB_PATH, tt["id"], label=body.label, starts_at=starts_at,
-        round_number=body.round_number,
-    )
+    try:
+        changed = await db.update_tee_time(
+            DB_PATH, tt["id"], label=body.label, starts_at=starts_at,
+            round_number=body.round_number,
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "tee_time_capacity", "message": str(e)},
+        )
     if not changed:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -4387,8 +4431,28 @@ async def verify_tee_time(tee_time_id: int, user: AdminUser) -> dict:
 async def request_join(tee_time_id: int, user: CurrentUser,
                        body: TeeTimeJoin | None = None) -> dict:
     tt, t = await _tee_time_or_404(tee_time_id)
-    team_id = body.team_id if body else None
-    if t.get("format") in TEAM_FORMATS:
+    gga_format = await db.gga_teams_round_format(
+        DB_PATH, t["id"], tt.get("round_number") or 1)
+    gga_singles = gga_format == "strokeplay"
+    if gga_format == "scramble" and await db.get_tee_time_players(
+            DB_PATH, tt["id"]):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "one_team_only",
+                    "message": "A Teams scramble tee time holds one "
+                               "3-player team only."},
+        )
+    if gga_singles and await db.get_player_team(
+            DB_PATH, t["id"], user["discord_id"]) is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "not_team_member",
+                    "message": "Only a player on a Teams League roster "
+                               "can join this tee time."},
+        )
+    team_id = None if gga_singles else (body.team_id if body else None)
+    if gga_format == "scramble" or (
+            not gga_singles and t.get("format") in TEAM_FORMATS):
         # Alt-shot: the request carries which team the requester reps.
         if team_id is None:
             raise HTTPException(
@@ -4428,6 +4492,16 @@ async def request_join(tee_time_id: int, user: CurrentUser,
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "tee_time_full"},
+        )
+    if result == "not_team_member":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "not_team_member"},
+        )
+    if result == "team_only":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "one_team_only"},
         )
     if result == "pending":
         raise HTTPException(
@@ -4492,12 +4566,20 @@ async def _decide(tee_time_id: int, req_id: int, accept: bool, user: CurrentUser
         )
     decider = user["discord_id"]
     requester = req["player_discord_id"]
-    is_team_format = t.get("format") in TEAM_FORMATS
-    req_team_id = req.get("team_id")
+    gga_format = await db.gga_teams_round_format(
+        DB_PATH, t["id"], tt.get("round_number") or 1)
+    gga_singles = gga_format == "strokeplay"
+    is_team_format = (gga_format == "scramble"
+                      or (not gga_singles
+                          and t.get("format") in TEAM_FORMATS))
+    req_team_id = None if gga_singles else req.get("team_id")
+    requester_team = (await db.get_player_team(DB_PATH, t["id"], requester)
+                      if gga_singles else None)
     if accept:
         # Mirror the bot's accept flow (_decide_join_request_flow): re-validate
         # everything, since the world may have changed while pending.
-        if not await db.is_registered(DB_PATH, t["id"], requester):
+        if (not await db.is_registered(DB_PATH, t["id"], requester)
+                or (gga_singles and requester_team is None)):
             updated = await db.decide_join_request(DB_PATH, req_id, "declined", decider)
             return _join_request_json(updated)
         rnd_num = tt.get("round_number") or 1
@@ -4530,9 +4612,11 @@ async def _decide(tee_time_id: int, req_id: int, accept: bool, user: CurrentUser
         # previous round (the team's shared card for team formats), unless
         # the approver is an admin (admin override).
         if rnd_num > 1:
-            if is_team_format:
+            if is_team_format or gga_singles:
                 prev_ok = await db.has_completed_round_team_card(
-                    DB_PATH, t["id"], req_team_id, rnd_num - 1)
+                    DB_PATH, t["id"],
+                    requester_team["id"] if gga_singles else req_team_id,
+                    rnd_num - 1)
             else:
                 prev_ok = await db.has_completed_round_card(
                     DB_PATH, t["id"], requester, rnd_num - 1)
@@ -4553,7 +4637,9 @@ async def _decide(tee_time_id: int, req_id: int, accept: bool, user: CurrentUser
         else:
             join_result = await db.join_tee_time(DB_PATH, tt["id"], requester)
         if join_result in ("full", "round_conflict", "team_taken",
-                           "team_round_conflict", "round_cap", "not_on_team"):
+                           "team_round_conflict", "round_cap", "not_on_team",
+                           "not_team_member", "team_only", "individual_round",
+                           "started"):
             updated = await db.decide_join_request(DB_PATH, req_id, "declined", decider)
             return _join_request_json(updated)
         # join_tee_time AND decide_join_request, exactly like the bot.
@@ -4685,9 +4771,22 @@ async def put_scorecard(
         )
     round_fmt = db.effective_round_format(t, rnd)
     shared_card = round_fmt in ("alt_shot", "scramble")
+    gga_singles = await db.gga_teams_round_format(
+        DB_PATH, t["id"], body.round_number) == "strokeplay"
     team = None
     team_members: list[dict] = []
     if is_team_format:
+        if gga_singles and body.player_discord_id:
+            # Mixed-team singles sheet: rows are individual, so derive
+            # the card's team from the player rather than the sheet.
+            team = await db.get_player_team(
+                DB_PATH, t["id"], body.player_discord_id)
+            if team is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"code": "not_team_member"},
+                )
+            body.team_id = team["id"]
         if body.team_id is None:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -4733,7 +4832,15 @@ async def put_scorecard(
             detail="Could not verify admin status — try again shortly.",
         )
     if not is_admin:
-        if is_team_format:
+        if gga_singles:
+            if not await db.is_player_in_tee_time(
+                DB_PATH, tt["id"], user["discord_id"]
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"code": "not_in_tee_time"},
+                )
+        elif is_team_format:
             # Cayden 2026-10-12: the whole foursome keeps score — a
             # member of EITHER team on this tee time may enter/edit both
             # teams' cards (only the reps are on the sheet; partners
@@ -4760,7 +4867,14 @@ async def put_scorecard(
             )
     # Gate 2: the card's scope must be in the same tee time.
     players = await db.get_tee_time_players(DB_PATH, tt["id"])
-    if is_team_format:
+    if gga_singles:
+        if not any(p["discord_id"] == body.player_discord_id
+                   for p in players):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "player_not_in_tee_time"},
+            )
+    elif is_team_format:
         if not any(p.get("team_id") == team["id"] for p in players):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

@@ -101,6 +101,8 @@ class TeeTimeView(discord.ui.View):
         super().__init__(timeout=1800)  # 30 min; re-run /tee_times for fresh buttons
         self.tournament_id = tournament_id
         for tt in tee_times[:5]:
+            if tt.get("gga_round_format") == "scramble":
+                continue  # one 3-player team; nobody else may join
             req_btn = discord.ui.Button(
                 label=f"Request: {tt['label'][:40]}",
                 style=discord.ButtonStyle.primary,
@@ -219,6 +221,18 @@ async def request_join_flow(interaction: discord.Interaction, tee_time_id: int) 
         await interaction.response.send_message(
             not_eligible_message(t), ephemeral=True
         )
+        return
+    gga_format = await db.gga_teams_round_format(
+        db_path, t["id"], tt.get("round_number") or 1)
+    if gga_format == "scramble":
+        await interaction.response.send_message(
+            "❌ A Teams scramble tee time holds one 3-player team only.",
+            ephemeral=True)
+        return
+    if gga_format == "strokeplay" and not await db.is_real_team_member(
+            db_path, t["id"], user_id):
+        await interaction.response.send_message(
+            not_eligible_message(t), ephemeral=True)
         return
     existing = await db.get_player_tee_time(db_path, t["id"], user_id)
     if existing and existing["id"] != tt["id"]:
@@ -380,9 +394,24 @@ async def _decide_join_request_flow(interaction: discord.Interaction, accept: bo
     # Play-in-order: the requester needs a submitted card for the previous
     # round, unless the decider is an admin (admin override).
     rnd_num = tt.get("round_number") or 1
-    if rnd_num > 1 and not await db.has_completed_round_card(
-        db_path, t["id"], req["player_discord_id"], rnd_num - 1
-    ):
+    gga_format = await db.gga_teams_round_format(db_path, t["id"], rnd_num)
+    requester_team = (await db.get_player_team(
+        db_path, t["id"], req["player_discord_id"])
+        if gga_format == "strokeplay" else None)
+    if gga_format == "strokeplay" and requester_team is None:
+        await db.decide_join_request(db_path, request_id, "declined", decider_id)
+        await _disable_request_buttons(interaction, "Declined ❌")
+        await interaction.response.send_message(
+            f"❌ **{requester_name}** is not on a Teams roster — request declined.",
+            ephemeral=True)
+        return
+    prev_ok = True
+    if rnd_num > 1:
+        prev_ok = (await db.has_completed_round_team_card(
+            db_path, t["id"], requester_team["id"], rnd_num - 1)
+            if requester_team else await db.has_completed_round_card(
+                db_path, t["id"], req["player_discord_id"], rnd_num - 1))
+    if rnd_num > 1 and not prev_ok:
         if not await is_admin(interaction):
             await db.decide_join_request(
                 db_path, request_id, "declined", decider_id)
@@ -414,6 +443,13 @@ async def _decide_join_request_flow(interaction: discord.Interaction, accept: bo
             f"❌ <@{req['player_discord_id']}> — **{tt['label']}** filled up "
             "before your request was accepted."
         )
+        return
+    if join_result in ("team_only", "not_team_member", "individual_round"):
+        await db.decide_join_request(db_path, request_id, "declined", decider_id)
+        await _disable_request_buttons(interaction, "Declined ❌")
+        await interaction.response.send_message(
+            "❌ That tee time cannot take this player — request auto-declined.",
+            ephemeral=True)
         return
     if join_result == "started":
         await db.decide_join_request(db_path, request_id, "declined", decider_id)
@@ -539,11 +575,6 @@ class TeeTimes(commands.Cog):
         except ValueError as e:
             await interaction.response.send_message(f"❌ {e}", ephemeral=True)
             return
-        if not 2 <= max_players <= 8:
-            await interaction.response.send_message(
-                "❌ max_players must be between 2 and 8.", ephemeral=True
-            )
-            return
         if starts < datetime.now(timezone.utc):
             await interaction.response.send_message(
                 "❌ That time is in the past — pick a future tee time.", ephemeral=True
@@ -554,6 +585,36 @@ class TeeTimes(commands.Cog):
                 f"❌ Round {round} doesn't exist in **{t['name']}**.", ephemeral=True
             )
             return
+        gga_format = await db.gga_teams_round_format(
+            self.bot.db_path, t["id"], round)
+        my_team = (await db.get_player_team(
+            self.bot.db_path, t["id"], str(interaction.user.id))
+            if gga_format else None)
+        if gga_format and my_team is None:
+            await interaction.response.send_message(
+                not_eligible_message(t), ephemeral=True)
+            return
+        if not gga_format and not 2 <= max_players <= 8:
+            await interaction.response.send_message(
+                "❌ max_players must be between 2 and 8.", ephemeral=True
+            )
+            return
+        if (gga_format and round > 1
+                and not await is_admin(interaction)
+                and not await db.has_completed_round_team_card(
+                    self.bot.db_path, t["id"], my_team["id"], round - 1)):
+            await interaction.response.send_message(
+                f"❌ Your team hasn't submitted Round {round - 1} yet — "
+                "tournament rounds are played in order.", ephemeral=True)
+            return
+        if gga_format == "scramble":
+            other = await db.find_team_round_tee_time(
+                self.bot.db_path, t["id"], my_team["id"], round)
+            if other is not None:
+                await interaction.response.send_message(
+                    f"❌ **{my_team['name']}** is already on **{other['label']}** "
+                    f"for Round {round}.", ephemeral=True)
+                return
         conflict = await db.tee_time_for_round(
             self.bot.db_path, t["id"], round, str(interaction.user.id)
         )
@@ -573,13 +634,32 @@ class TeeTimes(commands.Cog):
             str(interaction.user.id), str(interaction.channel_id),
             round_number=round,
         )
-        await db.join_tee_time(self.bot.db_path, tt_id, str(interaction.user.id))
+        if gga_format == "scramble":
+            joined = await db.join_tee_time_as_team(
+                self.bot.db_path, tt_id, str(interaction.user.id), my_team["id"])
+            max_players = 1
+        else:
+            joined = await db.join_tee_time(
+                self.bot.db_path, tt_id, str(interaction.user.id))
+            if gga_format == "strokeplay":
+                max_players = 4
+        if joined != "ok":
+            await db.delete_tee_time(self.bot.db_path, tt_id)
+            await interaction.response.send_message(
+                "❌ Couldn't create that tee time — your team or round "
+                "already has one.", ephemeral=True)
+            return
         unix = int(starts.timestamp())
         await interaction.response.send_message(
             f"✅ Tee time **{label}** created for **{t['name']}** (Round {round}) — "
-            f"<t:{unix}:F> (<t:{unix}:R>). You're in (1/{max_players}). "
-            f"Others can request to join from `/tee_times` — you'll approve "
-            f"them right here in this channel.",
+            f"<t:{unix}:F> (<t:{unix}:R>). "
+            + ("Your 3-player team is the only team on this scramble sheet."
+               if gga_format == "scramble" else
+               f"You're in (1/{max_players}). "
+               + ("Any rostered Teams League player may request to join, "
+                  "regardless of team. " if gga_format == "strokeplay" else "")
+               + "Others can request to join from `/tee_times` — you'll "
+                 "approve them right here in this channel."),
             ephemeral=False,
         )
         await ts.maybe_refresh(self.bot, str(interaction.guild_id))
@@ -688,9 +768,14 @@ class TeeTimes(commands.Cog):
                     f"❌ {e}", ephemeral=True)
                 return
             starts_at = starts.isoformat()
-        changed = await db.update_tee_time(
-            self.bot.db_path, tee_time, label=new_label, starts_at=starts_at,
-            round_number=round)
+        try:
+            changed = await db.update_tee_time(
+                self.bot.db_path, tee_time, label=new_label,
+                starts_at=starts_at, round_number=round)
+        except ValueError as e:
+            await interaction.response.send_message(
+                f"❌ {e}", ephemeral=True)
+            return
         if not changed:
             await interaction.response.send_message(
                 "Nothing changed.", ephemeral=True)
@@ -793,6 +878,9 @@ class TeeTimes(commands.Cog):
                         "or create your own with `/tee_time create`.",
             color=0x1B6CA8,
         )
+        for tt in tee_times:
+            tt["gga_round_format"] = await db.gga_teams_round_format(
+                self.bot.db_path, t["id"], tt.get("round_number") or 1)
         for tt in tee_times[:10]:
             players = await db.get_tee_time_players(self.bot.db_path, tt["id"])
             names = ", ".join(db.display_name_of(p, p["discord_id"])
@@ -807,7 +895,9 @@ class TeeTimes(commands.Cog):
                 except (ValueError, TypeError):
                     pass
             spots = tt["max_players"] - len(players)
-            status = f"{len(players)}/{tt['max_players']} players"
+            status = ("1/1 team (3 players)"
+                      if tt.get("gga_round_format") == "scramble" and players
+                      else f"{len(players)}/{tt['max_players']} players")
             if spots <= 0:
                 status += " — **FULL**"
             pending = await db.list_pending_join_requests(self.bot.db_path, tt["id"])
