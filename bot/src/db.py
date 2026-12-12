@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import aiosqlite
 
-from src import cards
+from src import cards, scoring_logic
 
 # Viewer is a built-in stand-in witness (Cayden 2026-10-27), not a real
 # Discord/local account. The reserved ID can appear in
@@ -1009,6 +1009,22 @@ def _json_str_list(raw) -> list:
 
 
 def utcnow_iso() -> str:    return datetime.now(timezone.utc).isoformat()
+
+
+def tournament_is_historical(tournament, today=None) -> bool:
+    """The one current/future boundary for rosters and registration.
+
+    Historical means manually completed OR the tournament's end date
+    has fully passed in Pacific time. Tournament end_date is the
+    overall window (round dates are validated inside it), and the
+    existing round-end rule applies: ending today Pacific is still
+    current through Pacific midnight; a missing/unparseable end date
+    never closes by date. ``today`` is injectable for tests.
+    """
+    tournament = tournament or {}
+    return (tournament.get("status") == "completed"
+            or scoring_logic.round_has_ended(
+                tournament.get("end_date"), today=today))
 
 
 # Window for "upcoming" tee-time lists: a tee time whose start is this many
@@ -2351,10 +2367,11 @@ async def set_golfplus_handle(db_path, discord_id: str, handle: str | None) -> N
 
 
 async def sync_automatic_registrations(db_path, discord_id=None,
-                                       tournament_id=None) -> dict:
+                                       tournament_id=None, today=None) -> dict:
     """Sync internal registrations to Cayden's automatic leagues.
 
-    Completed tournaments are history and never touched. For every
+    Historical tournaments (completed, or end date fully passed in
+    Pacific time) are never touched. For every
     current/future event: GGAccessible gets every app player with a
     Golf+ name; ProTour gets players with durable gate placement
     (handicap 5 or better at verification, never lost later); GGA
@@ -2383,13 +2400,14 @@ async def sync_automatic_registrations(db_path, discord_id=None,
                 " SELECT guild_id, discord_id, verified_at"
                 " FROM gate_profiles"
                 " WHERE pro_handicap <= 5 OR tours LIKE '%\"protour\"%'")
-            sql = ("SELECT * FROM tournaments"
-                   " WHERE status != 'completed'")
+            sql = "SELECT * FROM tournaments"
             params = []
             if tournament_id is not None:
-                sql += " AND id = ?"; params.append(tournament_id)
+                sql += " WHERE id = ?"; params.append(tournament_id)
             cur = await con.execute(sql, tuple(params))
-            tournaments = [dict(r) for r in await cur.fetchall()]
+            tournaments = [t for t in
+                           (dict(r) for r in await cur.fetchall())
+                           if not tournament_is_historical(t, today=today)]
             sql = "SELECT * FROM players"; params = []
             if discord_id is not None:
                 sql += " WHERE discord_id = ?"; params.append(str(discord_id))
@@ -5203,11 +5221,12 @@ async def _con_fetchone(con, sql, params=()):
     return rows[0] if rows else None
 
 
-async def _gga_roster_scope(con, tournament_id, team_id) -> dict:
+async def _gga_roster_scope(con, tournament_id, team_id, today=None) -> dict:
     source = await _con_fetchone(
         con,
         "SELECT t.id AS team_id, t.name AS team_name, t.tournament_id,"
-        " tour.guild_id, tour.league, tour.status FROM teams t"
+        " tour.guild_id, tour.league, tour.status, tour.end_date"
+        " FROM teams t"
         " JOIN tournaments tour ON tour.id = t.tournament_id"
         " WHERE t.id = ? AND t.tournament_id = ?",
         (team_id, tournament_id))
@@ -5231,17 +5250,20 @@ async def _gga_roster_scope(con, tournament_id, team_id) -> dict:
         season = seasons[0]
         tournaments = await _con_fetchall(
             con,
-            "SELECT tour.id, tour.name, tour.status FROM tournaments tour"
+            "SELECT tour.id, tour.name, tour.status, tour.end_date"
+            " FROM tournaments tour"
             " JOIN season_tournaments st ON st.tournament_id = tour.id"
             " WHERE st.season_id = ? AND tour.guild_id = ?"
-            " AND tour.league = 'gga_teams'"
-            " AND tour.status != 'completed' ORDER BY tour.id ASC",
+            " AND tour.league = 'gga_teams' ORDER BY tour.id ASC",
             (season["id"], source["guild_id"]))
+        tournaments = [t for t in tournaments
+                       if not tournament_is_historical(t, today=today)]
     else:
         season = None
-        tournaments = ([] if source["status"] == "completed" else
-                       [{"id": tournament_id, "name": None,
-                         "status": source["status"]}])
+        tournaments = ([] if tournament_is_historical(source, today=today)
+                       else [{"id": tournament_id, "name": None,
+                              "status": source["status"],
+                              "end_date": source["end_date"]}])
     counterparts, missing = [], []
     for tour in tournaments:
         team = await _con_fetchone(
@@ -5267,9 +5289,11 @@ async def _gga_roster_scope(con, tournament_id, team_id) -> dict:
     }
 
 
-async def gga_roster_admin_scope(db_path, tournament_id, team_id) -> dict:
+async def gga_roster_admin_scope(db_path, tournament_id, team_id,
+                                 today=None) -> dict:
     async with _connect(db_path) as con:
-        scope = await _gga_roster_scope(con, tournament_id, team_id)
+        scope = await _gga_roster_scope(
+            con, tournament_id, team_id, today=today)
     return {
         "season_id": scope["season"]["id"] if scope["season"] else None,
         "season_name": scope["season"]["name"] if scope["season"] else None,
@@ -5278,6 +5302,8 @@ async def gga_roster_admin_scope(db_path, tournament_id, team_id) -> dict:
         "missing_tournament_ids": scope["missing_tournament_ids"],
         "submitted_cards": scope["submitted_cards"],
         "source_completed": scope["source"]["status"] == "completed",
+        "source_historical": tournament_is_historical(
+            scope["source"], today=today),
         "representative_team_id": (scope["counterparts"][0]["team_id"]
                                    if scope["counterparts"] else None),
         "representative_tournament_id": (
@@ -5290,13 +5316,15 @@ async def gga_roster_admin_scope(db_path, tournament_id, team_id) -> dict:
 async def admin_gga_roster_change(
         db_path, tournament_id, team_id, action, *, discord_id=None,
         placeholder_name=None, new_placeholder_name=None,
-        destination_team_id=None) -> dict:
+        destination_team_id=None, today=None) -> dict:
     """One admin GGA Teams roster correction for the season remainder.
 
-    Cayden, 2026-12-11: completed tournaments keep their historical
-    rosters; the same-named team in every current/future tournament
-    of the linked season changes together. A tournament with no
-    season changes alone if not completed, and missing counterpart
+    Cayden, 2026-12-11: already-played tournaments keep their
+    historical rosters — completed OR end date fully passed in
+    Pacific time, even if nobody manually completed them; the
+    same-named team in every current/future tournament of the linked
+    season changes together. A tournament with no season changes
+    alone if not historical, and missing counterpart
     teams are reported rather than invented. One IMMEDIATE
     transaction validates the 3-slot cap and one-team-per-player rule
     before writing, then syncs Teams registrations. Scorecards are
@@ -5309,7 +5337,7 @@ async def admin_gga_roster_change(
                 con, tournament_id, team_id, action, discord_id=discord_id,
                 placeholder_name=placeholder_name,
                 new_placeholder_name=new_placeholder_name,
-                destination_team_id=destination_team_id)
+                destination_team_id=destination_team_id, today=today)
             await con.commit()
             return result
         except Exception:
@@ -5319,8 +5347,9 @@ async def admin_gga_roster_change(
 
 async def _admin_gga_roster_change(
         con, tournament_id, team_id, action, *, discord_id,
-        placeholder_name, new_placeholder_name, destination_team_id):
-    scope = await _gga_roster_scope(con, tournament_id, team_id)
+        placeholder_name, new_placeholder_name, destination_team_id,
+        today=None):
+    scope = await _gga_roster_scope(con, tournament_id, team_id, today=today)
     targets = scope["counterparts"]
     target_ids = {t["team_id"] for t in targets}
     tournament_ids = [t["id"] for t in scope["tournaments"]]
@@ -5593,7 +5622,7 @@ async def _admin_gga_roster_change(
         raise RosterError("unknown_roster_action", "Unknown roster action.", 422)
 
     # Teams registration is roster membership, nothing else. Sync in
-    # this transaction; completed history and all scorecards stay.
+    # this transaction; historical events and all scorecards stay.
     for tid in tournament_ids:
         await con.execute(
             "INSERT OR IGNORE INTO registrations"
@@ -5692,21 +5721,22 @@ async def get_player_team(db_path, tournament_id,
     )
 
 
-async def is_on_any_gga_team(db_path, discord_id) -> bool:
+async def is_on_any_gga_team(db_path, discord_id, today=None) -> bool:
     """True when rostered in any remaining gga_teams tournament.
 
-    Completed history does not block a removed player from rejoining
-    the waitlist.
+    Historical rosters (completed or past their Pacific end date) do
+    not block a removed player from rejoining the waitlist.
     """
-    row = await _fetchone(
+    rows = await _fetchall(
         db_path,
-        "SELECT 1 FROM team_members tm JOIN teams t ON t.id = tm.team_id"
+        "SELECT tour.status, tour.end_date FROM team_members tm"
+        " JOIN teams t ON t.id = tm.team_id"
         " JOIN tournaments tour ON tour.id = t.tournament_id"
-        " WHERE tour.league = 'gga_teams' AND tour.status != 'completed'"
-        " AND tm.player_discord_id = ? LIMIT 1",
+        " WHERE tour.league = 'gga_teams'"
+        " AND tm.player_discord_id = ?",
         (discord_id,),
     )
-    return row is not None
+    return any(not tournament_is_historical(r, today=today) for r in rows)
 
 
 async def count_player_round_tee_times(db_path, tournament_id, discord_id,

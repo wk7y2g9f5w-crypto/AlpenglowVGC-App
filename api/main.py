@@ -2261,7 +2261,7 @@ async def register(tournament_id: int, user: CurrentUser) -> dict:
     eligibility; it cannot manually add an ineligible player.
     """
     t = await _tournament_or_404(tournament_id)
-    if t["status"] == "completed":
+    if db.tournament_is_historical(t):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "registration_closed"})
@@ -2283,7 +2283,7 @@ async def register_player_admin(tournament_id: int, discord_id: str,
     are admin-managed, so this is the only way onto a GGA Teams event
     besides a placeholder claim)."""
     t = await _tournament_or_404(tournament_id)
-    if t["status"] == "completed":
+    if db.tournament_is_historical(t):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "registration_closed"},
@@ -2800,7 +2800,7 @@ async def change_gga_roster(tournament_id: int, team_id: int,
                             body: GgaRosterChange,
                             user: CurrentUser) -> dict:
     """Admin roster correction for the remaining GGA Teams season.
-    Completed history and submitted scorecards are never
+    Historical events and submitted scorecards are never
     deleted; there is no invitation or acceptance step."""
     t, team = await _gga_roster_admin(tournament_id, team_id, user)
     try:

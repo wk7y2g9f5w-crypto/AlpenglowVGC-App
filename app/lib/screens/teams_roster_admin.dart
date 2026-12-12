@@ -7,7 +7,7 @@ import '../widgets/common.dart';
 /// Admin Manage roster sheet for one GGA Teams team (Cayden 2026-12-11).
 ///
 /// Every correction applies to the same team in the remaining linked
-/// season; completed tournaments keep their historical rosters. Placeholders are plain placeholders — no invitation and no
+/// season; already-played tournaments keep their historical rosters. Placeholders are plain placeholders — no invitation and no
 /// acceptance step; a matching Golf+ handle takes the slot automatically.
 /// Submitted scorecards stay with the team.
 class TeamsRosterAdminSheet extends StatefulWidget {
@@ -238,12 +238,12 @@ class _TeamsRosterAdminSheetState extends State<TeamsRosterAdminSheet> {
                       style: Theme.of(context).textTheme.titleLarge),
                   const SizedBox(height: 4),
                   Text(count == 0
-                      ? 'No remaining tournaments — completed rosters are locked.'
+                      ? 'No remaining tournaments — played rosters are locked.'
                       : scope['season_id'] == null
                           ? 'This remaining tournament only — no season is linked.'
                           : 'Changes apply to the remaining $count tournament(s) in '
                               '${scope['season_name'] ?? 'this season'}. '
-                              'Completed tournaments stay unchanged.'),
+                              'Already-played tournaments stay unchanged.'),
                   if (missing > 0)
                     Padding(
                       padding: const EdgeInsets.only(top: 6),

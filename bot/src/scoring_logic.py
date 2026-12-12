@@ -324,17 +324,27 @@ def round_has_started(start_date_iso: str | None) -> bool:
 ROUND_END_TIMEZONE = ZoneInfo("America/Los_Angeles")
 
 
-def round_has_ended(end_date_iso: str | None) -> bool:
+def pacific_today():
+    """Today's date in America/Los_Angeles, the round-end timezone."""
+    return datetime.now(ROUND_END_TIMEZONE).date()
+
+
+def round_has_ended(end_date_iso: str | None, today=None) -> bool:
     """Has a round's play window closed? A round with no end date (or an
     unparseable one) never closes. The end day itself counts as open
-    through midnight Pacific."""
+    through midnight Pacific. ``today`` (a Pacific date) is injectable
+    so boundary tests never depend on the wall clock."""
     if not end_date_iso:
         return False
     try:
         end = parse_date(end_date_iso)
     except ValueError:
         return False
-    return datetime.now(ROUND_END_TIMEZONE).date() > end
+    if isinstance(today, str):
+        today = parse_date(today)
+    elif isinstance(today, datetime):
+        today = today.date()
+    return (today or pacific_today()) > end
 
 
 def validate_round_dates(start_s: str | None, end_s: str | None,

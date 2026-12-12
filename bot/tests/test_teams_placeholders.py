@@ -12,6 +12,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import date
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -454,6 +455,100 @@ class TestExistingPlayerPlaceholders(TempDbTest):
         self.assertFalse(await db.is_registered(self.db_path, teams, "10"))
         self.assertTrue(await db.is_registered(self.db_path, completed, "old"))
         self.assertFalse(await db.is_registered(self.db_path, completed, "11"))
+
+    async def test_historical_boundary_registration_and_admin_roster(self):
+        # Fixed Pacific today: no wall-clock/timezone flakiness.
+        today = date(2026, 12, 11)
+        windows = {
+            "past": ("2026-12-05", "2026-12-10", "registration_open"),
+            "today": ("2026-12-08", "2026-12-11", "in_progress"),
+            "future": ("2026-12-12", "2026-12-17", "registration_open"),
+            "completed_future": ("2026-12-19", "2026-12-24", "completed"),
+        }
+        self.assertTrue(db.tournament_is_historical(
+            {"status": "registration_open", "end_date": "2026-12-10"},
+            today=today))
+        self.assertFalse(db.tournament_is_historical(
+            {"status": "in_progress", "end_date": "2026-12-11"},
+            today=today))
+        self.assertFalse(db.tournament_is_historical(
+            {"status": "registration_open", "end_date": None}, today=today))
+
+        # Automatic registration: a stale ineligible registration is
+        # history in past/completed events, cleaned in current/future.
+        accessible = {}
+        for label, (start, end, status) in windows.items():
+            tid = await db.create_tournament(
+                self.db_path, "guild1", label, "stroke", 18,
+                "Pebble Beach Golf Links", PARS_18, "", "admin",
+                league="ggaccessible", start_date=start, end_date=end)
+            await db.set_tournament_status(self.db_path, tid, status)
+            accessible[label] = tid
+        await db._execute(
+            self.db_path,
+            "INSERT INTO players (discord_id, display_name, golfplus_handle)"
+            " VALUES ('old', 'Old', NULL), ('11', 'Alumec', 'Alumec')")
+        for tid in accessible.values():
+            await db.register_player(self.db_path, tid, "old")
+        result = await db.sync_automatic_registrations(
+            self.db_path, today=today)
+        self.assertEqual(result["tournaments"], 2)
+        for label in ("past", "completed_future"):
+            self.assertTrue(await db.is_registered(
+                self.db_path, accessible[label], "old"))
+            self.assertFalse(await db.is_registered(
+                self.db_path, accessible[label], "11"))
+        for label in ("today", "future"):
+            self.assertFalse(await db.is_registered(
+                self.db_path, accessible[label], "old"))
+            self.assertTrue(await db.is_registered(
+                self.db_path, accessible[label], "11"))
+
+        # Admin Teams remainder, opened from the past-dated open card:
+        # only ending-today Pacific + future change.
+        season = await db.create_season(
+            self.db_path, "guild1", "GGA Teams Season 1", "admin",
+            league="gga_teams")
+        events = {}
+        for label, (start, end, status) in windows.items():
+            tid = await db.create_tournament(
+                self.db_path, "guild1", f"Teams {label}", "mixed", 18,
+                "Pebble Beach Golf Links", PARS_18, "", "admin",
+                league="gga_teams", team_scoring="cumulative",
+                start_date=start, end_date=end,
+                rounds=[{"format": "scramble"}, {"format": "strokeplay"}])
+            await db.set_tournament_status(self.db_path, tid, status)
+            await db.add_tournament_to_season(self.db_path, season, tid)
+            team = await db.create_team(self.db_path, tid, "Raiders", "admin")
+            await db.add_team_member(self.db_path, team, "old")
+            await db.register_player(self.db_path, tid, "old")
+            events[label] = (tid, team)
+        past_tid, past_team = events["past"]
+        scope = await db.gga_roster_admin_scope(
+            self.db_path, past_tid, past_team, today=today)
+        self.assertTrue(scope["source_historical"])
+        self.assertFalse(scope["source_completed"])
+        self.assertEqual(scope["tournament_ids"],
+                         [events["today"][0], events["future"][0]])
+        changed = await db.admin_gga_roster_change(
+            self.db_path, past_tid, past_team, "add_player",
+            discord_id="11", today=today)
+        self.assertEqual(changed["changed_tournament_ids"],
+                         [events["today"][0], events["future"][0]])
+        for label in ("past", "completed_future"):
+            tid, team = events[label]
+            self.assertEqual(
+                {m["discord_id"] for m in
+                 await db.get_team_members(self.db_path, team)}, {"old"})
+            self.assertTrue(await db.is_registered(self.db_path, tid, "old"))
+            self.assertFalse(await db.is_registered(self.db_path, tid, "11"))
+        for label in ("today", "future"):
+            tid, team = events[label]
+            self.assertEqual(
+                {m["discord_id"] for m in
+                 await db.get_team_members(self.db_path, team)},
+                {"old", "11"})
+            self.assertTrue(await db.is_registered(self.db_path, tid, "11"))
 
 
 if __name__ == "__main__":
