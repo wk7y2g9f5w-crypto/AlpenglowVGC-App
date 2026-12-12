@@ -2889,6 +2889,10 @@ async def put_squabbit_source(tournament_id: int, body: SquabbitSourceUpdate,
         raise HTTPException(status_code=422, detail={
             "code": "bad_squabbit_url", "message": str(e)})
     await db.set_squabbit_source(DB_PATH, t["id"], url, body.enabled)
+    # Attaching a source can change which scores are official —
+    # GGAccessible net vs gross; pausing only stops polling — so a
+    # completed event's points follow, as with a score correction.
+    await _reaward_completed_points(t)
     return await _squabbit_admin_data(t)
 
 
@@ -2896,6 +2900,10 @@ async def put_squabbit_source(tournament_id: int, body: SquabbitSourceUpdate,
 async def delete_squabbit_source(tournament_id: int, user: AdminUser) -> dict:
     t = await _tournament_or_404(tournament_id)
     await db.remove_squabbit_source(DB_PATH, t["id"])
+    # Removing the link stops the sync but keeps imported scores (see
+    # db.squabbit_net_official); if none remain the event returns to
+    # normal scoring, and a completed event's points follow either way.
+    await _reaward_completed_points(t)
     return await _squabbit_admin_data(t)
 
 
@@ -2912,6 +2920,9 @@ async def refresh_squabbit(tournament_id: int, user: AdminUser) -> dict:
         raise HTTPException(status_code=502, detail={
             "code": "squabbit_refresh_failed",
             "message": f"Squabbit refresh failed; last good scores kept. {e}"})
+    # A manual refresh can move a completed event's scores (the poll
+    # skips completed events); its official points move with them.
+    await _reaward_completed_points(t)
     return {**await _squabbit_admin_data(t), "refresh": result}
 
 

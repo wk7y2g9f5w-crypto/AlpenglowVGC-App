@@ -11,6 +11,9 @@ GGAccessible Southwind (55), and GGA Teams Te Arai North (12 teams,
 37 Strokeplay rows including the unrostered stray). Very close unique
 Golf+ usernames claim automatically; ambiguous/unmatched names remain
 admin-review placeholders. No earlier solo event is backfilled.
+Southwind's scores already have handicaps applied by Squabbit and are
+official for GGAccessible — app cards do not override them (Cayden,
+2026-12-11; see db.squabbit_net_official).
 """
 import asyncio
 import json

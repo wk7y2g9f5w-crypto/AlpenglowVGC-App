@@ -90,6 +90,75 @@ class SquabbitAdminApiTest(unittest.TestCase):
             headers=self.h())
         self.assertEqual(r.json()["placeholders"][0]["status"], "active")
 
+    def test_accessible_net_correction_reawards_points_and_purse(self):
+        # Cayden 2026-12-11: Squabbit applies Accessible handicaps, so
+        # its net score is official. A gross-only player earns neither
+        # points nor purse, and an admin net correction to a completed
+        # event re-awards its official points.
+        tid = run(db.create_tournament(
+            self.path, "g1", "Southwind", "stroke", 18, "Course",
+            ",".join(["4"] * 17 + ["3"]), None, "1",
+            start_date="2099-01-10", end_date="2099-01-15",
+            league="ggaccessible", rounds=[{}, {}], purse=1000))
+        season = run(db.create_season(self.path, "g1", "A", "1",
+                                      league="ggaccessible"))
+        run(db.add_tournament_to_season(self.path, season, tid))
+        run(db.set_squabbit_source(
+            self.path, tid, "https://app.squabbitgolf.com/w/tournament/x"))
+        scores = {}
+        for pid, handle, net in (("10", "NetAlpha", (-1, -1)),
+                                 ("11", "NetBravo", (2, 2))):
+            run(db.upsert_player(self.path, pid, handle))
+            run(db.set_golfplus_handle(self.path, pid, handle))
+            ident = run(db.ensure_league_placeholder(
+                self.path, "g1", "ggaccessible", handle, tid))
+            self.assertEqual(ident["claimed_by"], pid)
+            for rn, to_par in enumerate(net, 1):
+                run(db.upsert_imported_score(
+                    self.path, tid, rn, f"solo:{ident['id']}", "solo",
+                    handle, to_par, placeholder_id=ident["id"],
+                    player_discord_id=pid))
+            scores[pid] = {r["round_number"]: r for r in
+                           run(db.list_imported_scores(self.path, tid))
+                           if r["player_discord_id"] == pid}
+        # Best straight strokes in the field, but no Squabbit net.
+        run(db.upsert_player(self.path, "12", "GrossOnly"))
+        run(db.set_golfplus_handle(self.path, "12", "GrossOnly"))
+        for rn in (1, 2):
+            run(db.upsert_scorecard(self.path, tid, "12", None, None,
+                                    [3] * 18, "verified", round_number=rn))
+        r = self.client.get(f"/api/tournaments/{tid}/leaderboard",
+                            headers=self.h())
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual([row["discord_id"] for row in r.json()["standings"]],
+                         ["10", "11"])
+        self.assertEqual(r.json()["pending"], [])
+
+        run(db.set_tournament_status(self.path, tid, "completed"))
+        rows = run(main.lr.final_standings_points(self.path, tid))
+        run(db.record_final_standings_points(self.path, season, tid, rows))
+        standings = run(db.get_season_standings(self.path, season))
+        self.assertEqual([(s["discord_id"], s["total_points"])
+                          for s in standings],
+                         [("10", rows[0]["points"]),
+                          ("11", rows[1]["points"])])
+
+        # Correcting Bravo's net R1 makes Bravo the winner; the patch
+        # re-awards points and the (not yet paid) purse follows the
+        # corrected net positions, gross-only still earning nothing.
+        r = self.client.patch(
+            f"/api/tournaments/{tid}/imported-scores/{scores['11'][1]['id']}",
+            headers=self.h(), json={"to_par": -10, "locked": True})
+        self.assertEqual(r.status_code, 200, r.text)
+        standings = run(db.get_season_standings(self.path, season))
+        self.assertEqual([s["discord_id"] for s in standings], ["11", "10"])
+        self.assertEqual(standings[0]["total_points"], rows[0]["points"])
+        earnings = {pid: run(db.get_wallet_earnings(self.path, pid))
+                    for pid in ("10", "11", "12")}
+        self.assertEqual(earnings["12"], [])
+        self.assertGreater(earnings["11"][0]["amount"],
+                           earnings["10"][0]["amount"])
+
 
 if __name__ == "__main__":
     unittest.main()

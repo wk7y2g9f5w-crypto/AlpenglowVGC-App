@@ -262,6 +262,140 @@ class SquabbitTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(score["to_par"])
         self.assertEqual(SquabbitSync.squabbit_loop.minutes, 15.0)
 
+    # -- GGAccessible: Squabbit's handicap-adjusted score is official
+    # (Cayden, 2026-12-11). Squabbit applies the handicaps itself; an
+    # app card is straight strokes and never overrides or ranks
+    # against the net scores. ProTour app-card-wins is covered by
+    # test_solo_entries_scores_app_card_and_last_good above.
+    async def test_accessible_import_after_app_card_and_card_after(self):
+        tid = await self.tournament("Southwind", league="ggaccessible")
+        await self.player("net", "NetPlayer")
+        # Verified gross cards first: 72/72 (+1 a round on par 71).
+        for rn in (1, 2):
+            await db.upsert_scorecard(self.path, tid, "net", None, None,
+                                      [4] * 18, "verified", round_number=rn)
+        # The import arriving afterwards is not suppressed/skipped.
+        await self.sync(tid, table([("NetPlayer", ["-3", "-2"]),
+                                    ("Unknown Ace", ["+1", "E"])]))
+        t = await db.get_tournament(self.path, tid)
+        ranked, pending = await lr._stroke_ranked(self.path, t)
+        self.assertEqual(pending, [])
+        row = ranked[0]
+        self.assertEqual(row["player_discord_id"], "net")
+        self.assertEqual([d["source"] for d in row["rounds"]],
+                         ["Squabbit", "Squabbit"])
+        self.assertEqual(row["to_par"], -5)
+        # A later (much better) gross submission does not displace it.
+        for rn in (1, 2):
+            await db.upsert_scorecard(self.path, tid, "net", None, None,
+                                      [3] * 18, "verified", round_number=rn)
+        self.assertTrue(all(not r["suppressed"] for r in
+                            await db.list_imported_scores(self.path, tid)))
+        ranked, _ = await lr._stroke_ranked(
+            self.path, t, include_in_progress=True)
+        self.assertEqual(ranked[0]["to_par"], -5)
+        # Leader/top-three and official points read the same ranking.
+        self.assertEqual((await lr.get_leader(self.path, tid))["key"], "net")
+        points = await lr.final_standings_points(self.path, tid)
+        self.assertEqual(points[0]["player_discord_id"], "net")
+        self.assertEqual(points[0]["position"], 1)
+        # A row suppressed under the old app-card-wins rule heals on
+        # the next sync instead of staying hidden forever.
+        await db._execute(
+            self.path, "UPDATE imported_scores SET suppressed = 1"
+            " WHERE tournament_id = ? AND player_discord_id = 'net'",
+            (tid,))
+        await self.sync(tid, table([("NetPlayer", ["-3", "-2"]),
+                                    ("Unknown Ace", ["+1", "E"])]))
+        ranked, _ = await lr._stroke_ranked(self.path, t)
+        self.assertEqual(ranked[0]["to_par"], -5)
+
+    async def test_accessible_gross_only_unranked_and_no_points(self):
+        tid = await self.tournament("Southwind", league="ggaccessible")
+        await self.player("gross", "GrossOnly")
+        await self.player("half", "HalfNet")
+        # GrossOnly shoots the best straight strokes in the field and
+        # HalfNet has a gross R2; neither gross score may count.
+        for rn in (1, 2):
+            await db.upsert_scorecard(self.path, tid, "gross", None, None,
+                                      [3] * 18, "verified", round_number=rn)
+        await db.upsert_scorecard(self.path, tid, "half", None, None,
+                                  [3] * 18, "verified", round_number=2)
+        await self.sync(tid, table([("Unknown Ace", ["-3", "-2"]),
+                                    ("HalfNet", ["+2", "-"])]))
+        t = await db.get_tournament(self.path, tid)
+        ranked, pending = await lr._stroke_ranked(
+            self.path, t, include_in_progress=True)
+        self.assertEqual(pending, [])  # not appended after standings
+        self.assertNotIn("gross", [r["player_discord_id"] for r in ranked])
+        half = next(r for r in ranked if r["player_discord_id"] == "half")
+        self.assertEqual((half["rounds_played"], half["to_par"]), (1, 2))
+        self.assertEqual(half["rounds"][1]["status"], "awaiting_squabbit")
+        self.assertIsNone(half["rounds"][1]["total"])
+        points = await lr.final_standings_points(self.path, tid)
+        self.assertEqual(len(points), 1)  # complete net finish only
+        self.assertIsNotNone(points[0]["placeholder_id"])
+        # The cards themselves are still stored; entry stayed open.
+        self.assertEqual(len([c for c in await db.get_scorecards(self.path, tid)
+                              if c["player_discord_id"] == "gross"]), 2)
+
+    async def test_accessible_clear_lock_never_falls_back_to_gross(self):
+        tid = await self.tournament("Southwind", league="ggaccessible")
+        await self.player("net", "NetPlayer")
+        for rn in (1, 2):
+            await db.upsert_scorecard(self.path, tid, "net", None, None,
+                                      [3] * 18, "verified", round_number=rn)
+        await self.sync(tid, table([("NetPlayer", ["-3", "-2"])]))
+        r2 = next(r for r in await db.list_imported_scores(self.path, tid)
+                  if r["round_number"] == 2)
+        await db.admin_update_imported_score(self.path, r2["id"], clear=True)
+        await self.sync(tid, table([("NetPlayer", ["-3", "-9"])]))
+        t = await db.get_tournament(self.path, tid)
+        ranked, _ = await lr._stroke_ranked(self.path, t)
+        self.assertEqual((ranked[0]["rounds_played"], ranked[0]["to_par"]),
+                         (1, -3))
+        self.assertEqual(await lr.final_standings_points(self.path, tid), [])
+
+    async def test_accessible_pause_remove_and_no_source(self):
+        # No source, no imports: Accessible behaves exactly as before.
+        plain = await self.tournament("Plain", league="ggaccessible",
+                                      start="2099-03-01", end="2099-03-05")
+        await self.player("gross", "GrossOnly")
+        for rn in (1, 2):
+            await db.upsert_scorecard(self.path, plain, "gross", None, None,
+                                      [4] * 18, "verified", round_number=rn)
+        ranked, _ = await lr._stroke_ranked(
+            self.path, await db.get_tournament(self.path, plain))
+        self.assertEqual(ranked[0]["to_par"], 2)
+        self.assertEqual(len(await lr.final_standings_points(
+            self.path, plain)), 1)
+
+        tid = await self.tournament("Southwind", league="ggaccessible")
+        for rn in (1, 2):
+            await db.upsert_scorecard(self.path, tid, "gross", None, None,
+                                      [3] * 18, "verified", round_number=rn)
+        await self.sync(tid, table([("GrossOnly", ["+4", "+5"])]))
+        t = await db.get_tournament(self.path, tid)
+        # Pausing only stops polling; the net stays official.
+        await db.set_squabbit_source(
+            self.path, tid, "https://app.squabbitgolf.com/w/tournament/x",
+            enabled=False)
+        ranked, _ = await lr._stroke_ranked(self.path, t)
+        self.assertEqual(ranked[0]["to_par"], 9)
+        # Removing the link stops the sync but keeps the net scores,
+        # so gross still may not mix with them...
+        await db.remove_squabbit_source(self.path, tid)
+        ranked, _ = await lr._stroke_ranked(self.path, t)
+        self.assertEqual(ranked[0]["to_par"], 9)
+        # ...until an admin clears every imported score: then the
+        # event is back to normal gross scoring.
+        for r in await db.list_imported_scores(self.path, tid):
+            await db.admin_update_imported_score(
+                self.path, r["id"], clear=True)
+        ranked, _ = await lr._stroke_ranked(self.path, t)
+        self.assertEqual(ranked[0]["rounds"][0]["source"], "Alpenglow")
+        self.assertEqual(ranked[0]["total"], 108)
+
 
 if __name__ == "__main__":
     unittest.main()

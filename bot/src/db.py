@@ -10380,6 +10380,36 @@ async def record_squabbit_attempt(db_path, tournament_id, *, error=None,
             (now, now, json.dumps(unmatched or []), now, tournament_id))
 
 
+async def squabbit_net_official(db_path, tournament) -> bool:
+    """True when Squabbit's handicap-adjusted scores are the official
+    scores for a tournament (Cayden, 2026-12-11).
+
+    Squabbit applies GGAccessible handicaps itself, while an app card
+    is straight strokes, so the two are never comparable: in such an
+    event only imported net scores rank or earn points/purse, and an
+    app card neither suppresses nor overrides them. Alpenglow will
+    apply its own handicaps later; for now Squabbit is the handicapper.
+
+    The mode holds while a Squabbit source is attached (paused or
+    not — pausing only stops polling) and, after the link is removed,
+    while any imported net score remains: "Remove link" stops the
+    sync, it does not delete scores, and silently mixing the leftover
+    net scores with gross cards would corrupt the board. An Accessible
+    event with no source and no imported scores (never synced, or
+    every score cleared by an admin) behaves exactly as before.
+    """
+    if not tournament or tournament.get("league") != "ggaccessible":
+        return False
+    if await get_squabbit_source(db_path, tournament["id"]) is not None:
+        return True
+    row = await _fetchone(
+        db_path,
+        "SELECT 1 FROM imported_scores WHERE tournament_id = ?"
+        " AND to_par IS NOT NULL AND suppressed = 0 LIMIT 1",
+        (tournament["id"],))
+    return row is not None
+
+
 async def list_imported_scores(db_path, tournament_id) -> list[dict]:
     return await _fetchall(
         db_path,
@@ -10395,12 +10425,17 @@ async def upsert_imported_score(db_path, tournament_id, round_number,
     """Store one Squabbit final score without defeating corrections.
 
     A dash/disappearance never erases a known score. Locked admin rows
-    and slots an app card has taken over are never overwritten. The
+    and slots an app card has taken over are never overwritten — except
+    that app-card suppression means nothing where Squabbit's net score
+    is official (GGAccessible), so a row suppressed before that ruling
+    is un-suppressed here, its locked value, if any, still kept. The
     check and write share one immediate transaction: the bot's startup
     poll and an API refresh can reach the same new slot at once, and a
     check-then-insert across connections would crash one of them on
     the UNIQUE slot constraint.
     """
+    net_official = await squabbit_net_official(
+        db_path, await get_tournament(db_path, tournament_id))
     async with _connect(db_path) as con:
         await con.execute("BEGIN IMMEDIATE")
         try:
@@ -10409,6 +10444,11 @@ async def upsert_imported_score(db_path, tournament_id, round_number,
                 "SELECT * FROM imported_scores WHERE tournament_id = ?"
                 " AND round_number = ? AND slot_key = ?",
                 (tournament_id, round_number, slot_key))
+            if existing and existing["suppressed"] and net_official:
+                await con.execute(
+                    "UPDATE imported_scores SET suppressed = 0 WHERE id = ?",
+                    (existing["id"],))
+                existing["suppressed"] = 0
             if existing and (existing["locked"] or existing["suppressed"]):
                 result = "kept"
             elif to_par is None:
@@ -10454,11 +10494,18 @@ async def admin_update_imported_score(db_path, score_id, *, to_par=None,
         return None
     value = None if clear else (row["to_par"] if to_par is None else to_par)
     lock = True if clear else (bool(row["locked"]) if locked is None else locked)
+    # Where Squabbit's net is official an app card never owned the
+    # slot, so a correction (or a clear, which must not fall back to
+    # the gross card) also lifts any legacy suppression.
+    net_official = await squabbit_net_official(
+        db_path, await get_tournament(db_path, row["tournament_id"]))
     await _execute(
         db_path,
         "UPDATE imported_scores SET to_par = ?, locked = ?,"
-        " admin_override = 1, missing = 0, updated_at = ? WHERE id = ?",
-        (value, 1 if lock else 0, utcnow_iso(), score_id))
+        " suppressed = ?, admin_override = 1, missing = 0,"
+        " updated_at = ? WHERE id = ?",
+        (value, 1 if lock else 0,
+         0 if net_official else row["suppressed"], utcnow_iso(), score_id))
     return await _fetchone(db_path, "SELECT * FROM imported_scores WHERE id = ?",
                            (score_id,))
 
@@ -10466,8 +10513,16 @@ async def admin_update_imported_score(db_path, score_id, *, to_par=None,
 async def suppress_imported_score_for_card(db_path, tournament_id,
                                            round_number, player_id,
                                            team_id) -> None:
-    """An app-submitted card wins its slot permanently."""
+    """An app-submitted card wins its slot permanently.
+
+    Not where Squabbit's handicap-adjusted score is official
+    (GGAccessible, Cayden 2026-12-11): the card is straight strokes,
+    so it is stored but never displaces the net score.
+    """
     if tournament_id is None:
+        return
+    if await squabbit_net_official(
+            db_path, await get_tournament(db_path, tournament_id)):
         return
     if player_id is not None:
         await _execute(

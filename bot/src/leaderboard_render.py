@@ -212,7 +212,19 @@ async def _stroke_ranked(db_path: str, t: dict,
     Priority per round is a submitted app card, then Squabbit, then a
     live app card. Pending app cards count only when include_pending;
     they still block Squabbit because the app card owns the slot.
+
+    The exception is an event where Squabbit's net score is official
+    (GGAccessible with a Squabbit source or leftover net scores —
+    Squabbit applies the handicaps, Cayden 2026-12-11): only imported
+    net scores count here. App cards stay stored and score entry stays
+    open, but a straight-stroke card is never ranked against net
+    scores, live or submitted, so it cannot earn official points or
+    purse either (both read this ranking, as do the Discord board and
+    the top-three snapshot). A round played only in the app shows as
+    awaiting its Squabbit score; it still counts as played for
+    play-in-order and DNF, because the player did play it.
     """
+    net_official = await db.squabbit_net_official(db_path, t)
     rounds = await db.list_rounds(db_path, t["id"])
     cards = await db.get_scorecards(db_path, t["id"])
     pars_by_round = _pars_by_round(t, rounds)
@@ -262,13 +274,15 @@ async def _stroke_ranked(db_path: str, t: dict,
             c = data["cards"].get(rn)
             imp = data["imported"].get(rn)
             entry = None
-            if c is not None and c["status"] == "verified":
+            if not net_official and c is not None \
+                    and c["status"] == "verified":
                 entry = {"round_number": rn, "total": c["total"],
                          "to_par": (c["total"] - par_sum[rn]
                                     if par_sum.get(rn) is not None else None),
                          "status": "verified", "thru": t["holes"],
                          "source": "Alpenglow"}
-            elif c is not None and c["status"] == "pending":
+            elif not net_official and c is not None \
+                    and c["status"] == "pending":
                 pend_rounds += 1
                 if include_pending:
                     entry = {"round_number": rn, "total": c["total"],
@@ -283,7 +297,8 @@ async def _stroke_ranked(db_path: str, t: dict,
                          "to_par": imp["to_par"], "status": "squabbit",
                          "thru": t["holes"], "source": "Squabbit",
                          "imported_score_id": imp["id"]}
-            elif c is not None and c["status"] == "in_progress" \
+            elif not net_official and c is not None \
+                    and c["status"] == "in_progress" \
                     and include_in_progress and _holes_played(c) > 0:
                 subtotal, sub_to_par, thru = _partial_round_score(
                     json.loads(c["holes_json"]), pars_by_round.get(rn))
@@ -294,7 +309,10 @@ async def _stroke_ranked(db_path: str, t: dict,
             if entry is None:
                 detail.append({"round_number": rn, "total": None,
                                "to_par": None,
-                               "status": c["status"] if c else "not_started",
+                               "status": ("awaiting_squabbit"
+                                          if net_official and c
+                                          else c["status"] if c
+                                          else "not_started"),
                                "thru": 0})
                 continue
             detail.append(entry)
@@ -304,7 +322,11 @@ async def _stroke_ranked(db_path: str, t: dict,
             else:
                 pars_entered += entry["total"] - entry["to_par"]
         if not counted:
-            if data["cards"]:
+            # Net-official: a gross-only player is not on the board at
+            # all — the app appends the pending list after the
+            # standings, where a straight-stroke total would read as
+            # a ranking.
+            if data["cards"] and not net_official:
                 pending.append(max(data["cards"].values(),
                                    key=lambda c: c["submitted_at"]))
             continue

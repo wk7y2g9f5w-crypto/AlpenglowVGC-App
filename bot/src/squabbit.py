@@ -261,6 +261,10 @@ async def _sync_solo(db_path, tournament, html):
         raise ValueError(
             f"Squabbit rounds {sorted(page_rounds)} do not match "
             f"Alpenglow rounds {sorted(expected)}")
+    # GGAccessible: Squabbit applies the handicaps itself, so its net
+    # score is official and a straight-stroke app card never blocks
+    # the import (Cayden, 2026-12-11). ProTour keeps app-card-wins.
+    net_official = await db.squabbit_net_official(db_path, tournament)
     counts, seen, review = {}, set(), []
     for row in rows:
         ident = await _resolve_identity(db_path, tournament, row["name"])
@@ -275,7 +279,7 @@ async def _sync_solo(db_path, tournament, html):
             slot = f"solo:{ident['id']}"
             seen.add((rn, slot))
             player = ident.get("claimed_by") if ident["status"] == "claimed" else None
-            if player and await _app_card_exists(
+            if player and not net_official and await _app_card_exists(
                     db_path, tournament["id"], rn, player_id=player):
                 await db.suppress_imported_score_for_card(
                     db_path, tournament["id"], rn, player, None)
