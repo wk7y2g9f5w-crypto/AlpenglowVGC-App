@@ -9959,19 +9959,29 @@ async def player_rounds(key: str, user: CurrentUser) -> dict:
 
 _STATIC_WEB_DIR = Path(__file__).resolve().parent / "static_web"
 
-# Cache-busting: the PWA shell (index.html) and the Flutter service worker
-# must never be served stale — Safari aggressively heuristic-caches responses
-# with no Cache-Control header, which made deploys appear to "not land" until
-# the user cleared site data. no-cache forces a revalidation on every load
-# (cheap with etag/last-modified), while hashed/static assets stay as-is.
+# Cache-busting: the PWA shell AND the code it loads must never be served
+# stale — Safari aggressively heuristic-caches responses with no
+# Cache-Control header. index.html alone was not enough (2026-12-11): the
+# shell revalidated, but flutter_bootstrap.js / main.dart.js came from
+# heuristic cache, so an installed iOS PWA ran the old app across deploys
+# and force-close/reopen. no-cache forces a revalidation on every load
+# (cheap with etag/last-modified). Headers can't evict copies a phone
+# already cached under the plain URLs, so tools/stamp_pwa_cache_bust.py
+# also stamps content hashes into the bootstrap/main URLs at build time;
+# the query string is ignored by the catch-all route below. Assets and
+# canvaskit (everything below the top level) keep their caching as-is.
 _NO_CACHE = {"Cache-Control": "no-cache, must-revalidate"}
-_NO_CACHE_NAMES = ("index.html", "flutter_service_worker.js")
+_NO_CACHE_NAMES = ("index.html", "flutter_service_worker.js",
+                   "flutter_bootstrap.js", "flutter.js", "main.dart.js",
+                   "manifest.json", "version.json")
 
 
 def _web_file(target: Path) -> FileResponse:
+    top_level = target.resolve().parent == _STATIC_WEB_DIR.resolve()
     return FileResponse(
         target,
-        headers=_NO_CACHE if target.name in _NO_CACHE_NAMES else None,
+        headers=_NO_CACHE
+        if top_level and target.name in _NO_CACHE_NAMES else None,
     )
 
 # In-memory PKCE verifiers for the web OAuth flow: state -> (verifier,

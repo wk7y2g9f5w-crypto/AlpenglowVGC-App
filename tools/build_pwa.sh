@@ -62,6 +62,10 @@ flutter build web --release \
 # Keep the service worker from precaching ~6.3MB of hole maps on first load.
 python3 "$REPO_ROOT/tools/strip_sw_precache.py" "$REPO_ROOT/app/build/web"
 
+# Stamp content hashes into the bootstrap/main URLs so a phone holding
+# heuristic-cached copies under the plain URLs fetches the new code.
+python3 "$REPO_ROOT/tools/stamp_pwa_cache_bust.py" "$REPO_ROOT/app/build/web"
+
 # Stage for FastAPI static serving (same origin as the API).
 rm -rf "$REPO_ROOT/api/static_web"
 cp -r "$REPO_ROOT/app/build/web" "$REPO_ROOT/api/static_web"
