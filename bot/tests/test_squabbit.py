@@ -1,4 +1,5 @@
 """League placeholders and Squabbit score sync (Cayden, 2026-12-11)."""
+import asyncio
 import os
 import sys
 import tempfile
@@ -201,6 +202,55 @@ class SquabbitTest(unittest.IsolatedAsyncioTestCase):
         points = await lr.final_standings_points(self.path, tid)
         self.assertEqual(len(points), 3)  # complete Raiders only
         self.assertEqual(sum(bool(r["placeholder_id"]) for r in points), 2)
+
+    async def test_concurrent_placeholder_alias_source_and_score_inserts(self):
+        # Render starts the API and bot against one SQLite file. Their
+        # startup sweeps used to check for a placeholder, both see it
+        # missing, and one crash on the UNIQUE identity constraint.
+        # Separate aiosqlite connections exercise the same SQLite locks
+        # as the two processes.
+        tid = await self.tournament()
+        names = ["Race Player", "Race-Player", "race player"]
+        rows = await asyncio.gather(*(
+            db.ensure_league_placeholder(
+                self.path, "g1", "protour", names[i % len(names)], tid,
+                auto_match=False)
+            for i in range(18)))
+        self.assertEqual(len({r["id"] for r in rows}), 1)
+        self.assertEqual(len(await db._fetchall(
+            self.path, "SELECT * FROM league_placeholders")), 1)
+        self.assertEqual(len(await db._fetchall(
+            self.path, "SELECT * FROM placeholder_aliases")), 1)
+        self.assertEqual(len(await db._fetchall(
+            self.path, "SELECT * FROM placeholder_entries")), 1)
+
+        # An alias being attached to an existing identity can also race
+        # creation of that spelling. Whichever writer wins, both callers
+        # must agree on the identity the alias actually points to.
+        canonical = await db.ensure_league_placeholder(
+            self.path, "g1", "protour", "Canonical Person", tid,
+            auto_match=False)
+        aliased, ensured = await asyncio.gather(
+            db.add_placeholder_alias(self.path, canonical, "Shared Alias"),
+            db.ensure_league_placeholder(
+                self.path, "g1", "protour", "Shared Alias", tid,
+                auto_match=False))
+        self.assertEqual(aliased["id"], ensured["id"])
+
+        await asyncio.gather(*(
+            db.set_squabbit_source(
+                self.path, tid,
+                "https://app.squabbitgolf.com/w/tournament/x")
+            for _ in range(8)))
+        self.assertEqual(len(await db._fetchall(
+            self.path, "SELECT * FROM squabbit_sources")), 1)
+        results = await asyncio.gather(*(
+            db.upsert_imported_score(
+                self.path, tid, 1, f"solo:{rows[0]['id']}", "solo",
+                "Race Player", -3, placeholder_id=rows[0]["id"])
+            for _ in range(18)))
+        self.assertEqual(results.count("created"), 1)
+        self.assertEqual(len(await db.list_imported_scores(self.path, tid)), 1)
 
     async def test_admin_clear_lock_and_loop(self):
         tid = await self.tournament()

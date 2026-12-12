@@ -5069,6 +5069,9 @@ async def correct_gga_teams_hulk_placeholder(db_path) -> dict:
     renamed = duplicates_removed = 0
     async with _connect(db_path) as con:
         con.row_factory = aiosqlite.Row
+        # The API and bot can run this startup correction at once; the
+        # duplicate check and rename must see one serialized state.
+        await con.execute("BEGIN IMMEDIATE")
         cur = await con.execute(
             "SELECT tp.id, tp.team_id FROM team_placeholders tp"
             " JOIN teams t ON t.id = tp.team_id"
@@ -9945,16 +9948,43 @@ async def sync_placeholder_entries(db_path, placeholder_id=None,
     return added
 
 
-async def add_placeholder_alias(db_path, placeholder, source_name) -> None:
+async def _con_placeholder_by_alias(con, guild_id, league, norm):
+    if not norm:
+        return None
+    return await _con_fetchone(
+        con,
+        "SELECT p.* FROM placeholder_aliases a"
+        " JOIN league_placeholders p ON p.id = a.placeholder_id"
+        " WHERE a.guild_id = ? AND a.league = ? AND a.normalized_name = ?",
+        (str(guild_id), league, norm))
+
+
+async def add_placeholder_alias(db_path, placeholder, source_name) -> dict:
+    """Attach a spelling, returning the identity it actually points to.
+
+    The API and bot share one SQLite file, so another writer may have
+    claimed this normalized alias first. INSERT OR IGNORE makes that
+    race harmless, but only the refetch tells the caller who won.
+    """
     norm = normalize_placeholder_name(source_name)
-    if norm:
-        await _execute(
-            db_path,
-            "INSERT OR IGNORE INTO placeholder_aliases"
-            " (guild_id, league, normalized_name, source_name, placeholder_id)"
-            " VALUES (?,?,?,?,?)",
-            (placeholder["guild_id"], placeholder["league"], norm,
-             source_name.strip(), placeholder["id"]))
+    if not norm:
+        return placeholder
+    async with _connect(db_path) as con:
+        await con.execute("BEGIN IMMEDIATE")
+        try:
+            await con.execute(
+                "INSERT OR IGNORE INTO placeholder_aliases"
+                " (guild_id, league, normalized_name, source_name,"
+                " placeholder_id) VALUES (?,?,?,?,?)",
+                (placeholder["guild_id"], placeholder["league"], norm,
+                 source_name.strip(), placeholder["id"]))
+            row = await _con_placeholder_by_alias(
+                con, placeholder["guild_id"], placeholder["league"], norm)
+            await con.commit()
+        except Exception:
+            await con.rollback()
+            raise
+    return row or placeholder
 
 
 async def ensure_league_placeholder(db_path, guild_id, league, name,
@@ -9965,32 +9995,60 @@ async def ensure_league_placeholder(db_path, guild_id, league, name,
     if not name:
         raise ValueError("placeholder name required")
     norm = normalize_placeholder_name(name)
-    row = await _fetchone(
-        db_path,
-        "SELECT p.* FROM placeholder_aliases a"
-        " JOIN league_placeholders p ON p.id = a.placeholder_id"
-        " WHERE a.guild_id = ? AND a.league = ? AND a.normalized_name = ?",
-        (str(guild_id), league, norm))
-    if row is None:
-        row = await _fetchone(
-            db_path,
-            "SELECT * FROM league_placeholders WHERE guild_id = ?"
-            " AND league = ? AND normalized_name = ?",
-            (str(guild_id), league, norm))
-    if row is None:
-        anchor = (await get_tournament(db_path, anchor_tournament_id)
-                  if anchor_tournament_id else None)
-        now = utcnow_iso()
-        pid, _ = await _execute(
-            db_path,
-            "INSERT INTO league_placeholders"
-            " (guild_id, league, display_name, normalized_name,"
-            " anchor_tournament_id, eligible_from, created_at, updated_at)"
-            " VALUES (?,?,?,?,?,?,?,?)",
-            (str(guild_id), league, name, norm, anchor_tournament_id,
-             anchor.get("start_date") if anchor else None, now, now))
-        row = await get_league_placeholder(db_path, pid)
-    await add_placeholder_alias(db_path, row, name)
+    # One immediate transaction for lookup + create + alias. On Render
+    # the API and bot both run the startup placeholder sweep against
+    # this file: a check-then-insert across separate connections let
+    # both see the identity missing and crashed one process on the
+    # UNIQUE constraint. BEGIN IMMEDIATE also stops an alias for this
+    # spelling appearing between the lookup and the insert (which
+    # would leave a duplicate identity); INSERT OR IGNORE + refetch
+    # keeps the create itself idempotent as a second line of defense.
+    async with _connect(db_path) as con:
+        await con.execute("BEGIN IMMEDIATE")
+        try:
+            row = await _con_placeholder_by_alias(
+                con, guild_id, league, norm)
+            if row is None:
+                row = await _con_fetchone(
+                    con,
+                    "SELECT * FROM league_placeholders WHERE guild_id = ?"
+                    " AND league = ? AND normalized_name = ?",
+                    (str(guild_id), league, norm))
+            if row is None:
+                anchor = (await _con_fetchone(
+                    con, "SELECT * FROM tournaments WHERE id = ?",
+                    (anchor_tournament_id,))
+                    if anchor_tournament_id else None)
+                now = utcnow_iso()
+                await con.execute(
+                    "INSERT OR IGNORE INTO league_placeholders"
+                    " (guild_id, league, display_name, normalized_name,"
+                    " anchor_tournament_id, eligible_from, created_at,"
+                    " updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (str(guild_id), league, name, norm,
+                     anchor_tournament_id,
+                     anchor.get("start_date") if anchor else None,
+                     now, now))
+                row = await _con_fetchone(
+                    con,
+                    "SELECT * FROM league_placeholders WHERE guild_id = ?"
+                    " AND league = ? AND normalized_name = ?",
+                    (str(guild_id), league, norm))
+                if row is None:  # pragma: no cover - insert was ignored
+                    raise RuntimeError("placeholder identity was not created")
+            if norm:
+                await con.execute(
+                    "INSERT OR IGNORE INTO placeholder_aliases"
+                    " (guild_id, league, normalized_name, source_name,"
+                    " placeholder_id) VALUES (?,?,?,?,?)",
+                    (str(guild_id), league, norm, name, row["id"]))
+                # The alias is authoritative if it was already present.
+                row = (await _con_placeholder_by_alias(
+                    con, guild_id, league, norm)) or row
+            await con.commit()
+        except Exception:
+            await con.rollback()
+            raise
     await sync_placeholder_entries(db_path, placeholder_id=row["id"])
     if auto_match and row["status"] == "active":
         await auto_claim_league_placeholder(db_path, row["id"])
@@ -10337,40 +10395,55 @@ async def upsert_imported_score(db_path, tournament_id, round_number,
     """Store one Squabbit final score without defeating corrections.
 
     A dash/disappearance never erases a known score. Locked admin rows
-    and slots an app card has taken over are never overwritten.
+    and slots an app card has taken over are never overwritten. The
+    check and write share one immediate transaction: the bot's startup
+    poll and an API refresh can reach the same new slot at once, and a
+    check-then-insert across connections would crash one of them on
+    the UNIQUE slot constraint.
     """
-    existing = await _fetchone(
-        db_path,
-        "SELECT * FROM imported_scores WHERE tournament_id = ?"
-        " AND round_number = ? AND slot_key = ?",
-        (tournament_id, round_number, slot_key))
-    if existing and (existing["locked"] or existing["suppressed"]):
-        return "kept"
-    if to_par is None:
-        if existing and existing["to_par"] is not None:
-            await _execute(
-                db_path, "UPDATE imported_scores SET missing = 1 WHERE id = ?",
-                (existing["id"],))
-            return "missing"
-        return "unposted"
-    if existing:
-        changed = existing["to_par"] != to_par or existing["missing"]
-        await _execute(
-            db_path,
-            "UPDATE imported_scores SET kind = ?, placeholder_id = ?,"
-            " player_discord_id = ?, team_id = ?, source_name = ?,"
-            " to_par = ?, missing = 0, updated_at = ? WHERE id = ?",
-            (kind, placeholder_id, player_discord_id, team_id, source_name,
-             to_par, utcnow_iso(), existing["id"]))
-        return "updated" if changed else "unchanged"
-    await _execute(
-        db_path,
-        "INSERT INTO imported_scores (tournament_id, round_number, slot_key,"
-        " kind, placeholder_id, player_discord_id, team_id, source_name,"
-        " to_par, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (tournament_id, round_number, slot_key, kind, placeholder_id,
-         player_discord_id, team_id, source_name, to_par, utcnow_iso()))
-    return "created"
+    async with _connect(db_path) as con:
+        await con.execute("BEGIN IMMEDIATE")
+        try:
+            existing = await _con_fetchone(
+                con,
+                "SELECT * FROM imported_scores WHERE tournament_id = ?"
+                " AND round_number = ? AND slot_key = ?",
+                (tournament_id, round_number, slot_key))
+            if existing and (existing["locked"] or existing["suppressed"]):
+                result = "kept"
+            elif to_par is None:
+                if existing and existing["to_par"] is not None:
+                    await con.execute(
+                        "UPDATE imported_scores SET missing = 1 WHERE id = ?",
+                        (existing["id"],))
+                    result = "missing"
+                else:
+                    result = "unposted"
+            elif existing:
+                changed = existing["to_par"] != to_par or existing["missing"]
+                await con.execute(
+                    "UPDATE imported_scores SET kind = ?, placeholder_id = ?,"
+                    " player_discord_id = ?, team_id = ?, source_name = ?,"
+                    " to_par = ?, missing = 0, updated_at = ? WHERE id = ?",
+                    (kind, placeholder_id, player_discord_id, team_id,
+                     source_name, to_par, utcnow_iso(), existing["id"]))
+                result = "updated" if changed else "unchanged"
+            else:
+                await con.execute(
+                    "INSERT INTO imported_scores"
+                    " (tournament_id, round_number, slot_key, kind,"
+                    " placeholder_id, player_discord_id, team_id,"
+                    " source_name, to_par, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (tournament_id, round_number, slot_key, kind,
+                     placeholder_id, player_discord_id, team_id, source_name,
+                     to_par, utcnow_iso()))
+                result = "created"
+            await con.commit()
+        except Exception:
+            await con.rollback()
+            raise
+    return result
 
 
 async def admin_update_imported_score(db_path, score_id, *, to_par=None,

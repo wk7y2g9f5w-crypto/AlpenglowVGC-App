@@ -224,8 +224,9 @@ async def _resolve_identity(db_path, tournament, name):
         " AND status != 'inactive'", (guild, league))
     close = _unique_close(name, [(p, p["display_name"]) for p in identities])
     if close:
-        await db.add_placeholder_alias(db_path, close, name)
-        return close
+        # A concurrent writer may have attached this spelling first;
+        # the alias row, not our guess, decides the identity.
+        return await db.add_placeholder_alias(db_path, close, name)
     # A new spelling for a player who already claimed this league's
     # identity aliases to that identity instead of duplicating them.
     players = await db._fetchall(
@@ -237,8 +238,7 @@ async def _resolve_identity(db_path, tournament, name):
         claimed = next((p for p in identities
                         if p.get("claimed_by") == player["discord_id"]), None)
         if claimed:
-            await db.add_placeholder_alias(db_path, claimed, name)
-            return claimed
+            return await db.add_placeholder_alias(db_path, claimed, name)
     return await db.ensure_league_placeholder(
         db_path, guild, league, name, tournament["id"], auto_match=True)
 
