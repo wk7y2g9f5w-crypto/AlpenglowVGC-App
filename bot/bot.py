@@ -28,6 +28,7 @@ COGS = [
     "src.cogs.seasons",
     "src.cogs.stats",
     "src.cogs.guides",
+    "src.cogs.squabbit_sync",
 ]
 
 

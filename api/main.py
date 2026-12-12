@@ -60,6 +60,7 @@ from src import leaderboard_render as lr  # noqa: E402
 from src import golfplus_courses as gc  # noqa: E402
 from src import push as push_mod  # noqa: E402
 from src import score_events  # noqa: E402
+from src import squabbit  # noqa: E402
 from src.cogs.teetimes import parse_in_tz  # noqa: E402  (pure helper, no Discord I/O)
 from src.cogs.stats import _parse_pars  # noqa: E402  (pure helper, no Discord I/O)
 
@@ -1422,8 +1423,9 @@ async def lifespan(app: FastAPI):
     # startup too, not only when the bot's init_db runs. Idempotent.
     if {"teams", "team_members", "team_placeholders", "tournaments",
             "registrations", "gate_profiles"} <= tables:
-        await db.claim_placeholders_for_existing_players(DB_PATH)
-        await db.sync_automatic_registrations(DB_PATH)
+        # init_db also creates the placeholder/Squabbit tables when the
+        # API happens to start before the bot, then runs the same sweeps.
+        await db.init_db(DB_PATH)
 
     # Portrait archive backfill (Cayden, 2026-12-09): ready
     # portraits generated before the archive shipped (Baron +
@@ -2087,7 +2089,9 @@ async def award_purse(db_path, tournament_id) -> dict:
     paid = 0
     total = 0
     for s in splits:
-        if s["amount"] <= 0:
+        if s["amount"] <= 0 or not s.get("player_discord_id"):
+            # Placeholders keep their finishing position, but Wallet was
+            # not approved for them and their share is not redistributed.
             continue
         await db.add_wallet_entry(
             db_path, s["player_discord_id"], s["amount"], "purse_earning",
@@ -2116,14 +2120,13 @@ async def _reaward_completed_points(t: dict) -> None:
             continue
         await db.delete_season_points(DB_PATH, s["id"], t["id"])
         rows = await lr.final_standings_points(DB_PATH, t["id"])
-        await db.record_season_points(
+        await db.record_final_standings_points(
             DB_PATH, s["id"], t["id"],
-            [(r["player_discord_id"], r["position"], r["points"])
-             for r in rows],
+            rows,
         )
         await _refresh_card_rarities(
             t.get("guild_id") or GUILD_ID,
-            [r["player_discord_id"] for r in rows])
+            [r["player_discord_id"] for r in rows if r.get("player_discord_id")])
     # Purse payout follows the re-award (idempotent — a tournament
     # already paid is never paid twice).
     await award_purse(DB_PATH, t["id"])
@@ -2155,14 +2158,13 @@ async def _apply_tournament_season(t: dict,
             target = await db.get_season(DB_PATH, season_id)
             if target and target["status"] == "active":
                 rows = await lr.final_standings_points(DB_PATH, tid)
-                awarded = await db.record_season_points(
+                awarded = await db.record_final_standings_points(
                     DB_PATH, season_id, tid,
-                    [(r["player_discord_id"], r["position"], r["points"])
-                     for r in rows],
+                    rows,
                 )
                 await _refresh_card_rarities(
                     t.get("guild_id") or GUILD_ID,
-                    [r["player_discord_id"] for r in rows])
+                    [r["player_discord_id"] for r in rows if r.get("player_discord_id")])
                 # Purse payout follows the points (idempotent).
                 await award_purse(DB_PATH, tid)
     return {
@@ -2817,25 +2819,216 @@ async def change_gga_roster(tournament_id: int, team_id: int,
             "result": result}
 
 
+# --------------------------------------------------------------------------
+# Squabbit placeholders and imported scores (admins only). Automatic
+# matching only claims a sole very-close Golf+ username; this surface is
+# the review and correction path for everything else.
+# --------------------------------------------------------------------------
+class SquabbitSourceUpdate(BaseModel):
+    url: str
+    enabled: bool = True
+
+
+class PlaceholderCreate(BaseModel):
+    name: str
+
+
+class PlaceholderUpdate(BaseModel):
+    display_name: str | None = None
+    mapped_golfplus_handle: str | None = None
+    inactive: bool | None = None
+
+
+class PlaceholderPlayerAction(BaseModel):
+    discord_id: str
+
+
+class PlaceholderAlias(BaseModel):
+    name: str
+
+
+class ImportedScoreUpdate(BaseModel):
+    to_par: int | None = None
+    locked: bool | None = None
+    clear: bool = False
+
+
+async def _squabbit_admin_data(t: dict) -> dict:
+    return {
+        "tournament_id": t["id"], "league": t["league"],
+        "source": await db.get_squabbit_source(DB_PATH, t["id"]),
+        "placeholders": await db.list_league_placeholders(
+            DB_PATH, t["guild_id"], t["league"]),
+        "imported_scores": await db.list_imported_scores(DB_PATH, t["id"]),
+        "players": [p for p in await db.list_players(DB_PATH)
+                    if (p.get("golfplus_handle") or "").strip()],
+    }
+
+
+async def _placeholder_for_tournament(t: dict, placeholder_id: int) -> dict:
+    p = await db.get_league_placeholder(DB_PATH, placeholder_id)
+    if not p or str(p["guild_id"]) != str(t["guild_id"]) \
+            or p["league"] != t["league"]:
+        raise HTTPException(status_code=404, detail={
+            "code": "placeholder_not_found", "message": "Placeholder not found."})
+    return p
+
+
+@app.get("/api/tournaments/{tournament_id}/squabbit-admin")
+async def squabbit_admin(tournament_id: int, user: AdminUser) -> dict:
+    return await _squabbit_admin_data(await _tournament_or_404(tournament_id))
+
+
+@app.put("/api/tournaments/{tournament_id}/squabbit-source")
+async def put_squabbit_source(tournament_id: int, body: SquabbitSourceUpdate,
+                              user: AdminUser) -> dict:
+    t = await _tournament_or_404(tournament_id)
+    try:
+        url = squabbit.validate_squabbit_url(body.url)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail={
+            "code": "bad_squabbit_url", "message": str(e)})
+    await db.set_squabbit_source(DB_PATH, t["id"], url, body.enabled)
+    return await _squabbit_admin_data(t)
+
+
+@app.delete("/api/tournaments/{tournament_id}/squabbit-source")
+async def delete_squabbit_source(tournament_id: int, user: AdminUser) -> dict:
+    t = await _tournament_or_404(tournament_id)
+    await db.remove_squabbit_source(DB_PATH, t["id"])
+    return await _squabbit_admin_data(t)
+
+
+@app.post("/api/tournaments/{tournament_id}/squabbit-refresh")
+async def refresh_squabbit(tournament_id: int, user: AdminUser) -> dict:
+    t = await _tournament_or_404(tournament_id)
+    if await db.get_squabbit_source(DB_PATH, t["id"]) is None:
+        raise HTTPException(status_code=404, detail={
+            "code": "squabbit_source_not_found",
+            "message": "Paste a Squabbit link first."})
+    try:
+        result = await squabbit.sync_squabbit_source(DB_PATH, t["id"])
+    except Exception as e:
+        raise HTTPException(status_code=502, detail={
+            "code": "squabbit_refresh_failed",
+            "message": f"Squabbit refresh failed; last good scores kept. {e}"})
+    return {**await _squabbit_admin_data(t), "refresh": result}
+
+
+@app.post("/api/tournaments/{tournament_id}/placeholders")
+async def create_league_placeholder(tournament_id: int,
+                                    body: PlaceholderCreate,
+                                    user: AdminUser) -> dict:
+    t = await _tournament_or_404(tournament_id)
+    if not body.name.strip():
+        raise HTTPException(status_code=422, detail={
+            "code": "placeholder_name_required", "message": "Enter a name."})
+    await db.ensure_league_placeholder(
+        DB_PATH, t["guild_id"], t["league"], body.name, t["id"])
+    return await _squabbit_admin_data(t)
+
+
+@app.patch("/api/tournaments/{tournament_id}/placeholders/{placeholder_id}")
+async def patch_league_placeholder(tournament_id: int, placeholder_id: int,
+                                   body: PlaceholderUpdate,
+                                   user: AdminUser) -> dict:
+    t = await _tournament_or_404(tournament_id)
+    await _placeholder_for_tournament(t, placeholder_id)
+    await db.update_league_placeholder(
+        DB_PATH, placeholder_id, display_name=body.display_name,
+        mapped_golfplus_handle=body.mapped_golfplus_handle,
+        inactive=body.inactive)
+    return await _squabbit_admin_data(t)
+
+
+@app.post("/api/tournaments/{tournament_id}/placeholders/{placeholder_id}/claim")
+async def claim_placeholder(tournament_id: int, placeholder_id: int,
+                            body: PlaceholderPlayerAction,
+                            user: AdminUser) -> dict:
+    t = await _tournament_or_404(tournament_id)
+    await _placeholder_for_tournament(t, placeholder_id)
+    try:
+        await db.claim_league_placeholder(
+            DB_PATH, placeholder_id, body.discord_id, "admin", 1.0)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail={
+            "code": str(e), "message": "That placeholder cannot be claimed "
+            "by that player."})
+    return await _squabbit_admin_data(t)
+
+
+@app.post("/api/tournaments/{tournament_id}/placeholders/{placeholder_id}/undo")
+async def undo_placeholder(tournament_id: int, placeholder_id: int,
+                           user: AdminUser) -> dict:
+    t = await _tournament_or_404(tournament_id)
+    await _placeholder_for_tournament(t, placeholder_id)
+    await db.undo_league_placeholder_claim(DB_PATH, placeholder_id)
+    return await _squabbit_admin_data(t)
+
+
+@app.post("/api/tournaments/{tournament_id}/placeholders/{placeholder_id}/reject")
+async def reject_placeholder(tournament_id: int, placeholder_id: int,
+                             body: PlaceholderPlayerAction,
+                             user: AdminUser) -> dict:
+    t = await _tournament_or_404(tournament_id)
+    await _placeholder_for_tournament(t, placeholder_id)
+    await db.reject_placeholder_match(
+        DB_PATH, placeholder_id, body.discord_id, user["discord_id"])
+    return await _squabbit_admin_data(t)
+
+
+@app.post("/api/tournaments/{tournament_id}/placeholders/{placeholder_id}/alias")
+async def alias_placeholder(tournament_id: int, placeholder_id: int,
+                            body: PlaceholderAlias, user: AdminUser) -> dict:
+    t = await _tournament_or_404(tournament_id)
+    p = await _placeholder_for_tournament(t, placeholder_id)
+    await db.add_placeholder_alias(DB_PATH, p, body.name)
+    return await _squabbit_admin_data(t)
+
+
+@app.patch("/api/tournaments/{tournament_id}/imported-scores/{score_id}")
+async def patch_imported_score(tournament_id: int, score_id: int,
+                               body: ImportedScoreUpdate,
+                               user: AdminUser) -> dict:
+    t = await _tournament_or_404(tournament_id)
+    scores = await db.list_imported_scores(DB_PATH, t["id"])
+    if score_id not in {r["id"] for r in scores}:
+        raise HTTPException(status_code=404, detail={
+            "code": "imported_score_not_found", "message": "Score not found."})
+    await db.admin_update_imported_score(
+        DB_PATH, score_id, to_par=body.to_par, locked=body.locked,
+        clear=body.clear)
+    # A correction to a completed event moves its official points too.
+    await _reaward_completed_points(t)
+    return await _squabbit_admin_data(t)
+
+
 @app.get("/api/tournaments/{tournament_id}/players")
 async def tournament_players(tournament_id: int, user: CurrentUser) -> dict:
     """Read-only players list: every account with a Golf+ username, flagged
     registered or not for this tournament. Registered first, then A-Z."""
     t = await _tournament_or_404(tournament_id)
     rows = await db.get_tournament_players(DB_PATH, t["id"])
-    return {
-        "tournament_id": t["id"],
-        "players": [
-            {
-                "discord_id": r["discord_id"],
-                "display_name": r["display_name"],
-                "golfplus_handle": r["golfplus_handle"],
-                "registered": bool(r["registered"]),
-                "registered_at": r.get("registered_at"),
-            }
-            for r in rows
-        ],
-    }
+    players = [
+        {
+            "discord_id": r["discord_id"],
+            "display_name": r["display_name"],
+            "golfplus_handle": r["golfplus_handle"],
+            "registered": bool(r["registered"]),
+            "registered_at": r.get("registered_at"),
+            "placeholder_id": None, "is_placeholder": False,
+        }
+        for r in rows
+    ]
+    players += [{
+        "discord_id": None, "display_name": p["display_name"],
+        "golfplus_handle": p["display_name"], "registered": True,
+        "registered_at": None, "placeholder_id": p["id"],
+        "is_placeholder": True,
+    } for p in await db.list_tournament_placeholders(DB_PATH, t["id"])]
+    players.sort(key=lambda r: (not r["registered"],
+                                r["golfplus_handle"].lower()))
+    return {"tournament_id": t["id"], "players": players}
 
 
 # --------------------------------------------------------------------------
@@ -4060,10 +4253,9 @@ async def _finish_tournament(t: dict, award_points: bool) -> dict:
                 DB_PATH, t["id"], "active")
             awarded = 0
             for s in seasons:
-                awarded += await db.record_season_points(
+                awarded += await db.record_final_standings_points(
                     DB_PATH, s["id"], t["id"],
-                    [(r["player_discord_id"], r["position"], r["points"])
-                     for r in points_rows],
+                    points_rows,
                 )
             if seasons:
                 names = ", ".join(s["name"] for s in seasons)
@@ -4071,7 +4263,7 @@ async def _finish_tournament(t: dict, award_points: bool) -> dict:
                               f" in {names}.")
                 await _refresh_card_rarities(
                     t.get("guild_id") or GUILD_ID,
-                    [r["player_discord_id"] for r in points_rows])
+                    [r["player_discord_id"] for r in points_rows if r.get("player_discord_id")])
         except Exception as e:  # never break the finalize itself
             print(f"season points award failed for tournament {t['id']}: {e}")
             season_msg = " (season points could not be awarded — check the logs)"
@@ -6866,9 +7058,11 @@ async def leaderboard(tournament_id: int, user: CurrentUser) -> dict:
                 "position": i,
                 "discord_id": c["player_discord_id"],
                 "display_name": c.get("name")
-                or db.display_name_of(None, c["player_discord_id"]),
+                or db.display_name_of(None, c.get("player_discord_id") or "?"),
                 "golfplus_handle": handle_by_pid.get(
-                    c["player_discord_id"]),
+                    c.get("player_discord_id")),
+                "placeholder_id": c.get("placeholder_id"),
+                "is_placeholder": bool(c.get("is_placeholder")),
                 "total": c["total"],
                 "to_par": tp,
                 "to_par_display": sl.format_to_par(tp),
@@ -6899,7 +7093,9 @@ async def leaderboard(tournament_id: int, user: CurrentUser) -> dict:
                     "discord_id": d["player_discord_id"],
                     "display_name": d["name"],
                     "golfplus_handle": handle_by_pid.get(
-                        d["player_discord_id"]),
+                        d.get("player_discord_id")),
+                    "placeholder_id": d.get("placeholder_id"),
+                    "is_placeholder": bool(d.get("is_placeholder")),
                     "missed_round": d["missed_round"],
                     "status": "dnf",
                 }
@@ -6924,6 +7120,12 @@ async def leaderboard(tournament_id: int, user: CurrentUser) -> dict:
                     "golfplus_handle": (p.get("golfplus_handle")
                                         if p else None),
                 })
+            for ph in await db.get_team_placeholders(DB_PATH, r["team_id"]):
+                member_json.append({
+                    "discord_id": None,
+                    "display_name": ph["placeholder_name"],
+                    "golfplus_handle": ph["placeholder_name"],
+                    "is_placeholder": True})
             standings.append(
                 {
                     "position": i,
@@ -7107,6 +7309,8 @@ async def season_standings(user: CurrentUser,
                 "golfplus_handle": r.get("golfplus_handle"),
                 "total_points": r["total_points"],
                 "tournaments_played": r["tournaments_played"],
+                "placeholder_id": r.get("placeholder_id"),
+                "is_placeholder": bool(r.get("is_placeholder")),
             }
             for r in rows
         ],

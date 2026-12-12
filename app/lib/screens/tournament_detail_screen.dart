@@ -9,6 +9,7 @@ import '../widgets/common.dart';
 import '../widgets/course_art.dart';
 import '../widgets/player_name.dart';
 import '../widgets/season_standings_view.dart';
+import 'squabbit_admin_screen.dart';
 import 'teams_roster_admin.dart';
 import 'tee_time_detail_screen.dart';
 
@@ -136,6 +137,9 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
           const PopupMenuItem(value: 'end', child: Text('End tournament')),
         if (_isAdmin)
           const PopupMenuItem(
+              value: 'squabbit', child: Text('Squabbit & placeholders')),
+        if (_isAdmin)
+          const PopupMenuItem(
             value: 'delete',
             child: Text('Delete tournament',
                 style: TextStyle(color: Colors.red)),
@@ -166,6 +170,14 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
           run: () => _api.endTournament(_tournament.id),
           done: 'Tournament ended.',
         );
+      case 'squabbit':
+        await Navigator.of(context).push(MaterialPageRoute(
+          builder: (_) => SquabbitAdminScreen(
+            api: _api,
+            tournamentId: _tournament.id,
+            tournamentName: _tournament.name,
+          ),
+        ));
       case 'delete':
         await _confirmDelete();
     }
@@ -1531,6 +1543,12 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
+                  if (e.isPlaceholder) ...[
+                    const SizedBox(width: 6),
+                    const Chip(
+                        label: Text('Placeholder'),
+                        visualDensity: VisualDensity.compact),
+                  ],
                   if (e.onCourse || e.isPending)
                     Text(
                       '${e.onCourse ? ' ⛳' : ''}${e.isPending ? ' ⏳' : ''}',
@@ -1592,6 +1610,10 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
                                 ? null
                                 : (roundFormatLabels[fmt] ?? fmt);
                             final isPartial = d['partial'] == true;
+                            final posted = (d['posted'] as num?)?.toInt();
+                            final rosterSize =
+                                (d['roster_size'] as num?)?.toInt();
+                            final source = d['source']?.toString();
                             final members =
                                 ((d['member_scores'] as List?) ?? [])
                                     .whereType<Map<String, dynamic>>()
@@ -1607,7 +1629,8 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
                                         'Round $rn'
                                         '${fmtLabel != null ? ' · $fmtLabel' : ''}'
                                         '${isPartial ? ' · partial' : ''}'
-                                        '${live ? ' ⛳ thru ${thru ?? '–'}' : ''}',
+                                        '${posted != null && rosterSize != null ? ' · $posted/$rosterSize' : ''}'
+                                        '${source == 'Squabbit' ? ' · Squabbit' : ''}'                                         '${live ? ' ⛳ thru ${thru ?? '–'}' : ''}',
                                         style: const TextStyle(
                                             color: Colors.grey)),
                                     Text(
@@ -1633,8 +1656,10 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
                                                 (m['discord_id'] ?? '')
                                                     .toString(),
                                             displayName:
-                                                (m['display_name'] ?? '?')
-                                                    .toString(),
+                                                '${m['display_name'] ?? '?'}'
+                                                '${m['is_placeholder'] == true ? ' · Placeholder' : ''}'
+                                                '${m['source'] == 'Squabbit' ? ' · Squabbit' : ''}',
+
                                             style: const TextStyle(
                                                 color: Colors.grey,
                                                 fontSize: 12),
@@ -1769,8 +1794,12 @@ class _PlayersTabState extends State<_PlayersTab> {
         displayName: p.golfplusHandle,
         style: const TextStyle(fontWeight: FontWeight.w600),
       ),
-      trailing: p.registered
-          ? Chip(
+      trailing: p.isPlaceholder
+          ? const Chip(
+              label: Text('Placeholder'),
+              visualDensity: VisualDensity.compact)
+          : p.registered
+              ? Chip(
               label: const Text('In'),
               labelStyle: TextStyle(
                   fontSize: 12,

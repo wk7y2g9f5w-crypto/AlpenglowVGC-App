@@ -682,6 +682,22 @@ class ApiClient {
         .toList();
   }
 
+  Future<Map<String, dynamic>> getSquabbitAdmin(String tournamentId) async =>
+      (await _get('/api/tournaments/$tournamentId/squabbit-admin')
+              as Map<String, dynamic>? ??
+          {});
+
+  Future<Map<String, dynamic>> squabbitAction(
+      String method, String path, [Map<String, dynamic>? body]) async {
+    final dynamic result = switch (method) {
+      'PUT' => await _put(path, body ?? {}),
+      'PATCH' => await _patch(path, body ?? {}),
+      'DELETE' => await _delete(path),
+      _ => await _post(path, body),
+    };
+    return (result as Map<String, dynamic>? ?? {});
+  }
+
   Future<Map<String, dynamic>> getSeasonStandings() async {
     final body = await _get('/api/seasons/standings');
     return (body as Map<String, dynamic>? ?? {});

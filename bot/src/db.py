@@ -4,6 +4,8 @@ Each function opens its own short-lived connection, which is fine at the
 scale of a Discord community bot.
 """
 import json
+import re
+from difflib import SequenceMatcher
 import os
 import sqlite3
 from contextlib import asynccontextmanager
@@ -987,6 +989,99 @@ CREATE TABLE IF NOT EXISTS stash_avatar_claims(
   discord_id TEXT NOT NULL,
   claimed_at TEXT
 );
+
+-- League placeholders + Squabbit scores (Cayden, 2026-12-11). These
+-- are deliberately NOT players, scorecards, tee times, or witnesses:
+-- a placeholder is a league identity waiting for its real app account,
+-- and an imported score is one final to-par round score with its source.
+CREATE TABLE IF NOT EXISTS league_placeholders(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  guild_id TEXT NOT NULL,
+  league TEXT NOT NULL CHECK(league IN ('protour','ggaccessible','gga_teams')),
+  display_name TEXT NOT NULL,
+  normalized_name TEXT NOT NULL,
+  mapped_golfplus_handle TEXT,
+  anchor_tournament_id INTEGER REFERENCES tournaments(id) ON DELETE SET NULL,
+  eligible_from TEXT,
+  status TEXT NOT NULL DEFAULT 'active'
+    CHECK(status IN ('active','claimed','inactive')),
+  claimed_by TEXT,
+  match_method TEXT,
+  match_confidence REAL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(guild_id, league, normalized_name)
+);
+CREATE TABLE IF NOT EXISTS placeholder_aliases(
+  guild_id TEXT NOT NULL,
+  league TEXT NOT NULL,
+  normalized_name TEXT NOT NULL,
+  source_name TEXT NOT NULL,
+  placeholder_id INTEGER NOT NULL
+    REFERENCES league_placeholders(id) ON DELETE CASCADE,
+  PRIMARY KEY(guild_id, league, normalized_name)
+);
+CREATE TABLE IF NOT EXISTS placeholder_entries(
+  placeholder_id INTEGER NOT NULL
+    REFERENCES league_placeholders(id) ON DELETE CASCADE,
+  tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+  PRIMARY KEY(placeholder_id, tournament_id)
+);
+CREATE TABLE IF NOT EXISTS placeholder_match_rejections(
+  placeholder_id INTEGER NOT NULL
+    REFERENCES league_placeholders(id) ON DELETE CASCADE,
+  discord_id TEXT NOT NULL,
+  rejected_by TEXT,
+  rejected_at TEXT NOT NULL,
+  PRIMARY KEY(placeholder_id, discord_id)
+);
+CREATE TABLE IF NOT EXISTS placeholder_team_claims(
+  placeholder_id INTEGER NOT NULL
+    REFERENCES league_placeholders(id) ON DELETE CASCADE,
+  team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  PRIMARY KEY(placeholder_id, team_id)
+);
+CREATE TABLE IF NOT EXISTS squabbit_sources(
+  tournament_id INTEGER PRIMARY KEY
+    REFERENCES tournaments(id) ON DELETE CASCADE,
+  url TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  last_attempt_at TEXT,
+  last_success_at TEXT,
+  last_error TEXT,
+  unmatched_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS imported_scores(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+  round_number INTEGER NOT NULL,
+  slot_key TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('solo','team','team_player')),
+  placeholder_id INTEGER REFERENCES league_placeholders(id) ON DELETE SET NULL,
+  player_discord_id TEXT,
+  team_id INTEGER REFERENCES teams(id) ON DELETE CASCADE,
+  source_name TEXT NOT NULL,
+  to_par INTEGER,
+  locked INTEGER NOT NULL DEFAULT 0,
+  admin_override INTEGER NOT NULL DEFAULT 0,
+  suppressed INTEGER NOT NULL DEFAULT 0,
+  missing INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  UNIQUE(tournament_id, round_number, slot_key)
+);
+CREATE INDEX IF NOT EXISTS idx_imported_scores_tournament
+  ON imported_scores(tournament_id, round_number);
+CREATE TABLE IF NOT EXISTS placeholder_season_points(
+  season_id INTEGER NOT NULL REFERENCES seasons(id) ON DELETE CASCADE,
+  tournament_id INTEGER NOT NULL REFERENCES tournaments(id) ON DELETE CASCADE,
+  placeholder_id INTEGER NOT NULL
+    REFERENCES league_placeholders(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  points INTEGER NOT NULL,
+  transferred_to TEXT,
+  UNIQUE(season_id, tournament_id, placeholder_id)
+);
 """
 
 
@@ -1089,6 +1184,8 @@ async def init_db(db_path: str) -> None:
     # Players who were already in the app when GGA Teams placeholders
     # were seeded never passed through a handle-setting claim hook.
     # Repair them on every startup; the sweep is idempotent.
+    await ensure_team_placeholder_identities(db_path)
+    await auto_claim_league_placeholders(db_path)
     await claim_placeholders_for_existing_players(db_path)
     await sync_automatic_registrations(db_path)
     await repair_gga_teams_tee_time_capacities(db_path)
@@ -2110,6 +2207,7 @@ async def create_tournament(db_path, guild_id, name, format, holes, course,
             format=r.get("format"),
         )
     await sync_automatic_registrations(db_path, tournament_id=lastrowid)
+    await sync_placeholder_entries(db_path, tournament_id=lastrowid)
     return lastrowid
 
 
@@ -2363,6 +2461,8 @@ async def set_golfplus_handle(db_path, discord_id: str, handle: str | None) -> N
     )
     if rowcount:
         if (handle or "").strip():
+            await ensure_team_placeholder_identities(db_path)
+            await auto_claim_league_placeholders(db_path, discord_id=discord_id)
             await claim_placeholders(db_path, discord_id, handle)
         await sync_automatic_registrations(db_path, discord_id=discord_id)
 
@@ -4944,6 +5044,14 @@ async def has_completed_round_team_card(db_path, tournament_id, team_id,
         " AND round_number = ? AND status IN ('pending','verified') LIMIT 1",
         (tournament_id, team_id, round_number),
     )
+    if row is not None:
+        return True
+    row = await _fetchone(
+        db_path,
+        "SELECT 1 FROM imported_scores WHERE tournament_id = ?"
+        " AND team_id = ? AND round_number = ? AND kind = 'team'"
+        " AND to_par IS NOT NULL AND suppressed = 0 LIMIT 1",
+        (tournament_id, team_id, round_number))
     return row is not None
 
 
@@ -6924,7 +7032,13 @@ async def delete_season_points(db_path, season_id, tournament_id) -> int:
         " AND tournament_id = ?",
         (season_id, tournament_id),
     )
-    return rowcount
+    _, placeholder_count = await _execute(
+        db_path,
+        "DELETE FROM placeholder_season_points WHERE season_id = ?"
+        " AND tournament_id = ?",
+        (season_id, tournament_id),
+    )
+    return rowcount + placeholder_count
 
 
 async def get_season_tournaments(db_path, season_id) -> list[dict]:
@@ -6975,8 +7089,8 @@ async def record_season_points(db_path, season_id, tournament_id,
 
 
 async def get_season_standings(db_path, season_id) -> list[dict]:
-    """Aggregate points per player: total points + tournaments played."""
-    return await _fetchall(
+    """Aggregate official points for real players and placeholders."""
+    rows = await _fetchall(
         db_path,
         "SELECT sp.player_discord_id AS discord_id,"
         " COALESCE(p.display_name, sp.player_discord_id) AS display_name,"
@@ -6990,6 +7104,23 @@ async def get_season_standings(db_path, season_id) -> list[dict]:
         " ORDER BY total_points DESC, tournaments_played DESC, discord_id ASC",
         (season_id,),
     )
+    for r in rows:
+        r.update({"placeholder_id": None, "is_placeholder": False})
+    rows += await _fetchall(
+        db_path,
+        "SELECT NULL AS discord_id, p.display_name,"
+        " NULL AS golfplus_handle, SUM(sp.points) AS total_points,"
+        " COUNT(DISTINCT sp.tournament_id) AS tournaments_played,"
+        " p.id AS placeholder_id, 1 AS is_placeholder"
+        " FROM placeholder_season_points sp"
+        " JOIN league_placeholders p ON p.id = sp.placeholder_id"
+        " WHERE sp.season_id = ? AND sp.transferred_to IS NULL"
+        " GROUP BY p.id",
+        (season_id,),
+    )
+    return sorted(rows, key=lambda r: (-r["total_points"],
+                                       -r["tournaments_played"],
+                                       r["display_name"].lower()))
 
 
 # ------------------------------------------------------------------- wallet
@@ -7219,6 +7350,9 @@ async def upsert_scorecard(db_path, tournament_id, player_id, team_id, tee_time_
              json.dumps(new_times), 1 if awaiting_witness else 0,
              existing["id"]),
         )
+        if status in ("pending", "verified"):
+            await suppress_imported_score_for_card(
+                db_path, tournament_id, round_number, player_id, team_id)
         return existing["id"]
     new_times = [now if s is not None else None for s in scores]
     lastrowid, _ = await _execute(
@@ -7232,6 +7366,9 @@ async def upsert_scorecard(db_path, tournament_id, player_id, team_id, tee_time_
          tee_time_id, holes_json, total, status, now, submitted_by,
          witness_name, json.dumps(new_times), 1 if awaiting_witness else 0),
     )
+    if status in ("pending", "verified"):
+        await suppress_imported_score_for_card(
+            db_path, tournament_id, round_number, player_id, team_id)
     return lastrowid
 
 
@@ -7354,6 +7491,16 @@ async def has_completed_round_card(db_path, tournament_id, player_discord_id,
         " AND status IN ('pending', 'verified') LIMIT 1",
         (tournament_id, player_discord_id, round_number),
     )
+    if row is not None:
+        return True
+    row = await _fetchone(
+        db_path,
+        "SELECT 1 FROM imported_scores WHERE tournament_id = ?"
+        " AND round_number = ? AND to_par IS NOT NULL AND suppressed = 0"
+        " AND (player_discord_id = ? OR (kind = 'team' AND team_id IN"
+        " (SELECT team_id FROM team_members WHERE player_discord_id = ?)))"
+        " LIMIT 1",
+        (tournament_id, round_number, player_discord_id, player_discord_id))
     return row is not None
 
 
@@ -7377,7 +7524,15 @@ async def completed_round_numbers(db_path, tournament_id,
         " ORDER BY round_number",
         (tournament_id, player_discord_id, player_discord_id),
     )
-    return [r["round_number"] for r in rows]
+    done = {r["round_number"] for r in rows}
+    done.update(r["round_number"] for r in await _fetchall(
+        db_path,
+        "SELECT DISTINCT round_number FROM imported_scores"
+        " WHERE tournament_id = ? AND to_par IS NOT NULL AND suppressed = 0"
+        " AND (player_discord_id = ? OR (kind = 'team' AND team_id IN"
+        " (SELECT team_id FROM team_members WHERE player_discord_id = ?)))",
+        (tournament_id, player_discord_id, player_discord_id)))
+    return sorted(done)
 
 
 async def find_scorecard(db_path, tournament_id, *, player_discord_id=None,
@@ -9603,3 +9758,669 @@ async def get_matchplay_records(db_path, format: str) -> list[dict]:
             "ties": r["ties"],
         })
     return records
+
+
+# ------------------------------------------ league placeholders / Squabbit
+# Cayden, 2026-12-11: Squabbit names that are very close to exactly one
+# Golf+ username may take a placeholder automatically. Anything
+# ambiguous or merely similar stays a placeholder for an admin. The
+# thresholds below are deliberately conservative: punctuation/space
+# changes, a short numeric suffix (Bdog420 / Bdog420.2022), a short
+# clan prefix (TGC_Mkey44 / Mkey44), or one typo in a longer name can
+# auto-match; real names, reordered names, and Hulk31 / Hulk0331 do not.
+
+def normalize_placeholder_name(name) -> str:
+    return re.sub(r"[^a-z0-9]", "", (name or "").strip().lower())
+
+
+def _edit_distance(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(cur[-1] + 1, prev[j] + 1,
+                           prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def placeholder_name_match(source_name, golfplus_handle) -> dict:
+    """One Squabbit-name/Golf+-handle comparison.
+
+    Returns a method and confidence even for a mere suggestion; only
+    ``placeholder_auto_candidate`` decides whether it is safe to claim.
+    """
+    source = (source_name or "").strip()
+    handle = (golfplus_handle or "").strip()
+    a, b = normalize_placeholder_name(source), normalize_placeholder_name(handle)
+    if not a or not b:
+        return {"method": "none", "confidence": 0.0}
+    if source.lower() == handle.lower():
+        return {"method": "exact", "confidence": 1.0}
+    if a == b:
+        return {"method": "normalized_exact", "confidence": 0.99}
+    short, long = sorted((a, b), key=len)
+    if (len(short) >= 5 and long.startswith(short)
+            and long[len(short):].isdigit()
+            and len(long) - len(short) <= 4):
+        return {"method": "numeric_suffix",
+                "confidence": 0.96 if len(long) - len(short) <= 2 else 0.94}
+    if (len(short) >= 5 and long.endswith(short)
+            and len(long) - len(short) <= 3
+            and long[:len(long) - len(short)].isalpha()):
+        return {"method": "short_prefix", "confidence": 0.93}
+    distance = _edit_distance(a, b)
+    if distance == 1 and min(len(a), len(b)) >= 6:
+        return {"method": "one_typo", "confidence": 0.92}
+    if distance == 2 and min(len(a), len(b)) >= 11:
+        return {"method": "two_typos_long", "confidence": 0.90}
+    ratio = SequenceMatcher(None, a, b).ratio()
+    # A shared whole token is useful in the admin queue (Andrew Storey /
+    # Storey), but never enough to auto-claim.
+    a_tokens = {normalize_placeholder_name(x) for x in re.split(r"\W+", source)}
+    b_tokens = {normalize_placeholder_name(x) for x in re.split(r"\W+", handle)}
+    if (a_tokens & b_tokens) - {""}:
+        ratio = max(ratio, 0.68)
+    return {"method": "similar", "confidence": round(min(0.84, ratio), 3)}
+
+
+async def get_league_placeholder(db_path, placeholder_id) -> dict | None:
+    return await _fetchone(
+        db_path, "SELECT * FROM league_placeholders WHERE id = ?",
+        (placeholder_id,))
+
+
+async def placeholder_match_candidates(db_path, placeholder) -> list[dict]:
+    """Ranked app-player suggestions for one placeholder."""
+    if isinstance(placeholder, int):
+        placeholder = await get_league_placeholder(db_path, placeholder)
+    if not placeholder:
+        return []
+    rejected = {r["discord_id"] for r in await _fetchall(
+        db_path,
+        "SELECT discord_id FROM placeholder_match_rejections"
+        " WHERE placeholder_id = ?", (placeholder["id"],))}
+    claimed_elsewhere = {r["claimed_by"] for r in await _fetchall(
+        db_path,
+        "SELECT claimed_by FROM league_placeholders"
+        " WHERE guild_id = ? AND league = ? AND status = 'claimed'"
+        " AND id != ? AND claimed_by IS NOT NULL",
+        (placeholder["guild_id"], placeholder["league"], placeholder["id"]))}
+    players = await _fetchall(
+        db_path,
+        "SELECT p.*, EXISTS (SELECT 1 FROM gate_profiles gp"
+        " WHERE gp.guild_id = ? AND gp.discord_id = p.discord_id"
+        " AND TRIM(gp.golf_username) = TRIM(p.golfplus_handle)"
+        " COLLATE NOCASE) AS verified FROM players p"
+        " WHERE TRIM(COALESCE(p.golfplus_handle,'')) != ''",
+        (placeholder["guild_id"],))
+    out = []
+    for p in players:
+        if p["discord_id"] in rejected or p["discord_id"] in claimed_elsewhere:
+            continue
+        match = placeholder_name_match(
+            placeholder["display_name"], p["golfplus_handle"])
+        mapped = (placeholder.get("mapped_golfplus_handle") or "").strip()
+        if mapped and mapped.lower() == p["golfplus_handle"].strip().lower():
+            match = {"method": "admin_mapped_handle", "confidence": 1.0}
+        if match["confidence"] >= 0.50:
+            out.append({
+                "discord_id": p["discord_id"],
+                "display_name": p["display_name"],
+                "golfplus_handle": p["golfplus_handle"],
+                "verified": bool(p.get("verified")),
+                **match,
+            })
+    return sorted(out, key=lambda r: (-r["confidence"], not r["verified"],
+                                      r["golfplus_handle"].lower()))[:5]
+
+
+def placeholder_auto_candidate(candidates: list[dict]) -> dict | None:
+    """The sole high-confidence candidate, or None for admin review."""
+    if not candidates or candidates[0]["confidence"] < 0.90:
+        return None
+    top = candidates[0]
+    others = []
+    for c in candidates[1:]:
+        # A gate-verified exact identity beats unverified accounts that
+        # merely typed the same Golf+ handle.
+        if (top.get("verified") and not c.get("verified")
+                and normalize_placeholder_name(c["golfplus_handle"])
+                == normalize_placeholder_name(top["golfplus_handle"])):
+            continue
+        others.append(c)
+    if others and others[0]["confidence"] >= 0.85 \
+            and top["confidence"] - others[0]["confidence"] < 0.07:
+        return None
+    return top
+
+
+async def sync_placeholder_entries(db_path, placeholder_id=None,
+                                   tournament_id=None, today=None) -> int:
+    """Give solo placeholders their anchor and remaining league events.
+
+    No earlier-event backfill: a tournament must be the anchor itself,
+    or start on/after the anchor and still be current/future when the
+    entry is first created. Claimed identities keep internal entries so
+    an admin undo restores the same placeholder, but only active ones
+    are ever displayed as placeholders.
+    """
+    sql = ("SELECT * FROM league_placeholders WHERE status != 'inactive'"
+           " AND league IN ('protour','ggaccessible')")
+    params = []
+    if placeholder_id is not None:
+        sql += " AND id = ?"; params.append(placeholder_id)
+    identities = await _fetchall(db_path, sql, tuple(params))
+    added = 0
+    for ident in identities:
+        tournaments = await _fetchall(
+            db_path,
+            "SELECT * FROM tournaments WHERE guild_id = ? AND league = ?"
+            " AND format = 'stroke'"
+            + (" AND id = ?" if tournament_id is not None else ""),
+            (ident["guild_id"], ident["league"])
+            + ((tournament_id,) if tournament_id is not None else ()))
+        for t in tournaments:
+            anchor = t["id"] == ident.get("anchor_tournament_id")
+            eligible = ident.get("eligible_from")
+            if not anchor:
+                if tournament_is_historical(t, today=today):
+                    continue
+                if eligible and (t.get("start_date") or "") < eligible:
+                    continue
+            _, n = await _execute(
+                db_path,
+                "INSERT OR IGNORE INTO placeholder_entries"
+                " (placeholder_id, tournament_id) VALUES (?,?)",
+                (ident["id"], t["id"]))
+            added += n
+    return added
+
+
+async def add_placeholder_alias(db_path, placeholder, source_name) -> None:
+    norm = normalize_placeholder_name(source_name)
+    if norm:
+        await _execute(
+            db_path,
+            "INSERT OR IGNORE INTO placeholder_aliases"
+            " (guild_id, league, normalized_name, source_name, placeholder_id)"
+            " VALUES (?,?,?,?,?)",
+            (placeholder["guild_id"], placeholder["league"], norm,
+             source_name.strip(), placeholder["id"]))
+
+
+async def ensure_league_placeholder(db_path, guild_id, league, name,
+                                    anchor_tournament_id=None,
+                                    auto_match=True) -> dict:
+    league = validate_league(league)
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("placeholder name required")
+    norm = normalize_placeholder_name(name)
+    row = await _fetchone(
+        db_path,
+        "SELECT p.* FROM placeholder_aliases a"
+        " JOIN league_placeholders p ON p.id = a.placeholder_id"
+        " WHERE a.guild_id = ? AND a.league = ? AND a.normalized_name = ?",
+        (str(guild_id), league, norm))
+    if row is None:
+        row = await _fetchone(
+            db_path,
+            "SELECT * FROM league_placeholders WHERE guild_id = ?"
+            " AND league = ? AND normalized_name = ?",
+            (str(guild_id), league, norm))
+    if row is None:
+        anchor = (await get_tournament(db_path, anchor_tournament_id)
+                  if anchor_tournament_id else None)
+        now = utcnow_iso()
+        pid, _ = await _execute(
+            db_path,
+            "INSERT INTO league_placeholders"
+            " (guild_id, league, display_name, normalized_name,"
+            " anchor_tournament_id, eligible_from, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (str(guild_id), league, name, norm, anchor_tournament_id,
+             anchor.get("start_date") if anchor else None, now, now))
+        row = await get_league_placeholder(db_path, pid)
+    await add_placeholder_alias(db_path, row, name)
+    await sync_placeholder_entries(db_path, placeholder_id=row["id"])
+    if auto_match and row["status"] == "active":
+        await auto_claim_league_placeholder(db_path, row["id"])
+        row = await get_league_placeholder(db_path, row["id"])
+    return row
+
+
+async def ensure_team_placeholder_identities(db_path) -> int:
+    rows = await _fetchall(
+        db_path,
+        "SELECT DISTINCT tour.guild_id, tp.placeholder_name,"
+        " MIN(tour.id) AS anchor_id FROM team_placeholders tp"
+        " JOIN teams t ON t.id = tp.team_id"
+        " JOIN tournaments tour ON tour.id = t.tournament_id"
+        " WHERE tour.league = 'gga_teams'"
+        " GROUP BY tour.guild_id, tp.placeholder_name COLLATE NOCASE")
+    for r in rows:
+        await ensure_league_placeholder(
+            db_path, r["guild_id"], "gga_teams", r["placeholder_name"],
+            r["anchor_id"], auto_match=False)
+    return len(rows)
+
+
+async def _claim_team_slots_for_placeholder(db_path, placeholder,
+                                            discord_id) -> list[dict]:
+    rows = await _fetchall(
+        db_path,
+        "SELECT tp.id, tp.team_id, t.tournament_id, t.name AS team_name"
+        " FROM team_placeholders tp JOIN teams t ON t.id = tp.team_id"
+        " JOIN tournaments tour ON tour.id = t.tournament_id"
+        " WHERE tour.guild_id = ? AND tour.league = 'gga_teams'"
+        " AND tp.placeholder_name = ? COLLATE NOCASE"
+        " ORDER BY tp.team_id, tp.id",
+        (placeholder["guild_id"], placeholder["display_name"]))
+    if not rows:
+        return []
+    team_name = rows[0]["team_name"].strip().lower()
+    claimed = []
+    for r in rows:
+        if r["team_name"].strip().lower() != team_name:
+            continue
+        await _execute(db_path, "DELETE FROM team_placeholders WHERE id = ?",
+                       (r["id"],))
+        await add_team_member(db_path, r["team_id"], discord_id)
+        await register_player(db_path, r["tournament_id"], discord_id)
+        await _execute(
+            db_path,
+            "INSERT OR IGNORE INTO placeholder_team_claims"
+            " (placeholder_id, team_id) VALUES (?,?)",
+            (placeholder["id"], r["team_id"]))
+        claimed.append(r)
+    return claimed
+
+
+async def claim_league_placeholder(db_path, placeholder_id, discord_id,
+                                   method="admin", confidence=1.0) -> dict:
+    placeholder = await get_league_placeholder(db_path, placeholder_id)
+    if placeholder is None:
+        raise ValueError("placeholder_not_found")
+    if await get_player(db_path, discord_id) is None:
+        raise ValueError("player_not_found")
+    other = await _fetchone(
+        db_path,
+        "SELECT id FROM league_placeholders WHERE guild_id = ?"
+        " AND league = ? AND status = 'claimed' AND claimed_by = ?"
+        " AND id != ?",
+        (placeholder["guild_id"], placeholder["league"], discord_id,
+         placeholder_id))
+    if other:
+        raise ValueError("player_already_claimed_placeholder")
+    if placeholder["status"] == "claimed" \
+            and placeholder.get("claimed_by") != discord_id:
+        raise ValueError("placeholder_already_claimed")
+    await _execute(
+        db_path,
+        "UPDATE league_placeholders SET status = 'claimed', claimed_by = ?,"
+        " match_method = ?, match_confidence = ?, updated_at = ? WHERE id = ?",
+        (discord_id, method, confidence, utcnow_iso(), placeholder_id))
+    await _execute(
+        db_path,
+        "UPDATE imported_scores SET player_discord_id = ?"
+        " WHERE placeholder_id = ?", (discord_id, placeholder_id))
+    # Official points physically transfer (so cards/standings see the
+    # real player); transferred_to is the receipt an undo reverses.
+    for r in await _fetchall(
+            db_path,
+            "SELECT * FROM placeholder_season_points"
+            " WHERE placeholder_id = ? AND transferred_to IS NULL",
+            (placeholder_id,)):
+        _, n = await _execute(
+            db_path,
+            "INSERT OR IGNORE INTO season_points"
+            " (season_id, tournament_id, player_discord_id, position, points)"
+            " VALUES (?,?,?,?,?)",
+            (r["season_id"], r["tournament_id"], discord_id,
+             r["position"], r["points"]))
+        if n:
+            await _execute(
+                db_path,
+                "UPDATE placeholder_season_points SET transferred_to = ?"
+                " WHERE season_id = ? AND tournament_id = ?"
+                " AND placeholder_id = ?",
+                (discord_id, r["season_id"], r["tournament_id"],
+                 placeholder_id))
+    if placeholder["league"] == "gga_teams":
+        await _claim_team_slots_for_placeholder(
+            db_path, placeholder, discord_id)
+    await sync_automatic_registrations(db_path, discord_id=discord_id)
+    return await get_league_placeholder(db_path, placeholder_id)
+
+
+async def undo_league_placeholder_claim(db_path, placeholder_id) -> dict:
+    placeholder = await get_league_placeholder(db_path, placeholder_id)
+    if placeholder is None:
+        raise ValueError("placeholder_not_found")
+    discord_id = placeholder.get("claimed_by")
+    if discord_id:
+        for r in await _fetchall(
+                db_path,
+                "SELECT * FROM placeholder_season_points"
+                " WHERE placeholder_id = ? AND transferred_to = ?",
+                (placeholder_id, discord_id)):
+            await _execute(
+                db_path,
+                "DELETE FROM season_points WHERE season_id = ?"
+                " AND tournament_id = ? AND player_discord_id = ?"
+                " AND position = ? AND points = ?",
+                (r["season_id"], r["tournament_id"], discord_id,
+                 r["position"], r["points"]))
+        await _execute(
+            db_path,
+            "UPDATE placeholder_season_points SET transferred_to = NULL"
+            " WHERE placeholder_id = ?", (placeholder_id,))
+        for r in await _fetchall(
+                db_path,
+                "SELECT team_id FROM placeholder_team_claims"
+                " WHERE placeholder_id = ?", (placeholder_id,)):
+            if not await team_has_submitted_cards(db_path, r["team_id"]):
+                await remove_team_member(db_path, r["team_id"], discord_id)
+                await _execute(
+                    db_path,
+                    "INSERT OR IGNORE INTO team_placeholders"
+                    " (team_id, placeholder_name, created_at) VALUES (?,?,?)",
+                    (r["team_id"], placeholder["display_name"], utcnow_iso()))
+        await _execute(
+            db_path,
+            "DELETE FROM placeholder_team_claims WHERE placeholder_id = ?",
+            (placeholder_id,))
+    await _execute(
+        db_path,
+        "UPDATE imported_scores SET player_discord_id = NULL"
+        " WHERE placeholder_id = ?", (placeholder_id,))
+    await _execute(
+        db_path,
+        "UPDATE league_placeholders SET status = 'active', claimed_by = NULL,"
+        " match_method = NULL, match_confidence = NULL, updated_at = ?"
+        " WHERE id = ?", (utcnow_iso(), placeholder_id))
+    if discord_id:
+        await sync_automatic_registrations(db_path, discord_id=discord_id)
+    return await get_league_placeholder(db_path, placeholder_id)
+
+
+async def auto_claim_league_placeholder(db_path, placeholder_id) -> dict | None:
+    placeholder = await get_league_placeholder(db_path, placeholder_id)
+    if not placeholder or placeholder["status"] != "active":
+        return None
+    candidate = placeholder_auto_candidate(
+        await placeholder_match_candidates(db_path, placeholder))
+    if candidate is None:
+        return None
+    try:
+        return await claim_league_placeholder(
+            db_path, placeholder_id, candidate["discord_id"],
+            candidate["method"], candidate["confidence"])
+    except ValueError:
+        return None
+
+
+async def auto_claim_league_placeholders(db_path, discord_id=None) -> list[dict]:
+    claimed = []
+    for p in await _fetchall(
+            db_path,
+            "SELECT * FROM league_placeholders WHERE status = 'active'"
+            " ORDER BY id"):
+        candidate = placeholder_auto_candidate(
+            await placeholder_match_candidates(db_path, p))
+        if candidate is None:
+            continue
+        if discord_id is not None and candidate["discord_id"] != discord_id:
+            continue
+        row = await auto_claim_league_placeholder(db_path, p["id"])
+        if row:
+            claimed.append(row)
+    return claimed
+
+
+async def list_tournament_placeholders(db_path, tournament_id) -> list[dict]:
+    return await _fetchall(
+        db_path,
+        "SELECT p.* FROM placeholder_entries e"
+        " JOIN league_placeholders p ON p.id = e.placeholder_id"
+        " WHERE e.tournament_id = ? AND p.status = 'active'"
+        " ORDER BY p.display_name COLLATE NOCASE", (tournament_id,))
+
+
+async def list_league_placeholders(db_path, guild_id, league) -> list[dict]:
+    rows = await _fetchall(
+        db_path,
+        "SELECT p.*, (SELECT COUNT(*) FROM placeholder_entries e"
+        " WHERE e.placeholder_id = p.id) AS entry_count"
+        " FROM league_placeholders p WHERE guild_id = ? AND league = ?"
+        " AND status != 'inactive' ORDER BY status, display_name COLLATE NOCASE",
+        (str(guild_id), league))
+    for r in rows:
+        r["suggestions"] = (await placeholder_match_candidates(db_path, r)
+                            if r["status"] == "active" else [])
+        r["needs_review"] = r["status"] == "active"
+    return rows
+
+
+async def update_league_placeholder(db_path, placeholder_id, *,
+                                    display_name=None,
+                                    mapped_golfplus_handle=None,
+                                    inactive=None) -> dict:
+    p = await get_league_placeholder(db_path, placeholder_id)
+    if p is None:
+        raise ValueError("placeholder_not_found")
+    if display_name:
+        # The old Squabbit spelling remains an alias; corrections must
+        # not make the next poll invent a second person.
+        await add_placeholder_alias(db_path, p, p["display_name"])
+        await _execute(
+            db_path,
+            "UPDATE league_placeholders SET display_name = ?, updated_at = ?"
+            " WHERE id = ?", (display_name.strip(), utcnow_iso(), placeholder_id))
+        p = await get_league_placeholder(db_path, placeholder_id)
+        await add_placeholder_alias(db_path, p, display_name)
+    if mapped_golfplus_handle is not None:
+        await _execute(
+            db_path,
+            "UPDATE league_placeholders SET mapped_golfplus_handle = ?,"
+            " updated_at = ? WHERE id = ?",
+            (mapped_golfplus_handle.strip() or None, utcnow_iso(),
+             placeholder_id))
+    if inactive is not None:
+        await _execute(
+            db_path,
+            "UPDATE league_placeholders SET status = ?, updated_at = ?"
+            " WHERE id = ? AND status != 'claimed'",
+            ("inactive" if inactive else "active", utcnow_iso(), placeholder_id))
+    p = await get_league_placeholder(db_path, placeholder_id)
+    if p["status"] == "active" and mapped_golfplus_handle:
+        await auto_claim_league_placeholder(db_path, placeholder_id)
+        p = await get_league_placeholder(db_path, placeholder_id)
+    return p
+
+
+async def reject_placeholder_match(db_path, placeholder_id, discord_id,
+                                   rejected_by=None) -> None:
+    await _execute(
+        db_path,
+        "INSERT OR IGNORE INTO placeholder_match_rejections"
+        " (placeholder_id, discord_id, rejected_by, rejected_at)"
+        " VALUES (?,?,?,?)",
+        (placeholder_id, discord_id, rejected_by, utcnow_iso()))
+
+
+async def get_squabbit_source(db_path, tournament_id) -> dict | None:
+    row = await _fetchone(
+        db_path, "SELECT * FROM squabbit_sources WHERE tournament_id = ?",
+        (tournament_id,))
+    if row:
+        try:
+            row["unmatched"] = json.loads(row.get("unmatched_json") or "[]")
+        except ValueError:
+            row["unmatched"] = []
+    return row
+
+
+async def list_squabbit_sources(db_path, enabled_only=True) -> list[dict]:
+    rows = await _fetchall(
+        db_path,
+        "SELECT s.* FROM squabbit_sources s"
+        " JOIN tournaments t ON t.id = s.tournament_id"
+        + (" WHERE s.enabled = 1 AND t.status != 'completed'"
+           if enabled_only else "")
+        + " ORDER BY s.tournament_id")
+    for r in rows:
+        try:
+            r["unmatched"] = json.loads(r.get("unmatched_json") or "[]")
+        except ValueError:
+            r["unmatched"] = []
+    return rows
+
+
+async def set_squabbit_source(db_path, tournament_id, url, enabled=True):
+    await _execute(
+        db_path,
+        "INSERT INTO squabbit_sources (tournament_id, url, enabled, updated_at)"
+        " VALUES (?,?,?,?) ON CONFLICT(tournament_id) DO UPDATE SET"
+        " url = excluded.url, enabled = excluded.enabled,"
+        " updated_at = excluded.updated_at",
+        (tournament_id, url.strip(), 1 if enabled else 0, utcnow_iso()))
+    return await get_squabbit_source(db_path, tournament_id)
+
+
+async def remove_squabbit_source(db_path, tournament_id) -> bool:
+    _, n = await _execute(
+        db_path, "DELETE FROM squabbit_sources WHERE tournament_id = ?",
+        (tournament_id,))
+    return n > 0
+
+
+async def record_squabbit_attempt(db_path, tournament_id, *, error=None,
+                                  unmatched=None) -> None:
+    now = utcnow_iso()
+    if error:
+        await _execute(
+            db_path,
+            "UPDATE squabbit_sources SET last_attempt_at = ?, last_error = ?,"
+            " updated_at = ? WHERE tournament_id = ?",
+            (now, str(error)[:500], now, tournament_id))
+    else:
+        await _execute(
+            db_path,
+            "UPDATE squabbit_sources SET last_attempt_at = ?,"
+            " last_success_at = ?, last_error = NULL, unmatched_json = ?,"
+            " updated_at = ? WHERE tournament_id = ?",
+            (now, now, json.dumps(unmatched or []), now, tournament_id))
+
+
+async def list_imported_scores(db_path, tournament_id) -> list[dict]:
+    return await _fetchall(
+        db_path,
+        "SELECT * FROM imported_scores WHERE tournament_id = ?"
+        " ORDER BY round_number, kind, source_name COLLATE NOCASE",
+        (tournament_id,))
+
+
+async def upsert_imported_score(db_path, tournament_id, round_number,
+                                slot_key, kind, source_name, to_par, *,
+                                placeholder_id=None, player_discord_id=None,
+                                team_id=None) -> str:
+    """Store one Squabbit final score without defeating corrections.
+
+    A dash/disappearance never erases a known score. Locked admin rows
+    and slots an app card has taken over are never overwritten.
+    """
+    existing = await _fetchone(
+        db_path,
+        "SELECT * FROM imported_scores WHERE tournament_id = ?"
+        " AND round_number = ? AND slot_key = ?",
+        (tournament_id, round_number, slot_key))
+    if existing and (existing["locked"] or existing["suppressed"]):
+        return "kept"
+    if to_par is None:
+        if existing and existing["to_par"] is not None:
+            await _execute(
+                db_path, "UPDATE imported_scores SET missing = 1 WHERE id = ?",
+                (existing["id"],))
+            return "missing"
+        return "unposted"
+    if existing:
+        changed = existing["to_par"] != to_par or existing["missing"]
+        await _execute(
+            db_path,
+            "UPDATE imported_scores SET kind = ?, placeholder_id = ?,"
+            " player_discord_id = ?, team_id = ?, source_name = ?,"
+            " to_par = ?, missing = 0, updated_at = ? WHERE id = ?",
+            (kind, placeholder_id, player_discord_id, team_id, source_name,
+             to_par, utcnow_iso(), existing["id"]))
+        return "updated" if changed else "unchanged"
+    await _execute(
+        db_path,
+        "INSERT INTO imported_scores (tournament_id, round_number, slot_key,"
+        " kind, placeholder_id, player_discord_id, team_id, source_name,"
+        " to_par, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (tournament_id, round_number, slot_key, kind, placeholder_id,
+         player_discord_id, team_id, source_name, to_par, utcnow_iso()))
+    return "created"
+
+
+async def admin_update_imported_score(db_path, score_id, *, to_par=None,
+                                      locked=None, clear=False) -> dict | None:
+    row = await _fetchone(db_path, "SELECT * FROM imported_scores WHERE id = ?",
+                          (score_id,))
+    if row is None:
+        return None
+    value = None if clear else (row["to_par"] if to_par is None else to_par)
+    lock = True if clear else (bool(row["locked"]) if locked is None else locked)
+    await _execute(
+        db_path,
+        "UPDATE imported_scores SET to_par = ?, locked = ?,"
+        " admin_override = 1, missing = 0, updated_at = ? WHERE id = ?",
+        (value, 1 if lock else 0, utcnow_iso(), score_id))
+    return await _fetchone(db_path, "SELECT * FROM imported_scores WHERE id = ?",
+                           (score_id,))
+
+
+async def suppress_imported_score_for_card(db_path, tournament_id,
+                                           round_number, player_id,
+                                           team_id) -> None:
+    """An app-submitted card wins its slot permanently."""
+    if tournament_id is None:
+        return
+    if player_id is not None:
+        await _execute(
+            db_path,
+            "UPDATE imported_scores SET suppressed = 1"
+            " WHERE tournament_id = ? AND round_number = ?"
+            " AND player_discord_id = ? AND kind IN ('solo','team_player')",
+            (tournament_id, round_number, player_id))
+    elif team_id is not None:
+        await _execute(
+            db_path,
+            "UPDATE imported_scores SET suppressed = 1"
+            " WHERE tournament_id = ? AND round_number = ?"
+            " AND team_id = ? AND kind = 'team'",
+            (tournament_id, round_number, team_id))
+
+
+async def record_final_standings_points(db_path, season_id, tournament_id,
+                                        rows: list[dict]) -> int:
+    count = 0
+    for r in rows:
+        if r.get("player_discord_id"):
+            count += await record_season_points(
+                db_path, season_id, tournament_id,
+                [(r["player_discord_id"], r["position"], r["points"])])
+        elif r.get("placeholder_id"):
+            _, n = await _execute(
+                db_path,
+                "INSERT OR IGNORE INTO placeholder_season_points"
+                " (season_id, tournament_id, placeholder_id, position, points)"
+                " VALUES (?,?,?,?,?)",
+                (season_id, tournament_id, r["placeholder_id"],
+                 r["position"], r["points"]))
+            count += n
+    return count

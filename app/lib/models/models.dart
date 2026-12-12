@@ -886,6 +886,8 @@ class TournamentPlayer {
   final String golfplusHandle;
   final bool registered;
   final String? registeredAt;
+  final int? placeholderId;
+  final bool isPlaceholder;
 
   const TournamentPlayer({
     required this.discordId,
@@ -893,6 +895,8 @@ class TournamentPlayer {
     required this.golfplusHandle,
     required this.registered,
     this.registeredAt,
+    this.placeholderId,
+    this.isPlaceholder = false,
   });
 
   factory TournamentPlayer.fromJson(Map<String, dynamic> j) =>
@@ -902,6 +906,8 @@ class TournamentPlayer {
         golfplusHandle: (j['golfplus_handle'] ?? '').toString(),
         registered: j['registered'] == true,
         registeredAt: j['registered_at']?.toString(),
+        placeholderId: (j['placeholder_id'] as num?)?.toInt(),
+        isPlaceholder: j['is_placeholder'] == true,
       );
 }
 
@@ -967,6 +973,7 @@ class LeaderboardEntry {
   /// aggregate rows).
   String? get status => raw['status']?.toString();
   bool get isPending => status == 'pending';
+  bool get isPlaceholder => raw['is_placeholder'] == true;
 }
 
 /// Tournament leaderboard payload: ranked entries plus the DNF section
@@ -986,6 +993,8 @@ class SeasonStandingEntry {
   final String? golfplusHandle;
   final int totalPoints;
   final int tournamentsPlayed;
+  final int? placeholderId;
+  final bool isPlaceholder;
 
   const SeasonStandingEntry({
     required this.discordId,
@@ -993,6 +1002,8 @@ class SeasonStandingEntry {
     this.golfplusHandle,
     required this.totalPoints,
     required this.tournamentsPlayed,
+    this.placeholderId,
+    this.isPlaceholder = false,
   });
 
   factory SeasonStandingEntry.fromJson(Map<String, dynamic> json) {
@@ -1004,6 +1015,8 @@ class SeasonStandingEntry {
       totalPoints: (json['total_points'] as num?)?.toInt() ?? 0,
       tournamentsPlayed:
           (json['tournaments_played'] as num?)?.toInt() ?? 0,
+      placeholderId: (json['placeholder_id'] as num?)?.toInt(),
+      isPlaceholder: json['is_placeholder'] == true,
     );
   }
 }

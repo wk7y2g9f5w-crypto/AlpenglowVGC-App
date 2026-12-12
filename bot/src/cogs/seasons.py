@@ -68,6 +68,8 @@ def _standings_embed(s: dict, rows: list[dict], tournaments: list[dict]
                  "golfplus_handle": r["golfplus_handle"]},
                 r["discord_id"],
             )
+            if r.get("is_placeholder"):
+                name += " · Placeholder"
             events = r["tournaments_played"]
             lines.append(f"**{i}.** {name} — **{r['total_points']} pts**"
                          f" ({events} event{'s' if events != 1 else ''})")
@@ -214,16 +216,15 @@ class Seasons(commands.Cog):
             rows = await leaderboard_render.final_standings_points(
                 path, t["id"]
             )
-            n = await db.record_season_points(
+            n = await db.record_final_standings_points(
                 path, s["id"], t["id"],
-                [(r["player_discord_id"], r["position"], r["points"])
-                 for r in rows],
+                rows,
             )
             # Trading cards: the moved results can raise a rarity.
             try:
                 await db.refresh_card_rarities_for_players(
                     path, guild_id,
-                    [r["player_discord_id"] for r in rows])
+                    [r["player_discord_id"] for r in rows if r.get("player_discord_id")])
             except Exception:
                 pass
             retro = f" Its results were already final, so {n} player(s) were awarded points now."

@@ -136,14 +136,11 @@ def _partial_round_score(scores: list, pars: list[int] | None
 
 
 async def dnf_rows(db_path: str, t: dict) -> list[dict]:
-    """Players who missed a closed round (did not finish).
+    """Real players and active placeholders who missed a closed round.
 
-    A player is DNF when their lowest round without a submitted
-    (pending/verified) card has its end date passed. Covers registered
-    players and anyone holding a card — so a no-show for Round 1 shows up
-    here, as does someone who played Round 1 then missed Round 2. Rows
-    carry player_discord_id, name, and missed_round. A round with no end
-    date never closes, so it can never DNF anyone.
+    A submitted app card or an unsuppressed Squabbit final score counts
+    as finishing the round. Placeholder rows carry placeholder_id and
+    no Discord id.
     """
     rounds = await db.list_rounds(db_path, t["id"])
     if not rounds:
@@ -154,7 +151,6 @@ async def dnf_rows(db_path: str, t: dict) -> list[dict]:
         pid = c["player_discord_id"]
         rn = c.get("round_number") or 1
         if pid is None:
-            # Shared team card: credit every team member for the round.
             tid = c.get("team_id")
             if tid is None:
                 continue
@@ -166,27 +162,44 @@ async def dnf_rows(db_path: str, t: dict) -> list[dict]:
         card_holders.add(pid)
         if c["status"] in ("pending", "verified"):
             completed.add((pid, rn))
+    imported = [r for r in await db.list_imported_scores(db_path, t["id"])
+                if r["to_par"] is not None and not r["suppressed"]]
+    placeholder_done = set()
+    for r in imported:
+        if r.get("player_discord_id"):
+            completed.add((r["player_discord_id"], r["round_number"]))
+            card_holders.add(r["player_discord_id"])
+        if r.get("placeholder_id"):
+            placeholder_done.add((r["placeholder_id"], r["round_number"]))
+        if r["kind"] == "team" and r.get("team_id"):
+            for m in await db.get_team_members(db_path, r["team_id"]):
+                completed.add((m["discord_id"], r["round_number"]))
     pids = set(card_holders)
     for r in await db.get_roster(db_path, t["id"]):
         pids.add(r["discord_id"])
     rows = []
     for pid in sorted(pids):
-        missed = None
-        for r in rounds:
-            rn = r["round_number"]
-            if (pid, rn) in completed:
-                continue
-            if sl.round_has_ended(r.get("end_date")):
-                missed = rn
-                break
-        if missed is None:
-            continue
-        player = await db.get_player(db_path, pid)
-        rows.append({
-            "player_discord_id": pid,
-            "name": db.display_name_of(player, pid),
-            "missed_round": missed,
-        })
+        missed = next((r["round_number"] for r in rounds
+                       if (pid, r["round_number"]) not in completed
+                       and sl.round_has_ended(r.get("end_date"))), None)
+        if missed is not None:
+            player = await db.get_player(db_path, pid)
+            rows.append({"player_discord_id": pid, "placeholder_id": None,
+                         "is_placeholder": False,
+                         "name": db.display_name_of(player, pid),
+                         "missed_round": missed})
+    if t.get("format") == "stroke":
+        for p in await db.list_tournament_placeholders(db_path, t["id"]):
+            missed = next(
+                (r["round_number"] for r in rounds
+                 if (p["id"], r["round_number"]) not in placeholder_done
+                 and sl.round_has_ended(r.get("end_date"))), None)
+            if missed is not None:
+                rows.append({"player_discord_id": None,
+                             "placeholder_id": p["id"],
+                             "is_placeholder": True,
+                             "name": p["display_name"],
+                             "missed_round": missed})
     return rows
 
 
@@ -194,135 +207,116 @@ async def _stroke_ranked(db_path: str, t: dict,
                          include_in_progress: bool = False,
                          include_pending: bool = True,
                          ) -> tuple[list[dict], list[dict]]:
-    """Multi-round stroke leaderboard: (ranked, pending).
+    """Stroke leaderboard merging app cards and Squabbit final scores.
 
-    Ranked rows carry player_discord_id, name, total (verified aggregate),
-    to_par (vs par x rounds_played), rounds_played, pending_rounds, and a
-    per-round "rounds" breakdown. Players rank by cumulative to-par (total
-    when pars are unknown). Players with no verified round appear in
-    pending with their latest pending card (historic shape).
-
-    With include_in_progress=True, in-progress (live hole-by-hole) cards
-    join the board with partial totals, to-par against the pars of holes
-    actually played, and a per-round "thru" count; rows carry on_course=True
-    while any counted round is live. With the flag off, behavior is
-    exactly as before: live cards stay out of the standings.
-
-    Pending (submitted, awaiting verification) cards keep their leaderboard
-    place by default (include_pending=True). Season-points/final standings
-    pass include_pending=False so unverified cards don't earn points.
+    Priority per round is a submitted app card, then Squabbit, then a
+    live app card. Pending app cards count only when include_pending;
+    they still block Squabbit because the app card owns the slot.
     """
     rounds = await db.list_rounds(db_path, t["id"])
     cards = await db.get_scorecards(db_path, t["id"])
     pars_by_round = _pars_by_round(t, rounds)
     par_sum = {rn: (sum(p) if p else None)
                for rn, p in pars_by_round.items()}
-
     latest: dict[tuple[str, int], dict] = {}
     for c in sorted(cards, key=lambda c: c["submitted_at"]):
-        if c["player_discord_id"] is None:
+        if c["player_discord_id"] is not None:
+            latest[(c["player_discord_id"], c.get("round_number") or 1)] = c
+    participants: dict[tuple, dict] = {}
+    for (pid, rn), c in latest.items():
+        participants.setdefault(("player", pid),
+                                {"cards": {}, "imported": {}})["cards"][rn] = c
+    placeholders = {p["id"]: p for p in
+                    await db.list_tournament_placeholders(db_path, t["id"])}
+    for r in await db.list_imported_scores(db_path, t["id"]):
+        if r["kind"] != "solo" or r["to_par"] is None or r["suppressed"]:
             continue
-        latest[(c["player_discord_id"], c.get("round_number") or 1)] = c
+        if r.get("player_discord_id"):
+            key = ("player", r["player_discord_id"])
+        elif r.get("placeholder_id") in placeholders:
+            key = ("placeholder", r["placeholder_id"])
+        else:
+            continue
+        participants.setdefault(key, {"cards": {}, "imported": {}})[
+            "imported"][r["round_number"]] = r
 
-    by_player: dict[str, dict[int, dict]] = {}
-    for (pid, rnd), c in latest.items():
-        by_player.setdefault(pid, {})[rnd] = c
-
+    dnf = await dnf_rows(db_path, t)
+    dnf_players = {d["player_discord_id"] for d in dnf
+                   if d.get("player_discord_id")}
+    dnf_placeholders = {d["placeholder_id"] for d in dnf
+                        if d.get("placeholder_id")}
     ranked, pending = [], []
-    # DNF players leave the ranked board entirely — they appear in the
-    # DNF section instead (and earn no season points).
-    dnf_ids = {d["player_discord_id"] for d in await dnf_rows(db_path, t)}
-    for pid, by_round in by_player.items():
-        if pid in dnf_ids:
+    for (kind, ident), data in participants.items():
+        if (kind == "player" and ident in dnf_players) or \
+                (kind == "placeholder" and ident in dnf_placeholders):
             continue
-        player = await db.get_player(db_path, pid)
-        name = db.display_name_of(player, pid)
-        verified = {r: c for r, c in by_round.items()
-                    if c["status"] == "verified"}
-        live: dict[int, dict] = {}
-        if include_in_progress:
-            live = {r: c for r, c in by_round.items()
-                    if (c["status"] == "in_progress" and r not in verified
-                        and _holes_played(c) > 0)}
-        # Pending (submitted, awaiting verification) cards keep their
-        # leaderboard place — they count like verified for ranking so
-        # verification itself never causes a false "shake-up".
-        # (Disabled for season-points via include_pending=False.)
-        awaiting: dict[int, dict] = {}
-        if include_pending:
-            awaiting = {r: c for r, c in by_round.items()
-                        if (c["status"] == "pending" and r not in verified
-                            and r not in live)}
-        counted = {**verified, **live, **awaiting}
-        if not counted:
-            pending.append(max(by_round.values(),
-                               key=lambda c: c["submitted_at"]))
-            continue
-        total = 0
-        pars_entered = 0
-        on_course = bool(live)
-        detail, pend_rounds = [], 0
+        if kind == "player":
+            player = await db.get_player(db_path, ident)
+            name = db.display_name_of(player, ident)
+        else:
+            name = placeholders[ident]["display_name"]
+        detail, total, pars_entered, counted = [], 0, 0, 0
+        pars_complete, on_course, pend_rounds = True, False, 0
         for r in rounds:
             rn = r["round_number"]
-            c = by_round.get(rn)
+            c = data["cards"].get(rn)
+            imp = data["imported"].get(rn)
+            entry = None
             if c is not None and c["status"] == "verified":
-                detail.append({
-                    "round_number": rn, "total": c["total"],
-                    "to_par": (c["total"] - par_sum[rn]
-                               if par_sum.get(rn) is not None else None),
-                    "status": "verified",
-                    "thru": t["holes"],
-                })
-            elif rn in awaiting:
-                ac = awaiting[rn]
-                detail.append({
-                    "round_number": rn, "total": ac["total"],
-                    "to_par": (ac["total"] - par_sum[rn]
-                               if par_sum.get(rn) is not None else None),
-                    "status": "pending",
-                    "thru": t["holes"],
-                })
-            elif rn in live:
-                scores = json.loads(c["holes_json"])
+                entry = {"round_number": rn, "total": c["total"],
+                         "to_par": (c["total"] - par_sum[rn]
+                                    if par_sum.get(rn) is not None else None),
+                         "status": "verified", "thru": t["holes"],
+                         "source": "Alpenglow"}
+            elif c is not None and c["status"] == "pending":
+                pend_rounds += 1
+                if include_pending:
+                    entry = {"round_number": rn, "total": c["total"],
+                             "to_par": (c["total"] - par_sum[rn]
+                                        if par_sum.get(rn) is not None else None),
+                             "status": "pending", "thru": t["holes"],
+                             "source": "Alpenglow"}
+            elif imp is not None:
+                par = par_sum.get(rn)
+                entry = {"round_number": rn,
+                         "total": (par or 0) + imp["to_par"],
+                         "to_par": imp["to_par"], "status": "squabbit",
+                         "thru": t["holes"], "source": "Squabbit",
+                         "imported_score_id": imp["id"]}
+            elif c is not None and c["status"] == "in_progress" \
+                    and include_in_progress and _holes_played(c) > 0:
                 subtotal, sub_to_par, thru = _partial_round_score(
-                    scores, pars_by_round.get(rn))
-                total += subtotal
-                if sub_to_par is not None:
-                    pars_entered += subtotal - sub_to_par
-                detail.append({
-                    "round_number": rn, "total": subtotal,
-                    "to_par": sub_to_par, "status": "in_progress",
-                    "thru": thru,
-                })
+                    json.loads(c["holes_json"]), pars_by_round.get(rn))
+                entry = {"round_number": rn, "total": subtotal,
+                         "to_par": sub_to_par, "status": "in_progress",
+                         "thru": thru, "source": "Alpenglow"}
+                on_course = True
+            if entry is None:
+                detail.append({"round_number": rn, "total": None,
+                               "to_par": None,
+                               "status": c["status"] if c else "not_started",
+                               "thru": 0})
+                continue
+            detail.append(entry)
+            total += entry["total"]; counted += 1
+            if entry["to_par"] is None:
+                pars_complete = False
             else:
-                if c is not None:
-                    pend_rounds += 1
-                detail.append({
-                    "round_number": rn, "total": None, "to_par": None,
-                    "status": c["status"] if c else "not_started",
-                    "thru": 0,
-                })
-        for rn, c in verified.items():
-            total += c["total"]
-            if par_sum.get(rn) is not None:
-                pars_entered += par_sum[rn]
-        for rn, c in awaiting.items():
-            total += c["total"]
-            if par_sum.get(rn) is not None:
-                pars_entered += par_sum[rn]
-        # Cumulative to-par needs pars for every counted round; a round
-        # whose course has no known pars leaves the aggregate unknown.
-        pars_complete = all(par_sum.get(rn) is not None for rn in counted)
-        to_par = (total - pars_entered) if pars_complete else None
-        sort_key = to_par if to_par is not None else total
+                pars_entered += entry["total"] - entry["to_par"]
+        if not counted:
+            if data["cards"]:
+                pending.append(max(data["cards"].values(),
+                                   key=lambda c: c["submitted_at"]))
+            continue
+        to_par = total - pars_entered if pars_complete else None
         ranked.append({
-            "player_discord_id": pid, "name": name,
-            "total": total, "to_par": to_par,
-            "rounds_played": len(counted),
-            "pending_rounds": pend_rounds,
-            "on_course": on_course,
-            "rounds": detail,
-            "_sort": (sort_key, total, name),
+            "player_discord_id": ident if kind == "player" else None,
+            "placeholder_id": ident if kind == "placeholder" else None,
+            "is_placeholder": kind == "placeholder",
+            "name": name, "total": total, "to_par": to_par,
+            "rounds_played": counted, "pending_rounds": pend_rounds,
+            "on_course": on_course, "rounds": detail,
+            "_sort": (to_par if to_par is not None else total, total, name),
         })
     ranked.sort(key=lambda r: r.pop("_sort"))
     pending.sort(key=lambda c: c["total"])
@@ -365,7 +359,8 @@ async def _render_stroke(embed: discord.Embed, t: dict,
                            if d["status"] == "in_progress"]
             if live_rounds:
                 thru = f" (thru {live_rounds[0]['thru']})"
-        lines.append(f"**{i}.** {r['name']} — **{r['total']}**"
+        placeholder = " · Placeholder" if r.get("is_placeholder") else ""
+        lines.append(f"**{i}.** {r['name']}{placeholder} — **{r['total']}**"
                      f"{suffix}{thru}"
                      f"{prog}{mark}")
         if multi:
@@ -377,6 +372,8 @@ async def _render_stroke(embed: discord.Embed, t: dict,
                 elif d["status"] == "in_progress":
                     bits.append(f"R{d['round_number']} {d['total']} "
                                 f"(thru {d['thru']}) ⛳")
+                elif d["status"] == "squabbit":
+                    bits.append(f"R{d['round_number']} {d['total']} (Squabbit)")
                 elif d["status"] == "pending":
                     bits.append(f"R{d['round_number']} ⏳")
             if bits:
@@ -453,11 +450,13 @@ def _strokeplay_round_sum(pairs, rpars, include_in_progress: bool
     counted = 0
     member_rows: list[dict] = []
     for m, card in pairs:
-        row = {"discord_id": m["discord_id"],
+        row = {"discord_id": m.get("discord_id"),
+               "placeholder_id": m.get("placeholder_id"),
+               "is_placeholder": bool(m.get("placeholder_id")),
                "display_name": m["display_name"],
                "total": None, "to_par": None, "thru": 0,
                "status": "not_started"}
-        if card is not None:
+        if card is not None and card["status"] in ("verified", "pending"):
             if card["status"] == "verified":
                 try:
                     scores = json.loads(card["holes_json"])
@@ -474,7 +473,18 @@ def _strokeplay_round_sum(pairs, rpars, include_in_progress: bool
                     counted += 1
                     row.update({"total": mt, "to_par": mt_par,
                                 "thru": mthru, "status": "verified"})
-            elif card["status"] == "in_progress":
+            else:  # pending app card owns the slot, Squabbit cannot replace it
+                row["status"] = "pending"
+        elif m.get("_imported") is not None:
+            imp = m["_imported"]
+            mt = (sum(rpars) if rpars else 0) + imp["to_par"]
+            total += mt; pars_entered += mt - imp["to_par"]
+            thru = max(thru, len(rpars or [])); counted += 1
+            row.update({"total": mt, "to_par": imp["to_par"],
+                        "thru": len(rpars or []), "status": "squabbit",
+                        "source": "Squabbit", "imported_score_id": imp["id"]})
+        elif card is not None:
+            if card["status"] == "in_progress":
                 try:
                     scores = json.loads(card["holes_json"])
                 except (ValueError, TypeError):
@@ -496,8 +506,6 @@ def _strokeplay_round_sum(pairs, rpars, include_in_progress: bool
                         row["status"] = "in_progress"
                 else:
                     row["status"] = "in_progress"
-            else:  # pending (submitted, awaiting verification)
-                row["status"] = "pending"
         member_rows.append(row)
     partial = counted < len(pairs)
     to_par = (total - pars_entered) if pars_complete else None
@@ -525,10 +533,22 @@ async def _team_rows(db_path: str, t: dict,
     teams = await db.get_teams(db_path, t["id"])
     rounds = await db.list_rounds(db_path, t["id"])
     pars_by_round = _pars_by_round(t, rounds)
+    await db.ensure_team_placeholder_identities(db_path)
+    imported = [r for r in await db.list_imported_scores(db_path, t["id"])
+                if r["to_par"] is not None and not r["suppressed"]]
     rows: list[dict] = []
     scoreless: list[str] = []
     for team in teams:
         members = await db.get_team_members(db_path, team["id"])
+        placeholder_slots = []
+        for ph in await db.get_team_placeholders(db_path, team["id"]):
+            ident = await db.ensure_league_placeholder(
+                db_path, t["guild_id"], t["league"], ph["placeholder_name"],
+                t["id"], auto_match=False)
+            placeholder_slots.append({
+                "discord_id": None, "placeholder_id": ident["id"],
+                "display_name": ph["placeholder_name"]})
+        slots = members + placeholder_slots
         round_totals: dict[int, int] = {}
         has_pending = False
         on_course = False
@@ -541,9 +561,21 @@ async def _team_rows(db_path: str, t: dict,
             rfmt = db.effective_round_format(t, r)
             rpars = pars_by_round.get(rn)
             if rfmt == "strokeplay":
-                pairs = [(m, await db.get_latest_player_card(
-                    db_path, t["id"], m["discord_id"], rn))
-                    for m in members]
+                pairs = []
+                for m in slots:
+                    imp = next((x for x in imported
+                                if x["kind"] == "team_player"
+                                and x["team_id"] == team["id"]
+                                and x["round_number"] == rn
+                                and ((m.get("discord_id")
+                                      and x.get("player_discord_id") == m["discord_id"])
+                                     or (m.get("placeholder_id")
+                                         and x.get("placeholder_id") == m["placeholder_id"]))),
+                               None)
+                    card = (await db.get_latest_player_card(
+                        db_path, t["id"], m["discord_id"], rn)
+                        if m.get("discord_id") else None)
+                    pairs.append(({**m, "_imported": imp}, card))
                 try:
                     rt, rt_par, thru, member_rows, partial = (
                         _strokeplay_round_sum(pairs, rpars,
@@ -563,6 +595,7 @@ async def _team_rows(db_path: str, t: dict,
                         "status": "pending" if any_pending
                         else "not_started",
                         "format": rfmt, "member_scores": member_rows,
+                        "posted": 0, "roster_size": len(member_rows),
                     })
                     continue
                 if partial:
@@ -582,7 +615,10 @@ async def _team_rows(db_path: str, t: dict,
                     "thru": thru,
                     "status": "in_progress" if live_here else "verified",
                     "format": rfmt, "member_scores": member_rows,
-                    "partial": partial,
+                    "partial": partial, "posted": counted,
+                    "roster_size": len(member_rows),
+                    "source": ("Squabbit" if any(
+                        x["status"] == "squabbit" for x in member_rows) else None),
                 })
                 continue
             round_pending = False
@@ -595,6 +631,22 @@ async def _team_rows(db_path: str, t: dict,
             else:
                 cards = [await db.get_latest_player_card(
                     db_path, t["id"], m["discord_id"], rn) for m in members]
+            imp = next((x for x in imported if x["kind"] == "team"
+                        and x["team_id"] == team["id"]
+                        and x["round_number"] == rn), None) \
+                if rfmt == "scramble" else None
+            submitted = any(c and c["status"] in ("pending", "verified")
+                            for c in cards)
+            if imp is not None and not submitted:
+                rt = (sum(rpars) if rpars else 0) + imp["to_par"]
+                round_totals[rn] = rt
+                pars_entered += rt - imp["to_par"]
+                detail.append({
+                    "round_number": rn, "total": rt, "to_par": imp["to_par"],
+                    "thru": len(rpars or []), "status": "squabbit",
+                    "format": rfmt, "source": "Squabbit",
+                    "imported_score_id": imp["id"]})
+                continue
             verified_scores: list[list[int]] = []
             live_scores: list[list[int | None]] = []
             for card in cards:
@@ -661,7 +713,7 @@ async def _team_rows(db_path: str, t: dict,
         sort_key = to_par if to_par is not None else total
         rows.append({"team_id": team["id"], "name": team["name"],
                      "total": total, "to_par": to_par,
-                     "members": len(members), "pending": has_pending,
+                     "members": len(slots), "pending": has_pending,
                      "on_course": on_course,
                      "rounds_played": len(round_totals),
                      "rounds": detail, "_sort": (sort_key, total,
@@ -719,9 +771,12 @@ async def _render_teams(embed: discord.Embed, t: dict,
                         suffix = f" ({tp})" if tp else ""
                     elif d.get("total") is not None:
                         suffix = _total_suffix(d["total"], pars)
-                    if d["status"] == "verified":
+                    if d["status"] in ("verified", "squabbit"):
+                        posted = (f" {d['posted']}/{d['roster_size']}"
+                                  if d.get("roster_size") else "")
+                        source = " Squabbit" if d.get("source") == "Squabbit" else ""
                         bits.append(f"R{d['round_number']} {d['total']}"
-                                    f"{suffix}")
+                                    f"{suffix}{posted}{source}")
                     elif d["status"] == "in_progress":
                         bits.append(f"R{d['round_number']} {d['total']} "
                                     f"(thru {d['thru']}) ⛳")
@@ -803,7 +858,8 @@ async def get_leader(db_path: str, tournament_id: int) -> dict | None:
             return None
         c = ranked[0]
         return {
-            "key": c["player_discord_id"],
+            "key": (c["player_discord_id"]
+                        or f"placeholder:{c['placeholder_id']}"),
             "name": c["name"],
             "scoreline": f"{c['total']}"
                          f"{_agg_suffix(c['total'], pars, c['rounds_played'])}",
@@ -847,12 +903,10 @@ async def get_leader(db_path: str, tournament_id: int) -> dict | None:
 async def final_standings_points(db_path: str, tournament_id: int) -> list[dict]:
     """Per-player season-points rows for a tournament.
 
-    Returns [{"player_discord_id", "position", "points"}]. Ties share the
-    position's points (competition ranking — no averaging). Team formats:
-    each team member earns half the team's position points (integer
-    division); a player on multiple teams banks only their best (highest)
-    position. Typed (non-registered) partners earn nothing — their half is
-    forfeited.
+    Returns real-player and/or placeholder identity rows. Only complete
+    finishes earn official points. Ties share the position's points.
+    Team formats keep the existing half-points rule for every real or
+    placeholder roster slot; a typed partner_name still earns nothing.
     """
     t = await db.get_tournament(db_path, tournament_id)
     if t is None:
@@ -874,15 +928,25 @@ async def final_standings_points(db_path: str, tournament_id: int) -> list[dict]
                 prev = key
             pts = sl.points_for_position(pos)
             for pid in pids:
-                rows.append({"player_discord_id": pid,
-                             "position": pos, "points": pts})
+                identity = pid if isinstance(pid, dict) else {
+                    "player_discord_id": pid, "placeholder_id": None}
+                rows.append({**identity, "position": pos, "points": pts})
 
     if fmt == "stroke":
         ranked, _ = await _stroke_ranked(db_path, t, include_pending=False)
-        award([(_rank_key(c), [c["player_discord_id"]]) for c in ranked])
+        num_rounds = len(await db.list_rounds(db_path, t["id"]))
+        ranked = [c for c in ranked if c["rounds_played"] == num_rounds]
+        award([(_rank_key(c), [{"player_discord_id": c["player_discord_id"],
+                                "placeholder_id": c.get("placeholder_id")}])
+               for c in ranked])
     elif fmt in ("best_ball", "alt_shot", "scramble", "mixed"):
         team_rows, _ = await _team_rows(db_path, t)
-        best: dict[str, tuple[int, int]] = {}
+        num_rounds = len(await db.list_rounds(db_path, t["id"]))
+        team_rows = [r for r in team_rows
+                     if r["rounds_played"] == num_rounds
+                     and all(d.get("total") is not None and not d.get("partial")
+                             for d in r["rounds"])]
+        best: dict[tuple, tuple[int, int]] = {}
         prev = None
         pos = 0
         for i, r in enumerate(team_rows):
@@ -891,14 +955,21 @@ async def final_standings_points(db_path: str, tournament_id: int) -> list[dict]
                 pos = i + 1
                 prev = key
             pts = sl.points_for_position(pos) // 2
-            members = await db.get_team_members(db_path, r["team_id"])
-            for m in members:
-                pid = m["discord_id"]
-                if pid not in best or pos < best[pid][0]:
-                    best[pid] = (pos, pts)
-        for pid, (pos, pts) in best.items():
-            rows.append({"player_discord_id": pid, "position": pos,
-                         "points": pts})
+            identities = [("player", m["discord_id"]) for m in
+                          await db.get_team_members(db_path, r["team_id"])]
+            for ph in await db.get_team_placeholders(db_path, r["team_id"]):
+                ident = await db.ensure_league_placeholder(
+                    db_path, t["guild_id"], t["league"],
+                    ph["placeholder_name"], t["id"], auto_match=False)
+                identities.append(("placeholder", ident["id"]))
+            for identity in identities:
+                if identity not in best or pos < best[identity][0]:
+                    best[identity] = (pos, pts)
+        for (kind, ident), (pos, pts) in best.items():
+            rows.append({
+                "player_discord_id": ident if kind == "player" else None,
+                "placeholder_id": ident if kind == "placeholder" else None,
+                "position": pos, "points": pts})
     elif fmt == "match":
         matches = await db.list_matches(db_path, t["id"], status="confirmed")
         ranked_records = sl.rank_match_records(sl.match_records(matches))

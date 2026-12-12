@@ -1043,17 +1043,16 @@ class Tournaments(commands.Cog):
             )
             awarded = 0
             for s in seasons:
-                awarded += await db.record_season_points(
+                awarded += await db.record_final_standings_points(
                     self.bot.db_path, s["id"], t["id"],
-                    [(r["player_discord_id"], r["position"], r["points"])
-                     for r in points_rows],
+                    points_rows,
                 )
             # Trading cards: a win here can raise a card's rarity.
             # Guarded — a card failure must never break the completion.
             try:
                 await db.refresh_card_rarities_for_players(
                     self.bot.db_path, t.get("guild_id"),
-                    [r["player_discord_id"] for r in points_rows])
+                    [r["player_discord_id"] for r in points_rows if r.get("player_discord_id")])
             except Exception:
                 pass
             if seasons:

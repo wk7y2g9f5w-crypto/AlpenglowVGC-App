@@ -129,11 +129,14 @@ class _SeasonStandingsViewState extends State<SeasonStandingsView> {
                 style: const TextStyle(fontWeight: FontWeight.w600),
               ),
               subtitle: Text(
-                  '${e.tournamentsPlayed} ${e.tournamentsPlayed == 1 ? 'tournament' : 'tournaments'}'),
+                  '${e.tournamentsPlayed} ${e.tournamentsPlayed == 1 ? 'tournament' : 'tournaments'}'
+                  '${e.isPlaceholder ? ' · Placeholder' : ''}'),
               trailing: Text('${e.totalPoints} pts',
                   style: const TextStyle(
                       fontWeight: FontWeight.bold, fontSize: 16)),
-              onTap: () => Navigator.of(context).push(
+              onTap: e.isPlaceholder
+                  ? null
+                  : () => Navigator.of(context).push(
                 MaterialPageRoute(
                   builder: (_) => PlayerStatsScreen(
                     api: widget.api,
