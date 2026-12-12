@@ -68,12 +68,21 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
     final isTeamFormat = const {'best_ball', 'alt_shot', 'scramble'}
             .contains(t.format) ||
         t.league == 'gga_teams';
-    final tabs = <Widget>[
-      const Tab(text: 'Tee Times'),
-      const Tab(text: 'Leaderboard'),
-      const Tab(text: 'Players'),
-      if (isTeamFormat) const Tab(text: 'Teams'),
+    // No Players tab in ProTour or GGAccessible — the leaderboard is
+    // exactly that (Cayden, 2026-12-12). GGA Teams keeps it alongside
+    // its Teams roster tab.
+    final showPlayers =
+        !const {'protour', 'ggaccessible'}.contains(t.league);
+    final tabLabels = <String>[
+      'Tee Times',
+      'Leaderboard',
+      if (showPlayers) 'Players',
+      if (isTeamFormat) 'Teams',
     ];
+    final tabs = tabLabels.map((label) => Tab(text: label)).toList();
+    // Derived, not a magic number, so adding/removing a tab above
+    // can't silently point the header collapse at the wrong tab.
+    final leaderboardIndex = tabLabels.indexOf('Leaderboard');
     return DefaultTabController(
       length: tabs.length,
       child: Scaffold(
@@ -84,7 +93,7 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
         ),
         // The course header above the tabs left the leaderboard only
         // about half a phone screen. It collapses away while the
-        // Leaderboard tab (index 1) is selected, so that tab fills
+        // Leaderboard tab is selected, so that tab fills
         // everything under the app bar — well over 3/4 of the screen
         // (Cayden, 2026-12-11). The other tabs keep the full header.
         body: Builder(
@@ -98,7 +107,7 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                     duration: const Duration(milliseconds: 220),
                     curve: Curves.easeInOut,
                     alignment: Alignment.topCenter,
-                    child: controller.index == 1
+                    child: controller.index == leaderboardIndex
                         ? const SizedBox(width: double.infinity, height: 0)
                         // A tall multi-round header scrolls within half
                         // the screen instead of overflowing short ones.
@@ -124,11 +133,12 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                     settings: widget.settings,
                     tournament: t,
                   ),
-                  _PlayersTab(
-                    auth: widget.auth,
-                    settings: widget.settings,
-                    tournament: t,
-                  ),
+                  if (showPlayers)
+                    _PlayersTab(
+                      auth: widget.auth,
+                      settings: widget.settings,
+                      tournament: t,
+                    ),
                   if (isTeamFormat)
                     _TeamsTab(
                       auth: widget.auth,
