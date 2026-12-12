@@ -89,7 +89,10 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
     }
     // The solo card, for the witness co-submit status block.
     Scorecard? soloCard;
-    if (tt.witnessRule && tt.isSolo && tt.isStarted) {
+    if (tt.witnessRule &&
+        tt.isSolo &&
+        !widget.tournament.teeTimeTeammatesCover(tt) &&
+        tt.isStarted) {
       try {
         final first = tt.players.first;
         if (_isSharedFormat) {
@@ -729,6 +732,10 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
               .any((w) => w.discordId == widget.myDiscordId);
           final ggaScramble =
               widget.tournament.isGgaScrambleRound(tt.roundNumber);
+          final teammatesCover =
+              widget.tournament.teeTimeTeammatesCover(tt);
+          final witnessNeeded =
+              widget.tournament.teeTimeWitnessNeeded(tt);
           final pending = data.requests
               .where((r) => r.status.toLowerCase() == 'pending')
               .toList();
@@ -809,7 +816,11 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
                     style:
                         TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
                 const SizedBox(height: 8),
-                if (tt.witnesses.isEmpty && tt.isSolo)
+                if (tt.witnesses.isEmpty && teammatesCover)
+                  const Text(
+                      'Not required — the 3 teammates cover each other.',
+                      style: TextStyle(color: Colors.grey)),
+                if (tt.witnesses.isEmpty && tt.isSolo && !teammatesCover)
                   Text(
                       tt.isStarted
                           ? 'No witness joined this tee time.'
@@ -876,7 +887,10 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
                         icon: const Icon(Icons.visibility_off),
                         label: const Text('Leave as Witness'),
                       ),
-                    if (data.isCrew && tt.isSolo && !tt.hasViewerWitness)
+                    if (data.isCrew &&
+                        tt.isSolo &&
+                        !teammatesCover &&
+                        !tt.hasViewerWitness)
                       OutlinedButton.icon(
                         onPressed: () => _act(
                             () => _api.adminAddWitness(
@@ -995,7 +1009,7 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
                     ),
                   if (!tt.isStarted && isCreator) ...[
                     ElevatedButton.icon(
-                      onPressed: (!tt.witnessNeeded &&
+                      onPressed: (!witnessNeeded &&
                               (data.isAdmin || _startUnlocked(tt)))
                           ? () => _startRound(tt.id)
                           : null,
@@ -1006,7 +1020,7 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
                         foregroundColor: Colors.white,
                       ),
                     ),
-                    if (tt.witnessNeeded)
+                    if (witnessNeeded)
                       const Padding(
                         padding: EdgeInsets.only(top: 4),
                         child: Text(
@@ -1028,7 +1042,7 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
                   ],
                   if (!inIt && data.isAdmin && !tt.isStarted)
                     OutlinedButton.icon(
-                      onPressed: tt.witnessNeeded
+                      onPressed: witnessNeeded
                           ? null
                           : () => _act(
                                 () => _api.startTeeTime(tt.id),

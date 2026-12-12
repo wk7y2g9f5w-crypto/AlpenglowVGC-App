@@ -136,17 +136,14 @@ class TeamScoringApiTestCase(ApiTestCase):
         bears_tt = self._tt("4", bears["id"], label="Bears").json()
         run(db.start_tournament_tee_time(self.db_path, tt["id"], "1"))
         run(db.start_tournament_tee_time(self.db_path, bears_tt["id"], "4"))
-        # A one-team scramble sheet is a solo tee time under the
-        # existing witness rule, so its card stays pending until crew
-        # verification (the normal verify pile) — verify it here, as
-        # crew would, before checking the board.
+        # Teammates cover each other: the one rep row is a 3-player
+        # team, so its shared card auto-verifies with no witness.
         for sheet, uid, team, scores in (
                 (tt, "1", vikings, [4] * 18),
                 (bears_tt, "4", bears, [5] * 18)):
             r = self._card(sheet["id"], uid, team["id"], scores, 1)
             self.assertEqual(r.status_code, 200, r.text)
-            run(db.verify_scorecard(
-                self.db_path, r.json()["card"]["id"], "123"))
+            self.assertEqual(r.json()["card"]["status"], "verified")
         # R2: individual sheets/cards (mixed teams are allowed; one
         # sheet per player keeps this scoring fixture simple).
         for team, cards in (

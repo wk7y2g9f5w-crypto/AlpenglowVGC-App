@@ -375,6 +375,10 @@ class WitnessRuleTestCase(ApiTestCase):
         self.assertEqual(r.status_code, 201, r.text)
         team = r.json()
         tt = self._tt(team_id=team["id"])
+        # Legacy alt-shot is unchanged: one team still cannot start solo.
+        r = self._start_via_api(tt["id"])
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertEqual(_code(r), "witness_required")
         self.assertEqual(self._join_witness(tt["id"], "3").status_code,
                          200)
         run(db.start_tournament_tee_time(self.db_path, tt["id"], "1"))

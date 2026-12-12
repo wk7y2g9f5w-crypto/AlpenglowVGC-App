@@ -5778,6 +5778,26 @@ async def gga_teams_round_format(db_path, tournament_id,
         t.get("format"))
 
 
+async def tee_time_teammates_cover(db_path, tt, round_number=None) -> bool:
+    """GGA Teams scramble teammates cover each other (Cayden 2026-12-11).
+
+    The sheet stores one rep row for the 3-player team, so row count
+    alone would misread it as solo. An occupied team sheet is covered
+    exactly like a 2+ player tee time: no witness to start or submit,
+    and its shared card auto-verifies. Strokeplay singles and legacy
+    formats never take this path. When a score names a round, it must
+    be the tee time's own scramble round.
+    """
+    tt_round = tt.get("round_number") or 1
+    if round_number is not None and round_number != tt_round:
+        return False
+    if await gga_teams_round_format(
+            db_path, tt["tournament_id"], tt_round) != "scramble":
+        return False
+    players = await get_tee_time_players(db_path, tt["id"])
+    return any(p.get("team_id") is not None for p in players)
+
+
 async def repair_gga_teams_tee_time_capacities(db_path, today=None) -> dict:
     """Idempotent startup repair for remaining GGA Teams tee times.
 

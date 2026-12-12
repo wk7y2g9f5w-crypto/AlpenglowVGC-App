@@ -810,15 +810,19 @@ async def _save_scorecard(bot: commands.Bot, interaction: discord.Interaction,
             card_player_id = None  # one shared team card
 
     # Verification: 2+ players in the tee time = partners present.
+    # A GGA Teams scramble rep row is a 3-player team whose teammates
+    # cover each other, so it is covered too (Cayden 2026-12-11).
     player_count = await db.tee_time_player_count(db_path, tt["id"])
-    status = "verified" if player_count >= 2 else "pending"
+    covered = player_count >= 2 or await db.tee_time_teammates_cover(
+        db_path, tt, round_number=round_number)
+    status = "verified" if covered else "pending"
     # Cayden 2026-10-13 (alt-shot only): a tee time with a single team
     # has nobody to cross-check the card, so a named witness stands in
     # for the missing team — a witnessed submit verifies like a
     # two-team round. Without a witness, a regular member's submit is
     # refused; crew can still file it pending (the standing rescue
     # path, e.g. an admin verifies it afterwards).
-    if t["format"] == "alt_shot" and player_count < 2:
+    if t["format"] == "alt_shot" and not covered:
         if (witness_name or "").strip():
             status = "verified"
         elif not await is_crew(interaction):

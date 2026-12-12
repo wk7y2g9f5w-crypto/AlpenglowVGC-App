@@ -3499,7 +3499,8 @@ async def start_tee_time(tee_time_id: int, user: CurrentUser) -> dict:
     # a participant holding the Solo role needs no witness at all.
     if tt.get("witness_rule"):
         player_count = await db.tee_time_player_count(DB_PATH, tee_time_id)
-        if player_count < 2:
+        if player_count < 2 and not await db.tee_time_teammates_cover(
+                DB_PATH, tt):
             witnesses = await db.get_tee_time_witnesses(
                 DB_PATH, tee_time_id)
             if not witnesses and not await _tee_time_solo_exempt(
@@ -3642,13 +3643,14 @@ async def admin_add_witness(tee_time_id: int, player_id: str,
                 },
             )
         player_count = await db.tee_time_player_count(DB_PATH, tt["id"])
-        if player_count >= 2:
+        if player_count >= 2 or await db.tee_time_teammates_cover(
+                DB_PATH, tt):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={
                     "code": "viewer_solo_only",
                     "message": "Viewer is only for solo tee times — "
-                               "this tee time has multiple players.",
+                               "this tee time is already covered.",
                 },
             )
     else:
@@ -4320,7 +4322,8 @@ async def archive_tournament_tee_times(user: AdminUser) -> dict:
                 "tournament_id": t["id"],
                 "tournament_name": t.get("name"),
             }
-            if len(players) <= 1:
+            if len(players) <= 1 and not await db.tee_time_teammates_cover(
+                    DB_PATH, tt):
                 solo.append(entry)
             else:
                 group.append(entry)
@@ -5058,9 +5061,13 @@ async def put_scorecard(
                 detail={"code": "scorecard_locked"},
             )
     # Verification rule from the bot: 2+ players in the tee time = partners
-    # present -> auto-verified; solo rounds stay pending.
+    # present -> auto-verified; solo rounds stay pending. A GGA Teams
+    # scramble rep row is a 3-player team whose teammates cover each
+    # other, so it is covered too (Cayden 2026-12-11).
     player_count = await db.tee_time_player_count(DB_PATH, tt["id"])
-    status_value = "verified" if player_count >= 2 else "pending"
+    covered = player_count >= 2 or await db.tee_time_teammates_cover(
+        DB_PATH, tt, round_number=body.round_number)
+    status_value = "verified" if covered else "pending"
     # Witness rule (Cayden 2026-10-17): on a tee time created under the
     # rule, a solo final submit doesn't finish the card — it waits for a
     # joined witness to co-submit it (see /witness-submit). The card is
@@ -5069,7 +5076,7 @@ async def put_scorecard(
     witness_rule = bool(tt.get("witness_rule"))
     awaiting_witness = False
     viewer_witness = False
-    if witness_rule and player_count < 2 and body.complete:
+    if witness_rule and not covered and body.complete:
         # Solo-role exemption (Cayden 2026-10-18): a Solo holder's card
         # skips the witness wait and stays in the normal verify pile.
         # Viewer (Cayden 2026-10-27) does the same when crew/admin
@@ -5090,7 +5097,7 @@ async def put_scorecard(
     # regular member's final submit is refused; crew/admin can still
     # file it pending (the standing rescue path, e.g. an admin verifies
     # it afterwards).
-    elif fmt == "alt_shot" and player_count < 2 and body.complete:
+    elif fmt == "alt_shot" and not covered and body.complete:
         if (body.witness_name or "").strip():
             status_value = "verified"
         elif not is_admin:

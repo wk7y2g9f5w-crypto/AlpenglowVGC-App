@@ -334,6 +334,15 @@ class Tournament {
           ? '1/1 team (3 players)'
           : '$filled/$maxPlayers players';
 
+  /// GGA Teams scramble teammates cover each other: the one rep row
+  /// is a 3-player team, not a solo sheet, so no witness is needed.
+  bool teeTimeTeammatesCover(TeeTime tt) =>
+      isGgaScrambleRound(tt.roundNumber) &&
+      tt.players.any((p) => p.teamId != null);
+
+  bool teeTimeWitnessNeeded(TeeTime tt) =>
+      tt.witnessNeeded && !teeTimeTeammatesCover(tt);
+
   /// True for a Mixed tournament — every round carries its own format.
   bool get isMixed => format == 'mixed';
 

@@ -86,7 +86,10 @@ class _ScoreEntryScreenState extends State<ScoreEntryScreen> {
   /// time played solo, the card waits for the joined witness to
   /// co-submit — the typed witness name is not used there.
   bool get _joinedWitnessRule =>
-      widget.teeTime.witnessRule && widget.teeTime.isSolo;
+      widget.teeTime.witnessRule &&
+      widget.teeTime.isSolo &&
+      !(_roundNumber == widget.teeTime.roundNumber &&
+          widget.tournament.teeTimeTeammatesCover(widget.teeTime));
 
   /// Solo alt-shot: only one team on this tee time — its card needs a
   /// witness to count (Cayden 2026-10-13).

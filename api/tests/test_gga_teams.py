@@ -590,6 +590,58 @@ class GgaTeamsApiTestCase(ApiTestCase):
         self.assertEqual(r.status_code, 409)
         self.assertEqual(r.json()["code"], "one_team_only")
 
+    def test_scramble_teammates_cover_start_and_submit(self):
+        team = self._mk_squad("1", "2", "3")
+        r = self._tt("1", team["id"])
+        self.assertEqual(r.status_code, 200, r.text)
+        tt = r.json()
+        self.assertEqual(len(tt["players"]), 1)  # one rep row, 3 players
+        self.assertEqual(tt["witnesses"], [])
+        # Viewer is for genuinely solo sheets only.
+        self._crew(True)
+        r = self.client.post(
+            f"/api/tee-times/{tt['id']}/witnesses/viewer",
+            headers=self.h("7"))
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.json()["code"], "viewer_solo_only")
+        self._crew(False)
+        r = self.client.post(f"/api/tee-times/{tt['id']}/start",
+                             headers=self.h("1"))
+        self.assertEqual(r.status_code, 200, r.text)
+        r = self.client.put(
+            f"/api/tee-times/{tt['id']}/scorecard", headers=self.h("1"),
+            json={"team_id": team["id"], "scores": [4] * 18,
+                  "round_number": 1, "complete": True})
+        self.assertEqual(r.status_code, 200, r.text)
+        card = r.json()["card"]
+        self.assertEqual(card["status"], "verified")
+        self.assertFalse(card["awaiting_witness"])
+
+    def test_singles_solo_still_needs_witness(self):
+        team = self._mk_squad("1", "2", "3")
+        self._submit_r1_card(team["id"])
+        r = self._tt("1", None, round_number=2)
+        self.assertEqual(r.status_code, 200, r.text)
+        tt = r.json()
+        r = self.client.post(f"/api/tee-times/{tt['id']}/start",
+                             headers=self.h("1"))
+        self.assertEqual(r.status_code, 422, r.text)
+        self.assertEqual(r.json()["code"], "witness_required")
+        r = self.client.post(f"/api/tee-times/{tt['id']}/witness",
+                             headers=self.h("7"))
+        self.assertEqual(r.status_code, 200, r.text)
+        r = self.client.post(f"/api/tee-times/{tt['id']}/start",
+                             headers=self.h("1"))
+        self.assertEqual(r.status_code, 200, r.text)
+        r = self.client.put(
+            f"/api/tee-times/{tt['id']}/scorecard", headers=self.h("1"),
+            json={"player_discord_id": "1", "scores": [4] * 18,
+                  "round_number": 2, "complete": True})
+        self.assertEqual(r.status_code, 200, r.text)
+        card = r.json()["card"]
+        self.assertEqual(card["status"], "pending")
+        self.assertTrue(card["awaiting_witness"])
+
     # -- admin season roster management --------------------------------
     def _season_teams(self, count=3, missing_last=False):
         season_id = run(db.create_season(

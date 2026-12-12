@@ -2,11 +2,12 @@
 import os, sys, tempfile, types, unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from src import db, teesheet as ts
-from src.cogs import teetimes as ttmod
+from src.cogs import scoring, teetimes as ttmod
 
 class Resp:
     def __init__(self): self.sent=[]
     async def send_message(self, content=None, **kw): self.sent.append((content,kw))
+    async def send(self, content=None, **kw): self.sent.append((content,kw))
 class Chan:
     def __init__(self): self.sent=[]
     async def send(self, content=None, **kw): self.sent.append((content,kw))
@@ -35,7 +36,7 @@ class Capacity(unittest.IsolatedAsyncioTestCase):
     def interaction(self,uid):
         return types.SimpleNamespace(client=self.bot,guild_id=12345,channel_id=777,
           channel=self.chan,user=types.SimpleNamespace(id=int(uid),display_name=f"P{uid}"),
-          response=Resp())
+          response=Resp(),followup=Resp(),guild=None)
     async def create(self,uid,round=1,max_players=1):
         cog=ttmod.TeeTimes(self.bot); i=self.interaction(uid)
         await ttmod.TeeTimes.tee_time_create.callback(
@@ -78,3 +79,23 @@ class Capacity(unittest.IsolatedAsyncioTestCase):
         sheet=await db.create_tee_time(self.db,tid,"A","2099-01-02T12:00:00+00:00",2,"1",None,1)
         self.assertEqual(await db.join_tee_time_as_team(self.db,sheet,"1",teams[0]),"ok")
         self.assertEqual(await db.join_tee_time_as_team(self.db,sheet,"2",teams[1]),"ok")
+
+    async def test_discord_scramble_teammates_cover_submit(self):
+        tid=await db.create_tournament(self.db,"12345","Covered","mixed",18,
+            "Course",",".join(["4"]*18),None,"99",league="gga_teams",
+            team_scoring="cumulative",
+            rounds=[{"format":"scramble"},{"format":"strokeplay"}])
+        await db.set_tournament_status(self.db,tid,"in_progress")
+        team=await db.create_team(self.db,tid,"Raiders","1")
+        for uid in "123": await db.add_team_member(self.db,team,uid)
+        await db.sync_automatic_registrations(self.db)
+        sheet=await db.create_tee_time(self.db,tid,"R1","2020-01-02T12:00:00+00:00",1,"1",None,1)
+        self.assertEqual(await db.join_tee_time_as_team(self.db,sheet,"1",team),"ok")
+        tt=await db.get_tee_time(self.db,sheet)
+        self.assertTrue(await db.tee_time_teammates_cover(self.db,tt))
+        self.assertFalse(await db.tee_time_teammates_cover(self.db,tt,round_number=2))
+        i=self.interaction("1")
+        await scoring._save_scorecard(self.bot,i,tid,sheet,"1","1",team,[4]*18,1)
+        self.assertIn("Auto-verified",i.followup.sent[0][0])
+        card=await db.find_scorecard(self.db,tid,team_id=team,tee_time_id=sheet,round_number=1)
+        self.assertEqual(card["status"],"verified"); self.assertEqual(card["awaiting_witness"],0)
