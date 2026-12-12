@@ -4,7 +4,7 @@ import '../models/models.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../widgets/common.dart';
-import '../widgets/course_art.dart';
+import '../widgets/tournament_card.dart';
 import '../widgets/gga_teams_join.dart';
 import 'tournament_detail_screen.dart';
 import 'create_tournament_screen.dart';
@@ -171,124 +171,20 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
               ],
             );
           }
-          Widget card(Tournament t) {
-            final art = courseArtAsset(t.course);
-            return Card(
-                margin:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                clipBehavior: Clip.antiAlias,
-                child: InkWell(
-                  onTap: () async {
-                    await Navigator.of(context).push(MaterialPageRoute(
-                      builder: (_) => TournamentDetailScreen(
-                        auth: widget.auth,
-                        settings: widget.settings,
-                        tournament: t,
-                      ),
-                    ));
-                    _refresh();
-                  },
-                  child: Container(
-                    decoration: BoxDecoration(
-                      image: art != null
-                          ? DecorationImage(
-                              image: AssetImage(art),
-                              fit: BoxFit.cover,
-                              alignment: Alignment.center,
-                            )
-                          : null,
-                      gradient: art == null
-                          ? const LinearGradient(
-                              begin: Alignment.topLeft,
-                              end: Alignment.bottomRight,
-                              colors: [
-                                Color(0xFF1B5E20),
-                                Color(0xFF0D3311)
-                              ],
-                            )
-                          : null,
+          Widget card(Tournament t) => TournamentCard(
+                tournament: t,
+                isAdmin: _isAdmin,
+                onOpen: () async {
+                  await Navigator.of(context).push(MaterialPageRoute(
+                    builder: (_) => TournamentDetailScreen(
+                      auth: widget.auth,
+                      settings: widget.settings,
+                      tournament: t,
                     ),
-                    child: Container(
-                      decoration: const BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: [
-                            Color.fromRGBO(0, 0, 0, 0.25),
-                            Color.fromRGBO(0, 0, 0, 0.72),
-                          ],
-                        ),
-                      ),
-                      padding: const EdgeInsets.all(16),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment:
-                                  CrossAxisAlignment.start,
-                              children: [
-                                Text(t.name,
-                                    style: const TextStyle(
-                                        fontWeight: FontWeight.bold,
-                                        fontSize: 17,
-                                        color: Colors.white)),
-                                const SizedBox(height: 4),
-                                Text.rich(
-                                  TextSpan(
-                                    style: const TextStyle(
-                                        color: Colors.white70,
-                                        fontSize: 13),
-                                    children: [
-                                      TextSpan(
-                                          text:
-                                              '${t.course ?? 'Course TBD'} · '),
-                                      TextSpan(
-                                        text: formatDateRange(
-                                            t.startDate, t.endDate),
-                                        style: courseArtDateStyle(13),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                const SizedBox(height: 8),
-                                Row(
-                                  children: [
-                                    StatusChip(status: t.status),
-                                    if (t.registered) ...[
-                                      const SizedBox(width: 8),
-                                      const Chip(
-                                        label: Text("YOU'RE IN",
-                                            style: TextStyle(
-                                                fontSize: 11,
-                                                fontWeight:
-                                                    FontWeight.bold,
-                                                color: Colors.white)),
-                                        backgroundColor:
-                                            Colors.transparent,
-                                        side: BorderSide(
-                                            color: Colors.green),
-                                        visualDensity:
-                                            VisualDensity.compact,
-                                        padding: EdgeInsets.zero,
-                                        avatar: Icon(Icons.check,
-                                            size: 14,
-                                            color: Colors.green),
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                              ],
-                            ),
-                          ),
-                          const Icon(Icons.chevron_right,
-                              color: Colors.white70),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
+                  ));
+                  _refresh();
+                },
               );
-          }
 
           final active =
               tournaments.where((t) => t.status != 'completed').toList();

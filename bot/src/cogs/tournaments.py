@@ -934,7 +934,7 @@ class Tournaments(commands.Cog):
             "to join one from `/tee_times`."
         )
         for t in rows[:25]:
-            status = t["status"].replace("_", " ")
+            position = sl.tournament_position(t)
             fmt_label = FORMAT_LABELS.get(t["format"], t["format"])
             dates = sl.format_date_range(t.get("start_date"), t.get("end_date"))
             rounds = await db.list_rounds(self.bot.db_path, t["id"])
@@ -951,7 +951,7 @@ class Tournaments(commands.Cog):
                 name=f"{t['name']} (ID {t['id']})",
                 value=(f"{fmt_label} • {t['holes']} holes • {t['course']}\n"
                        f"{settings_line}\n"
-                       f"🗓️ {dates}\nStatus: **{status}**"),
+                       f"🗓️ {dates}\n**{position}**"),
                 inline=False,
             )
         await interaction.response.send_message(embed=embed, ephemeral=True)

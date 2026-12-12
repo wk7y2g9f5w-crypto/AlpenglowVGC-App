@@ -195,6 +195,22 @@ const Map<String, String> leagueLabels = {
 };
 const List<String> leagueCodes = ['protour', 'ggaccessible', 'gga_teams'];
 
+/// Where a tournament sits relative to its dates (Cayden 2026-12-12).
+///
+/// This is display/access state only — the stored DB status
+/// (`registration_open` / `in_progress` / `completed`) is unchanged.
+/// Dates drive it because the stored status can lag behind; the one
+/// exception is `completed`, which is always [past].
+enum TournamentPosition {
+  notOpen('NOT OPEN'),
+  open('OPEN'),
+  live('LIVE'),
+  past('PAST');
+
+  const TournamentPosition(this.label);
+  final String label;
+}
+
 class Tournament {
   final String id;
   final String name;
@@ -287,6 +303,62 @@ class Tournament {
             .map(Season.fromJson)
             .toList(growable: false),
       );
+
+  /// Current position on a Pacific date (`YYYY-MM-DD`, injectable for
+  /// tests): NOT OPEN until the day before the start date, OPEN that
+  /// day, LIVE from the start date through the end date, PAST after
+  /// the end date or once completed.
+  ///
+  /// Tournament creation requires dates now, but legacy rows may lack
+  /// them. A dateless event already `in_progress` stays LIVE rather
+  /// than locking a running tournament; any other event with no usable
+  /// start date is NOT OPEN until an admin gives it dates. A missing
+  /// end date simply means a started event stays LIVE until completed.
+  TournamentPosition positionOn(String todayKey) {
+    if (status == 'completed') return TournamentPosition.past;
+    final today = _dateOnly(todayKey);
+    final start = _dateOnly(startDate);
+    final end = _dateOnly(endDate);
+    if (today == null) return TournamentPosition.notOpen;
+    if (end != null && today.isAfter(end)) return TournamentPosition.past;
+    if (start == null) {
+      return status == 'in_progress'
+          ? TournamentPosition.live
+          : TournamentPosition.notOpen;
+    }
+    if (today.isBefore(start.subtract(const Duration(days: 1)))) {
+      return TournamentPosition.notOpen;
+    }
+    if (today.isBefore(start)) return TournamentPosition.open;
+    return TournamentPosition.live;
+  }
+
+  /// Current position today, Pacific time (see [pacificTodayKey]).
+  TournamentPosition get position => positionOn(pacificTodayKey());
+
+  /// Whether the app may open this tournament. Only NOT OPEN events
+  /// are locked, and only for non-admins — admins can always get in
+  /// to fix rosters, dates, or Squabbit links. Crew who aren't admins
+  /// are locked like everyone else (Cayden 2026-12-12).
+  bool canOpen({required bool isAdmin, String? todayKey}) =>
+      isAdmin ||
+      positionOn(todayKey ?? pacificTodayKey()) !=
+          TournamentPosition.notOpen;
+
+  static DateTime? _dateOnly(String? value) {
+    final match =
+        RegExp(r'^(\d{4})-(\d{2})-(\d{2})$').firstMatch((value ?? '').trim());
+    if (match == null) return null;
+    final year = int.parse(match.group(1)!);
+    final month = int.parse(match.group(2)!);
+    final day = int.parse(match.group(3)!);
+    final date = DateTime.utc(year, month, day);
+    // DateTime normalizes impossible dates (Feb 31 -> Mar 3); a row
+    // like that has no usable date rather than a silently moved one.
+    return date.year == year && date.month == month && date.day == day
+        ? date
+        : null;
+  }
 
   /// The season this tournament counts toward, or null for none.
   Season? get season => seasons.isEmpty ? null : seasons.first;

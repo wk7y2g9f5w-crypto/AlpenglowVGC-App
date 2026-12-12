@@ -156,5 +156,47 @@ class RoundWindowLogicTest(unittest.TestCase):
                               ("2026-10-03", "2026-10-03")])
 
 
+class TournamentPositionTest(unittest.TestCase):
+    """Date-driven display position (Cayden 2026-12-12): the stored
+    registration_open status is never shown to players."""
+
+    def _t(self, **kw):
+        return {"status": kw.get("status", "registration_open"),
+                "start_date": kw.get("start", "2026-12-16"),
+                "end_date": kw.get("end", "2026-12-20")}
+
+    def test_boundaries(self):
+        cases = [("2026-12-14", "NOT OPEN"), ("2026-12-15", "OPEN"),
+                 ("2026-12-16", "LIVE"), ("2026-12-20", "LIVE"),
+                 ("2026-12-21", "PAST")]
+        for today, expected in cases:
+            self.assertEqual(
+                sl.tournament_position(self._t(), today=today), expected,
+                today)
+
+    def test_completed_and_lagging_status(self):
+        self.assertEqual(
+            sl.tournament_position(self._t(status="completed"),
+                                   today="2026-12-15"), "PAST")
+        self.assertEqual(
+            sl.tournament_position(self._t(status="in_progress"),
+                                   today="2026-12-14"), "NOT OPEN")
+        self.assertEqual(
+            sl.tournament_position(self._t(status="in_progress"),
+                                   today="2026-12-21"), "PAST")
+
+    def test_legacy_dateless(self):
+        self.assertEqual(
+            sl.tournament_position(
+                self._t(status="in_progress", start=None, end=None),
+                today="2026-12-12"), "LIVE")
+        self.assertEqual(
+            sl.tournament_position(self._t(start=None, end=None),
+                                   today="2026-12-12"), "NOT OPEN")
+        self.assertEqual(
+            sl.tournament_position(self._t(end=None), today="2027-06-01"),
+            "LIVE")
+
+
 if __name__ == "__main__":
     unittest.main()

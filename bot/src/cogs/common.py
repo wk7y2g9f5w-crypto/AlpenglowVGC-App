@@ -7,6 +7,7 @@ from discord import app_commands
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from src import config, db
+from src import scoring_logic as sl
 
 ADMIN_ROLE_NAME = config.ADMIN_ROLE_NAME
 DIRECTOR_ROLE_NAME = "Tournament Director"
@@ -277,7 +278,7 @@ async def tournament_autocomplete(interaction: discord.Interaction, current: str
     )
     return [
         app_commands.Choice(
-            name=f"{r['name']} [{r['status'].replace('_', ' ')}]"[:100],
+            name=f"{r['name']} [{sl.tournament_position(r)}]"[:100],
             value=r["id"],
         )
         for r in rows[:25]
@@ -318,8 +319,8 @@ async def resolve_tournament(interaction: discord.Interaction, tournament_id,
         if not t or t["guild_id"] != guild_id:
             return None, "❌ That tournament wasn't found in this server."
         if t["status"] not in statuses:
-            return None, (f"❌ **{t['name']}** is {t['status'].replace('_', ' ')} — "
-                           "pick a tournament with the right status.")
+            return None, (f"❌ **{t['name']}** isn't available for that "
+                           "action right now.")
         return t, None
     ts = await db.list_tournaments(path, guild_id, statuses=list(statuses))
     if len(ts) == 1:

@@ -1106,7 +1106,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     title: Text(t.name),
                     subtitle: Text(
                         '${t.course ?? ''} · ${formatDateRange(t.startDate, t.endDate)}'),
-                    trailing: StatusChip(status: t.status),
+                    trailing: TournamentPositionBadge(position: t.position),
                   )),
               const SizedBox(height: 24),
               const Text('Round history',

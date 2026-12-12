@@ -6,7 +6,7 @@ without a Discord connection.
 
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Iterable, Optional
 from zoneinfo import ZoneInfo
 
@@ -345,6 +345,44 @@ def round_has_ended(end_date_iso: str | None, today=None) -> bool:
     elif isinstance(today, datetime):
         today = today.date()
     return (today or pacific_today()) > end
+
+
+def tournament_position(t, today=None) -> str:
+    """Date-driven display position: NOT OPEN / OPEN / LIVE / PAST.
+
+    Mirrors the app (Cayden 2026-12-12): dates drive what players
+    see because the stored status can lag, and registration is
+    automatic so "registration open" is never shown. The stored DB
+    status itself is unchanged; ``completed`` is always PAST. A
+    tournament unlocks the day before its start date (OPEN), is LIVE
+    through its end date Pacific, then PAST. Legacy dateless rows:
+    one already in progress stays LIVE, any other with no usable
+    start date is NOT OPEN. ``today`` is injectable for tests.
+    """
+    if t.get("status") == "completed":
+        return "PAST"
+    if isinstance(today, str):
+        today = parse_date(today)
+    elif isinstance(today, datetime):
+        today = today.date()
+    today = today or pacific_today()
+
+    def _date(value):
+        try:
+            return parse_date(value) if value else None
+        except ValueError:
+            return None
+
+    start, end = _date(t.get("start_date")), _date(t.get("end_date"))
+    if end is not None and today > end:
+        return "PAST"
+    if start is None:
+        return "LIVE" if t.get("status") == "in_progress" else "NOT OPEN"
+    if today < start - timedelta(days=1):
+        return "NOT OPEN"
+    if today < start:
+        return "OPEN"
+    return "LIVE"
 
 
 def validate_round_dates(start_s: str | None, end_s: str | None,

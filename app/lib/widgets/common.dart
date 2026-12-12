@@ -4,39 +4,57 @@ import 'package:intl/intl.dart';
 import '../models/models.dart';
 
 /// Small shared widgets and helpers.
-class StatusChip extends StatelessWidget {
-  final String status;
+///
+/// Date-driven tournament position (NOT OPEN / OPEN / LIVE / PAST),
+/// overlaid on course art. The dark backing keeps it readable over
+/// any photo; the stored DB status is never shown to players —
+/// registration is automatic, so "registration open" means nothing
+/// (Cayden 2026-12-12).
+class TournamentPositionBadge extends StatelessWidget {
+  final TournamentPosition position;
 
-  const StatusChip({super.key, required this.status});
+  const TournamentPositionBadge({super.key, required this.position});
 
   Color get _color {
-    switch (status.toLowerCase()) {
-      case 'open':
-      case 'registration_open':
-      case 'upcoming':
-        return Colors.green;
-      case 'in_progress':
-      case 'live':
-        return Colors.blue;
-      case 'completed':
-      case 'closed':
-        return Colors.grey;
-      default:
-        return Colors.orange;
+    switch (position) {
+      case TournamentPosition.notOpen:
+        return Colors.amber.shade300;
+      case TournamentPosition.open:
+        return Colors.green.shade300;
+      case TournamentPosition.live:
+        return Colors.lightBlue.shade200;
+      case TournamentPosition.past:
+        return Colors.grey.shade300;
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    return Chip(
-      label: Text(
-        status.replaceAll('_', ' ').toUpperCase(),
-        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+      decoration: BoxDecoration(
+        color: const Color.fromRGBO(0, 0, 0, 0.78),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: _color, width: 1.2),
       ),
-      backgroundColor: _color.withValues(alpha: 0.15),
-      side: BorderSide(color: _color),
-      visualDensity: VisualDensity.compact,
-      padding: EdgeInsets.zero,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (position == TournamentPosition.notOpen) ...[
+            Icon(Icons.lock_outline, size: 13, color: _color),
+            const SizedBox(width: 4),
+          ],
+          Text(
+            position.label,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.bold,
+              letterSpacing: 0.8,
+              color: _color,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

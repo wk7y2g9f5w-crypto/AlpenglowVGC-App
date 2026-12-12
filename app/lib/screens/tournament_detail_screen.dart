@@ -872,7 +872,7 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                           fontWeight: FontWeight.bold,
                           color: Colors.white)),
                 ),
-                StatusChip(status: t.status),
+                TournamentPositionBadge(position: t.position),
               ],
             ),
             const SizedBox(height: 8),
