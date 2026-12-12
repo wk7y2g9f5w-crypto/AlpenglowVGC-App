@@ -82,10 +82,36 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
           actions: [if (_isCrew) _crewMenu(t)],
           bottom: TabBar(tabs: tabs),
         ),
-        body: Column(
-          children: [
-            _header(t),
-            Expanded(
+        // The course header above the tabs left the leaderboard only
+        // about half a phone screen. It collapses away while the
+        // Leaderboard tab (index 1) is selected, so that tab fills
+        // everything under the app bar — well over 3/4 of the screen
+        // (Cayden, 2026-12-11). The other tabs keep the full header.
+        body: Builder(
+          builder: (context) {
+            final controller = DefaultTabController.of(context);
+            return ListenableBuilder(
+              listenable: controller,
+              builder: (context, child) => Column(
+                children: [
+                  AnimatedSize(
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeInOut,
+                    alignment: Alignment.topCenter,
+                    child: controller.index == 1
+                        ? const SizedBox(width: double.infinity, height: 0)
+                        // A tall multi-round header scrolls within half
+                        // the screen instead of overflowing short ones.
+                        : ConstrainedBox(
+                            constraints: BoxConstraints(
+                                maxHeight:
+                                    MediaQuery.sizeOf(context).height * 0.5),
+                            child: SingleChildScrollView(child: _header(t)),
+                          ),
+                  ),
+                  Expanded(child: child!),
+                ],
+              ),
               child: TabBarView(
                 children: [
                   _TeeTimesTab(
@@ -111,8 +137,8 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
                     ),
                 ],
               ),
-            ),
-          ],
+            );
+          },
         ),
       ),
     );
