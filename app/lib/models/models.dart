@@ -372,6 +372,33 @@ class Tournament {
         : null;
   }
 
+  /// The round being played on a Pacific date (Cayden 2026-12-13,
+  /// for the big LIVE card's setup line). A round whose window
+  /// contains today wins; between rounds the next round up wins;
+  /// after the last round, the last round. A round with a missing
+  /// date is open on that side, so a dateless legacy round counts as
+  /// current rather than disappearing. Null only when the payload
+  /// carries no rounds at all.
+  TournamentRound? currentRoundOn(String todayKey) {
+    if (rounds.isEmpty) return null;
+    final sorted = [...rounds]
+      ..sort((a, b) => a.roundNumber.compareTo(b.roundNumber));
+    final today = _dateOnly(todayKey);
+    if (today == null) return sorted.first;
+    TournamentRound? next;
+    for (final r in sorted) {
+      final start = _dateOnly(r.startDate);
+      final end = _dateOnly(r.endDate);
+      if (start != null && today.isBefore(start)) {
+        next ??= r;
+        continue;
+      }
+      if (end != null && today.isAfter(end)) continue;
+      return r;
+    }
+    return next ?? sorted.last;
+  }
+
   /// The season this tournament counts toward, or null for none.
   Season? get season => seasons.isEmpty ? null : seasons.first;
 
@@ -446,6 +473,73 @@ class Tournament {
     if (greenSpeed != null) parts.add('Greens: $greenSpeed');
     return parts.join(' · ');
   }
+}
+
+/// Home-page order (Cayden 2026-12-13): LIVE events first, then
+/// upcoming (OPEN and NOT OPEN) in date order, then PAST events that
+/// were never marked completed, newest first, with completed
+/// tournaments last in their collapsed section. Dateless legacy rows
+/// follow their position: a dateless in-progress event is LIVE (after
+/// dated live events), a dateless not-open event sits at the end of
+/// upcoming until an admin dates it.
+class TournamentSections {
+  final List<Tournament> live;
+  final List<Tournament> upcoming;
+  final List<Tournament> past;
+  final List<Tournament> completed;
+
+  const TournamentSections({
+    required this.live,
+    required this.upcoming,
+    required this.past,
+    required this.completed,
+  });
+}
+
+TournamentSections sectionTournaments(
+    List<Tournament> tournaments, String todayKey) {
+  int idOf(Tournament t) => int.tryParse(t.id) ?? 0;
+  // Date order, dateless last.
+  int byStart(Tournament a, Tournament b) {
+    final ka = a.startDate ?? '9999-12-31';
+    final kb = b.startDate ?? '9999-12-31';
+    if (ka != kb) return ka.compareTo(kb);
+    return idOf(a).compareTo(idOf(b));
+  }
+
+  // Newest first: end date, then start date, then id.
+  int newestFirst(Tournament a, Tournament b) {
+    final ka = a.endDate ?? a.startDate ?? '';
+    final kb = b.endDate ?? b.startDate ?? '';
+    if (ka != kb) return kb.compareTo(ka);
+    return idOf(b).compareTo(idOf(a));
+  }
+
+  final live = <Tournament>[];
+  final upcoming = <Tournament>[];
+  final past = <Tournament>[];
+  final completed = <Tournament>[];
+  for (final t in tournaments) {
+    if (t.status == 'completed') {
+      completed.add(t);
+      continue;
+    }
+    switch (t.positionOn(todayKey)) {
+      case TournamentPosition.live:
+        live.add(t);
+      case TournamentPosition.open:
+      case TournamentPosition.notOpen:
+        upcoming.add(t);
+      case TournamentPosition.past:
+        past.add(t);
+    }
+  }
+  live.sort(byStart);
+  upcoming.sort(byStart);
+  past.sort(newestFirst);
+  completed.sort(newestFirst);
+  return TournamentSections(
+      live: live, upcoming: upcoming, past: past, completed: completed);
 }
 
 class TeeTimePlayer {

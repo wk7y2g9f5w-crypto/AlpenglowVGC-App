@@ -44,14 +44,6 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
 
   Future<List<Tournament>> _load() => _api.getTournaments(league: _league);
 
-  /// Newest completed tournament first: end date, then start date, then id.
-  static int _newestFirst(Tournament a, Tournament b) {
-    final ka = a.endDate ?? a.startDate ?? '';
-    final kb = b.endDate ?? b.startDate ?? '';
-    if (ka != kb) return kb.compareTo(ka);
-    return (int.tryParse(b.id) ?? 0).compareTo(int.tryParse(a.id) ?? 0);
-  }
-
   Future<void> _loadCrewFlag() async {
     try {
       final me = await _api.getMe();
@@ -186,15 +178,29 @@ class _TournamentsScreenState extends State<TournamentsScreen> {
                 },
               );
 
-          final active =
-              tournaments.where((t) => t.status != 'completed').toList();
-          final completed =
-              tournaments.where((t) => t.status == 'completed').toList()
-                ..sort(_newestFirst);
+          // Live first, then upcoming in date order, past at the
+          // bottom, completed collapsed last (Cayden 2026-12-13).
+          final sections =
+              sectionTournaments(tournaments, pacificTodayKey());
+          final completed = sections.completed;
           final items = <Widget>[
             const ProDifficultyDisclaimer(),
-            ...active.map(card),
+            ...sections.live.map(card),
+            ...sections.upcoming.map(card),
           ];
+          if (sections.past.isNotEmpty) {
+            items.add(
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 16, 12, 4),
+                child: Text(
+                  'Past Tournaments',
+                  style: TextStyle(
+                      fontWeight: FontWeight.bold, fontSize: 16),
+                ),
+              ),
+            );
+            items.addAll(sections.past.map(card));
+          }
           if (completed.isNotEmpty) {
             items.add(
               Padding(
