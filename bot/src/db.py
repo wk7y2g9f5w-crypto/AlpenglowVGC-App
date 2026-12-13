@@ -10155,6 +10155,13 @@ async def claim_league_placeholder(db_path, placeholder_id, discord_id,
     if placeholder["status"] == "claimed" \
             and placeholder.get("claimed_by") != discord_id:
         raise ValueError("placeholder_already_claimed")
+    # A deliberate claim reverses an earlier unlink/rejection of this
+    # exact pair, so Cayden's unlink stays manually reversible.
+    await _execute(
+        db_path,
+        "DELETE FROM placeholder_match_rejections"
+        " WHERE placeholder_id = ? AND discord_id = ?",
+        (placeholder_id, discord_id))
     await _execute(
         db_path,
         "UPDATE league_placeholders SET status = 'claimed', claimed_by = ?,"
@@ -10193,12 +10200,19 @@ async def claim_league_placeholder(db_path, placeholder_id, discord_id,
     return await get_league_placeholder(db_path, placeholder_id)
 
 
-async def undo_league_placeholder_claim(db_path, placeholder_id) -> dict:
+async def undo_league_placeholder_claim(db_path, placeholder_id,
+                                        unlinked_by=None) -> dict:
     placeholder = await get_league_placeholder(db_path, placeholder_id)
     if placeholder is None:
         raise ValueError("placeholder_not_found")
     discord_id = placeholder.get("claimed_by")
     if discord_id:
+        # Record the pair as rejected so the next sync/startup sweep
+        # cannot silently auto-claim it straight back (an exact-name
+        # claim otherwise would). claim_league_placeholder clears
+        # this, so a deliberate re-link still works.
+        await reject_placeholder_match(db_path, placeholder_id, discord_id,
+                                       unlinked_by)
         for r in await _fetchall(
                 db_path,
                 "SELECT * FROM placeholder_season_points"

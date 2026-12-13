@@ -15,6 +15,9 @@ def run(coro):
     return asyncio.run(coro)
 
 
+CAYDEN = "636300639814549513"
+
+
 class SquabbitAdminApiTest(unittest.TestCase):
     def setUp(self):
         fd, self.path = tempfile.mkstemp(suffix=".db")
@@ -28,7 +31,7 @@ class SquabbitAdminApiTest(unittest.TestCase):
             return {"id": token.removeprefix("token-"), "display_name": "Admin"}
 
         async def admin(uid):
-            return uid == "1"
+            return uid in ("1", CAYDEN)
 
         main.fetch_discord_user = user
         main.fetch_admin_status = admin
@@ -85,10 +88,72 @@ class SquabbitAdminApiTest(unittest.TestCase):
             f"/api/tournaments/{self.tid}/placeholders/{pid}/claim",
             headers=self.h(), json={"discord_id": "1"})
         self.assertEqual(r.status_code, 200, r.text)
+        # Unlinking is Cayden's option alone (2026-12-13): another
+        # full admin neither sees the option nor can call the endpoint.
+        r = self.client.get(
+            f"/api/tournaments/{self.tid}/squabbit-admin", headers=self.h())
+        self.assertFalse(r.json()["can_unlink_placeholders"])
         r = self.client.post(
             f"/api/tournaments/{self.tid}/placeholders/{pid}/undo",
             headers=self.h())
+        self.assertEqual(r.status_code, 403, r.text)
+        self.assertEqual(
+            run(db.get_league_placeholder(self.path, pid))["status"],
+            "claimed")
+        r = self.client.get(
+            f"/api/tournaments/{self.tid}/squabbit-admin",
+            headers=self.h(CAYDEN))
+        self.assertTrue(r.json()["can_unlink_placeholders"])
+        r = self.client.post(
+            f"/api/tournaments/{self.tid}/placeholders/{pid}/undo",
+            headers=self.h(CAYDEN))
+        self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["placeholders"][0]["status"], "active")
+
+    def test_cayden_unlink_sticks_restores_standings_and_reverses(self):
+        # An exact-name identity auto-claims; Cayden's unlink must not
+        # be silently re-claimed by the next sync/startup sweep, the
+        # placeholder ranks with its imported score again, and a
+        # deliberate re-link still works.
+        ident = run(db.ensure_league_placeholder(
+            self.path, "g1", "protour", "ExactAce", self.tid,
+            auto_match=False))
+        run(db.upsert_imported_score(
+            self.path, self.tid, 1, f"solo:{ident['id']}", "solo",
+            "ExactAce", -5, placeholder_id=ident["id"]))
+        run(db.upsert_player(self.path, "10", "ExactAce"))
+        run(db.set_golfplus_handle(self.path, "10", "ExactAce"))
+        ident = run(db.get_league_placeholder(self.path, ident["id"]))
+        self.assertEqual((ident["status"], ident["claimed_by"]),
+                         ("claimed", "10"))
+
+        r = self.client.post(
+            f"/api/tournaments/{self.tid}/placeholders/{ident['id']}/undo",
+            headers=self.h("2"))
+        self.assertEqual(r.status_code, 403, r.text)
+        r = self.client.post(
+            f"/api/tournaments/{self.tid}/placeholders/{ident['id']}/undo",
+            headers=self.h(CAYDEN))
+        self.assertEqual(r.status_code, 200, r.text)
+        run(db.auto_claim_league_placeholders(self.path))
+        ident = run(db.get_league_placeholder(self.path, ident["id"]))
+        self.assertEqual((ident["status"], ident["claimed_by"]),
+                         ("active", None))
+        r = self.client.get(f"/api/tournaments/{self.tid}/leaderboard",
+                            headers=self.h())
+        row = next(x for x in r.json()["standings"]
+                   if x.get("placeholder_id") == ident["id"])
+        self.assertTrue(row["is_placeholder"])
+        self.assertIsNone(row["discord_id"])
+        self.assertEqual(row["to_par"], -5)
+
+        r = self.client.post(
+            f"/api/tournaments/{self.tid}/placeholders/{ident['id']}/claim",
+            headers=self.h(), json={"discord_id": "10"})
+        self.assertEqual(r.status_code, 200, r.text)
+        ident = run(db.get_league_placeholder(self.path, ident["id"]))
+        self.assertEqual((ident["status"], ident["claimed_by"]),
+                         ("claimed", "10"))
 
     def test_accessible_net_correction_reawards_points_and_purse(self):
         # Cayden 2026-12-11: Squabbit applies Accessible handicaps, so

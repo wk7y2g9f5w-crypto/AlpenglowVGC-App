@@ -2856,9 +2856,15 @@ class ImportedScoreUpdate(BaseModel):
     clear: bool = False
 
 
-async def _squabbit_admin_data(t: dict) -> dict:
+async def _squabbit_admin_data(t: dict, user: dict | None = None) -> dict:
     return {
         "tournament_id": t["id"], "league": t["league"],
+        # Cayden (2026-12-13): unlinking a placeholder is his option
+        # alone. Server-driven from the authenticated Discord ID, the
+        # same owner constant as Cayden-only card regen; the app only
+        # uses it to hide the button, the undo endpoint enforces it.
+        "can_unlink_placeholders": bool(
+            user and user["discord_id"] == cards.CARD_REGEN_OWNER_ID),
         "source": await db.get_squabbit_source(DB_PATH, t["id"]),
         "placeholders": await db.list_league_placeholders(
             DB_PATH, t["guild_id"], t["league"]),
@@ -2879,7 +2885,8 @@ async def _placeholder_for_tournament(t: dict, placeholder_id: int) -> dict:
 
 @app.get("/api/tournaments/{tournament_id}/squabbit-admin")
 async def squabbit_admin(tournament_id: int, user: AdminUser) -> dict:
-    return await _squabbit_admin_data(await _tournament_or_404(tournament_id))
+    return await _squabbit_admin_data(
+        await _tournament_or_404(tournament_id), user)
 
 
 @app.put("/api/tournaments/{tournament_id}/squabbit-source")
@@ -2896,7 +2903,7 @@ async def put_squabbit_source(tournament_id: int, body: SquabbitSourceUpdate,
     # GGAccessible net vs gross; pausing only stops polling — so a
     # completed event's points follow, as with a score correction.
     await _reaward_completed_points(t)
-    return await _squabbit_admin_data(t)
+    return await _squabbit_admin_data(t, user)
 
 
 @app.delete("/api/tournaments/{tournament_id}/squabbit-source")
@@ -2907,7 +2914,7 @@ async def delete_squabbit_source(tournament_id: int, user: AdminUser) -> dict:
     # db.squabbit_net_official); if none remain the event returns to
     # normal scoring, and a completed event's points follow either way.
     await _reaward_completed_points(t)
-    return await _squabbit_admin_data(t)
+    return await _squabbit_admin_data(t, user)
 
 
 @app.post("/api/tournaments/{tournament_id}/squabbit-refresh")
@@ -2926,7 +2933,7 @@ async def refresh_squabbit(tournament_id: int, user: AdminUser) -> dict:
     # A manual refresh can move a completed event's scores (the poll
     # skips completed events); its official points move with them.
     await _reaward_completed_points(t)
-    return {**await _squabbit_admin_data(t), "refresh": result}
+    return {**await _squabbit_admin_data(t, user), "refresh": result}
 
 
 @app.post("/api/tournaments/{tournament_id}/placeholders")
@@ -2939,7 +2946,7 @@ async def create_league_placeholder(tournament_id: int,
             "code": "placeholder_name_required", "message": "Enter a name."})
     await db.ensure_league_placeholder(
         DB_PATH, t["guild_id"], t["league"], body.name, t["id"])
-    return await _squabbit_admin_data(t)
+    return await _squabbit_admin_data(t, user)
 
 
 @app.patch("/api/tournaments/{tournament_id}/placeholders/{placeholder_id}")
@@ -2952,7 +2959,7 @@ async def patch_league_placeholder(tournament_id: int, placeholder_id: int,
         DB_PATH, placeholder_id, display_name=body.display_name,
         mapped_golfplus_handle=body.mapped_golfplus_handle,
         inactive=body.inactive)
-    return await _squabbit_admin_data(t)
+    return await _squabbit_admin_data(t, user)
 
 
 @app.post("/api/tournaments/{tournament_id}/placeholders/{placeholder_id}/claim")
@@ -2968,16 +2975,33 @@ async def claim_placeholder(tournament_id: int, placeholder_id: int,
         raise HTTPException(status_code=409, detail={
             "code": str(e), "message": "That placeholder cannot be claimed "
             "by that player."})
-    return await _squabbit_admin_data(t)
+    return await _squabbit_admin_data(t, user)
 
 
 @app.post("/api/tournaments/{tournament_id}/placeholders/{placeholder_id}/undo")
 async def undo_placeholder(tournament_id: int, placeholder_id: int,
-                           user: AdminUser) -> dict:
+                           user: CurrentUser) -> dict:
+    """Unlink a claimed placeholder — Cayden and only Cayden.
+
+    Cayden, 2026-12-13: "make an option that me and only I can unlink
+    a placeholder if needed." Identity is the authenticated Discord
+    ID (cards.CARD_REGEN_OWNER_ID, as card regen), never a role or a
+    display name: other admins and crew get 403. This one control
+    covers league placeholders in every league, Teams included;
+    admins' roster control (add/remove/replace/rename/move) and the
+    rest of Squabbit admin are untouched.
+    """
+    if user["discord_id"] != cards.CARD_REGEN_OWNER_ID:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "not_placeholder_unlink_owner",
+                    "message": "Only Cayden can unlink a placeholder."},
+        )
     t = await _tournament_or_404(tournament_id)
     await _placeholder_for_tournament(t, placeholder_id)
-    await db.undo_league_placeholder_claim(DB_PATH, placeholder_id)
-    return await _squabbit_admin_data(t)
+    await db.undo_league_placeholder_claim(
+        DB_PATH, placeholder_id, unlinked_by=user["discord_id"])
+    return await _squabbit_admin_data(t, user)
 
 
 @app.post("/api/tournaments/{tournament_id}/placeholders/{placeholder_id}/reject")
@@ -2988,7 +3012,7 @@ async def reject_placeholder(tournament_id: int, placeholder_id: int,
     await _placeholder_for_tournament(t, placeholder_id)
     await db.reject_placeholder_match(
         DB_PATH, placeholder_id, body.discord_id, user["discord_id"])
-    return await _squabbit_admin_data(t)
+    return await _squabbit_admin_data(t, user)
 
 
 @app.post("/api/tournaments/{tournament_id}/placeholders/{placeholder_id}/alias")
@@ -2997,7 +3021,7 @@ async def alias_placeholder(tournament_id: int, placeholder_id: int,
     t = await _tournament_or_404(tournament_id)
     p = await _placeholder_for_tournament(t, placeholder_id)
     await db.add_placeholder_alias(DB_PATH, p, body.name)
-    return await _squabbit_admin_data(t)
+    return await _squabbit_admin_data(t, user)
 
 
 @app.patch("/api/tournaments/{tournament_id}/imported-scores/{score_id}")
@@ -3014,7 +3038,7 @@ async def patch_imported_score(tournament_id: int, score_id: int,
         clear=body.clear)
     # A correction to a completed event moves its official points too.
     await _reaward_completed_points(t)
-    return await _squabbit_admin_data(t)
+    return await _squabbit_admin_data(t, user)
 
 
 # --------------------------------------------------------------------------

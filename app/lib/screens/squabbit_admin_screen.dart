@@ -121,7 +121,8 @@ class _SquabbitAdminScreenState extends State<SquabbitAdminScreen> {
     );
   }
 
-  Widget _placeholder(Map<String, dynamic> p, List<Map<String, dynamic>> players) {
+  Widget _placeholder(Map<String, dynamic> p, List<Map<String, dynamic>> players,
+      bool canUnlink) {
     final id = p['id'];
     final active = p['status'] == 'active';
     final suggestions = ((p['suggestions'] as List?) ?? [])
@@ -228,13 +229,16 @@ class _SquabbitAdminScreenState extends State<SquabbitAdminScreen> {
                   'Placeholder removed.'),
               child: const Text('Remove'),
             ),
-          ] else
+          ] else if (canUnlink)
+            // Cayden and only Cayden (2026-12-13): the server sends
+            // can_unlink_placeholders only for his Discord ID and the
+            // undo endpoint 403s everyone else, other admins included.
             TextButton(
               onPressed: () => _act(
                   () => widget.api.squabbitAction(
                       'POST', '$_base/placeholders/$id/undo'),
-                  'Claim undone.'),
-              child: const Text('Undo claim'),
+                  'Placeholder unlinked.'),
+              child: const Text('Unlink placeholder'),
             ),
         ]),
       ],
@@ -382,7 +386,9 @@ class _SquabbitAdminScreenState extends State<SquabbitAdminScreen> {
               ),
             ]),
             if (placeholders.isEmpty) const Text('No placeholders.'),
-            for (final p in placeholders) _placeholder(p, players),
+            for (final p in placeholders)
+              _placeholder(p, players,
+                  data['can_unlink_placeholders'] == true),
             const Divider(height: 32),
             Text('Imported Squabbit scores',
                 style: Theme.of(context).textTheme.titleMedium),
