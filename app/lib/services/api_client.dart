@@ -665,6 +665,8 @@ class ApiClient {
       dnf: dnf
           .map((e) => LeaderboardEntry(e as Map<String, dynamic>))
           .toList(),
+      scoringMode: (body['scoring_mode'] ?? 'standard').toString(),
+      comparison: body['comparison'] == true,
     );
   }
 
@@ -697,6 +699,45 @@ class ApiClient {
     };
     return (result as Map<String, dynamic>? ?? {});
   }
+
+  /// Alpenglow handicap admin (GGAccessible stroke events): the
+  /// scoring mode, each round's adjusted par, and every player's
+  /// locked handicap. Every edit below returns this same payload, so
+  /// the screen just swaps in what the server sends back.
+  Future<Map<String, dynamic>> getHandicapAdmin(String tournamentId) async =>
+      (await _get('/api/tournaments/$tournamentId/handicap-admin')
+              as Map<String, dynamic>? ??
+          {});
+
+  /// Switch the official scoring: 'standard' (Squabbit / standard)
+  /// or 'alpenglow_handicap' (app cards only). The server refuses a
+  /// completed tournament or an event handicaps don't apply to, and
+  /// its message is what the screen shows.
+  Future<Map<String, dynamic>> setScoringMode(
+          String tournamentId, String mode) async =>
+      (await _put('/api/tournaments/$tournamentId/scoring-mode',
+              {'mode': mode}) as Map<String, dynamic>? ??
+          {});
+
+  /// Correct one player's locked handicap for this tournament.
+  /// Stored sign: negative = a plus handicap (+6 is sent as -6).
+  Future<Map<String, dynamic>> setTournamentHandicap(
+          String tournamentId, String playerId, double handicap) async =>
+      (await _put(
+              '/api/tournaments/$tournamentId/handicaps/'
+              '${Uri.encodeComponent(playerId)}',
+              {'handicap': handicap}) as Map<String, dynamic>? ??
+          {});
+
+  /// Set one round's adjusted par by hand; null clears the override
+  /// and goes back to the seeded value, if there is one.
+  Future<Map<String, dynamic>> setAdjustedPar(
+          String tournamentId, int roundNumber, double? adjustedPar) async =>
+      (await _put('/api/tournaments/$tournamentId/adjusted-par', {
+        'round_number': roundNumber,
+        'adjusted_par': adjustedPar,
+      }) as Map<String, dynamic>? ??
+          {});
 
   Future<Map<String, dynamic>> getSeasonStandings() async {
     final body = await _get('/api/seasons/standings');

@@ -49,6 +49,12 @@ async def fake_fetch_mod_admin_status(discord_id: str):
     return False
 
 
+async def fake_fetch_golfplus_pro_stats(user_id: int):
+    """Default: Golf+ unreachable (handicap locks use last known).
+    Suites override with their own fake; tests never call Golf+."""
+    return None
+
+
 async def fake_fetch_solo_status(discord_id: str):
     """Default: no Solo role. Suites override with their own fake."""
     return False
@@ -93,6 +99,7 @@ class ApiTestCase(unittest.TestCase):
         main.fetch_admin_status = fake_fetch_admin_status
         main.fetch_mod_admin_status = fake_fetch_mod_admin_status
         main.fetch_solo_status = fake_fetch_solo_status
+        main.fetch_golfplus_pro_stats = fake_fetch_golfplus_pro_stats
         main.discord_guild_roles = fake_discord_guild_roles
         main.discord_guild_members = fake_discord_guild_members
         main.discord_modify_member_role = fake_discord_modify_member_role

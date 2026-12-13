@@ -4,6 +4,7 @@ Stdlib only — no discord.py, no database. Safe to unit-test standalone
 without a Discord connection.
 """
 
+import math
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -16,6 +17,31 @@ TEE_LABELS = {"front": "Front", "middle": "Middle", "back": "Back"}
 PIN_LABELS = {"black": "Black", "white": "White", "red": "Red"}
 WIND_LABELS = {"low": "Low", "moderate": "Moderate", "severe": "Severe"}
 GREEN_LABELS = {"veryfast": "Very Fast", "pro": "Pro"}
+
+# Alpenglow course-adjusted handicaps (Cayden, 2026-12-13). Adjusted
+# par is Golf+'s expected scratch score for the exact course/setup.
+# Everyone gets the course strokes (adjusted par - par); the player's
+# handicap then scales 1.5% for every stroke the setup is over par
+# (the gentler strength Cayden picked), so a harder setup helps a
+# higher handicap a little more and a setup under par shrinks
+# handicaps a little. Handicap uses Golf+'s stored sign: negative is
+# a plus handicap.
+HANDICAP_SCALING_PER_STROKE = 0.015
+
+
+def course_handicap_strokes(handicap: float, par: int,
+                            adjusted_par: float) -> int:
+    """Whole strokes a player gets for one round (may be negative).
+
+    (adjusted_par - par) + handicap * (1 + 0.015*(adjusted_par-par)),
+    rounded to whole strokes with .5 up. "Up" means toward positive
+    infinity, including negatives: 6.5 -> 7 and -1.5 -> -1, so a plus
+    handicap never gives back an extra stroke on an exact half.
+    """
+    diff = float(adjusted_par) - int(par)
+    raw = diff + float(handicap) * (1 + HANDICAP_SCALING_PER_STROKE * diff)
+    # 1e-9 absorbs binary float dust on exact halves (77.5-71 etc).
+    return math.floor(raw + 0.5 + 1e-9)
 
 
 def format_settings(t) -> str:

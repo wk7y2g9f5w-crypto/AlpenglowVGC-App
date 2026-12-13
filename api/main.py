@@ -1444,6 +1444,9 @@ async def lifespan(app: FastAPI):
             try:
                 await push_mod.check_starts(DB_PATH)
                 await push_mod.drain_push_outbox(DB_PATH)
+                # Lock Golf+ handicaps for handicap-mode tournaments
+                # that have started (idempotent, usually no events).
+                await _ensure_all_handicap_locks()
             except Exception:
                 logging.getLogger("vgc.push").exception(
                     "push background loop error")
@@ -3012,6 +3015,251 @@ async def patch_imported_score(tournament_id: int, score_id: int,
     # A correction to a completed event moves its official points too.
     await _reaward_completed_points(t)
     return await _squabbit_admin_data(t)
+
+
+# --------------------------------------------------------------------------
+# Alpenglow course-adjusted handicaps (Cayden, 2026-12-13)
+#
+# Per-tournament admin switch. 'standard' is today's behavior exactly
+# (Squabbit net official where a source/imports exist, else gross);
+# 'alpenglow_handicap' ranks submitted app gross cards by net score:
+# adjusted par for the round's exact setup + the player's Golf+ Pro
+# handicap locked for the tournament, scaled 1.5% per stroke the
+# setup is over par (scoring_logic.course_handicap_strokes). Squabbit
+# stays official until an admin flips a tournament; completed
+# tournaments can never be flipped.
+
+def _tournament_has_started(t: dict) -> bool:
+    if t["status"] == "in_progress":
+        return True
+    start = t.get("start_date")
+    if not start:
+        return True  # legacy dateless event: nothing to wait for
+    return str(start)[:10] <= datetime.now(timezone.utc).date().isoformat()
+
+
+async def _ensure_handicap_locks(t: dict) -> None:
+    """Lock missing Golf+ Pro handicaps for a started handicap event.
+
+    Idempotent (INSERT OR IGNORE): a locked handicap never moves on
+    its own, so the minute loop, the switch itself, and lazy reads
+    can all call this. Registered players plus anyone holding a card
+    are covered, which is also how a mid-tournament joiner gets
+    theirs locked. Fresh Golf+ pull first; Golf+ down falls back to
+    the last known handicap (gate profile, then card stats); nothing
+    on file leaves the player unlocked and unranked until an admin
+    enters one. One pull per player per tournament, GGAccessible
+    handicap-mode events only.
+    """
+    if (t.get("league") != "ggaccessible" or t["status"] == "completed"
+            or db.tournament_is_historical(t)
+            or not _tournament_has_started(t)):
+        return
+    handicap_mode = (await db.tournament_scoring_mode(DB_PATH, t["id"])
+                     == "alpenglow_handicap")
+    # Comparison view (Cayden, 2026-12-13): while Squabbit stays
+    # official, players with a real app gross card still get a locked
+    # handicap so our net can sit next to Squabbit's for analysis.
+    # Official standings, points, and purse never read it.
+    if not handicap_mode and not await db.squabbit_net_official(DB_PATH, t):
+        return
+    locks = await db.list_tournament_handicaps(DB_PATH, t["id"])
+    pids = ({r["discord_id"] for r in await db.get_roster(DB_PATH, t["id"])}
+            if handicap_mode else set())
+    pids |= {c["player_discord_id"]
+             for c in await db.get_scorecards(DB_PATH, t["id"])
+             if c.get("player_discord_id")
+             and c["status"] in ("pending", "verified")}
+    for pid in sorted(pids - set(locks)):
+        profile = await db.get_gate_profile(DB_PATH, t["guild_id"], pid)
+        handicap = source = None
+        if profile and profile.get("golf_user_id"):
+            payload = await fetch_golfplus_pro_stats(profile["golf_user_id"])
+            value = payload.get("handicap") if isinstance(payload, dict) else None
+            if isinstance(value, (int, float)):
+                handicap, source = float(value), "golfplus"
+        if handicap is None and profile \
+                and profile.get("pro_handicap") is not None:
+            handicap, source = float(profile["pro_handicap"]), "last_known"
+        if handicap is None:
+            card = await db.get_player_card(DB_PATH, t["guild_id"], pid)
+            stats = (card or {}).get("stats") or {}
+            if stats.get("pro_handicap") is not None:
+                handicap = float(stats["pro_handicap"])
+                source = "last_known"
+        if handicap is not None:
+            await db.lock_tournament_handicap(
+                DB_PATH, t["id"], pid, handicap, source)
+
+
+async def _ensure_all_handicap_locks() -> None:
+    for t in await db.list_handicap_mode_tournaments(DB_PATH):
+        await _ensure_handicap_locks(t)
+
+
+async def _comparison_nets(t: dict) -> dict:
+    """{pid: {to_par, rounds}} our net for app-card players only.
+
+    Analysis only, while Squabbit is official: a player needs a
+    submitted gross card, a locked handicap, and an adjusted par for
+    that round; no card means no entry (the app shows a dash), never
+    a gross estimated back out of Squabbit's net. Completed events
+    only show this when locks already exist -- nothing is locked or
+    backfilled for history.
+    """
+    locks = await db.list_tournament_handicaps(DB_PATH, t["id"])
+    if not locks:
+        return {}
+    rounds = await db.list_rounds(DB_PATH, t["id"])
+    out = {}
+    latest = {}
+    for c in await db.get_scorecards(DB_PATH, t["id"]):
+        if c.get("player_discord_id") and c["status"] in ("pending", "verified"):
+            latest[(c["player_discord_id"], c.get("round_number") or 1)] = c
+    for r in rounds:
+        adj = (await lr.round_adjusted_par(DB_PATH, t, r))[0]
+        pars = _parse_pars(r.get("pars") or t.get("pars"))
+        if adj is None or not pars:
+            continue
+        for (pid, rn), c in latest.items():
+            if rn != r["round_number"] or pid not in locks:
+                continue
+            strokes = sl.course_handicap_strokes(
+                locks[pid]["handicap"], sum(pars), adj)
+            row = out.setdefault(pid, {"to_par": 0, "rounds": 0})
+            row["to_par"] += c["total"] - strokes - sum(pars)
+            row["rounds"] += 1
+    return out
+
+
+async def _handicap_admin_data(t: dict) -> dict:
+    locks = await db.list_tournament_handicaps(DB_PATH, t["id"])
+    players = {}
+    for r in await db.get_roster(DB_PATH, t["id"]):
+        players[r["discord_id"]] = r
+    for c in await db.get_scorecards(DB_PATH, t["id"]):
+        pid = c.get("player_discord_id")
+        if pid and pid not in players:
+            p = await db.get_player(DB_PATH, pid) or {}
+            players[pid] = {"discord_id": pid,
+                            "display_name": db.display_name_of(p, pid),
+                            "golfplus_handle": p.get("golfplus_handle")}
+    rounds = []
+    for r in await db.list_rounds(DB_PATH, t["id"]):
+        adj, override = await lr.round_adjusted_par(DB_PATH, t, r)
+        pars = _parse_pars(r.get("pars") or t.get("pars"))
+        rounds.append({
+            "round_number": r["round_number"],
+            "course": r.get("course") or t["course"],
+            "tee_position": r["tee_position"],
+            "pin_position": r["pin_position"],
+            "wind_strength": r["wind_strength"],
+            "green_speed": t["green_speed"],
+            "par": sum(pars) if pars else None,
+            "adjusted_par": adj, "adjusted_par_override": override,
+        })
+    return {
+        "tournament_id": t["id"], "league": t["league"],
+        "status": t["status"],
+        "mode": await db.tournament_scoring_mode(DB_PATH, t["id"]),
+        "squabbit_imports": len([
+            r for r in await db.list_imported_scores(DB_PATH, t["id"])
+            if r["to_par"] is not None]),
+        "rounds": rounds,
+        "players": [{
+            "discord_id": pid,
+            "display_name": p.get("display_name") or pid,
+            "golfplus_handle": p.get("golfplus_handle"),
+            "handicap": locks[pid]["handicap"] if pid in locks else None,
+            "handicap_source": locks[pid]["source"] if pid in locks else None,
+        } for pid, p in sorted(
+            players.items(),
+            key=lambda kv: (kv[1].get("golfplus_handle")
+                            or kv[1].get("display_name") or "").lower())],
+    }
+
+
+class ScoringModeUpdate(BaseModel):
+    mode: str
+
+
+class LockedHandicapUpdate(BaseModel):
+    handicap: float
+
+
+class AdjustedParUpdate(BaseModel):
+    round_number: int
+    adjusted_par: float | None = None  # None resets to the seeded value
+
+
+@app.get("/api/tournaments/{tournament_id}/handicap-admin")
+async def handicap_admin(tournament_id: int, user: AdminUser) -> dict:
+    t = await _tournament_or_404(tournament_id)
+    await _ensure_handicap_locks(t)
+    return await _handicap_admin_data(t)
+
+
+@app.put("/api/tournaments/{tournament_id}/scoring-mode")
+async def put_scoring_mode(tournament_id: int, body: ScoringModeUpdate,
+                           user: AdminUser) -> dict:
+    t = await _tournament_or_404(tournament_id)
+    if body.mode not in db.SCORING_MODES:
+        raise HTTPException(status_code=422, detail={
+            "code": "bad_scoring_mode", "message": "Unknown scoring mode."})
+    if body.mode == "alpenglow_handicap":
+        if t["league"] != "ggaccessible" or t["format"] != "stroke":
+            raise HTTPException(status_code=422, detail={
+                "code": "handicap_mode_not_available",
+                "message": "Alpenglow handicaps are for GGAccessible "
+                           "stroke-play tournaments."})
+        if t["status"] == "completed" or db.tournament_is_historical(t):
+            raise HTTPException(status_code=409, detail={
+                "code": "tournament_completed",
+                "message": "Past tournaments never change scoring."})
+    await db.set_tournament_scoring_mode(DB_PATH, t["id"], body.mode)
+    await _ensure_handicap_locks(t)
+    return await _handicap_admin_data(t)
+
+
+@app.put("/api/tournaments/{tournament_id}/handicaps/{player_id}")
+async def put_locked_handicap(tournament_id: int, player_id: str,
+                              body: LockedHandicapUpdate,
+                              user: AdminUser) -> dict:
+    t = await _tournament_or_404(tournament_id)
+    if not -20 <= body.handicap <= 54:
+        raise HTTPException(status_code=422, detail={
+            "code": "bad_handicap",
+            "message": "Handicap looks out of range (plus handicaps "
+                       "are negative, e.g. +6 is -6)."})
+    await db.set_tournament_handicap(
+        DB_PATH, t["id"], player_id, body.handicap, "admin")
+    await _reaward_completed_points(t)
+    return await _handicap_admin_data(t)
+
+
+@app.put("/api/tournaments/{tournament_id}/adjusted-par")
+async def put_adjusted_par(tournament_id: int, body: AdjustedParUpdate,
+                           user: AdminUser) -> dict:
+    t = await _tournament_or_404(tournament_id)
+    rounds = {r["round_number"]: r
+              for r in await db.list_rounds(DB_PATH, t["id"])}
+    r = rounds.get(body.round_number)
+    if r is None:
+        raise HTTPException(status_code=404, detail={
+            "code": "round_not_found", "message": "Round not found."})
+    setup = (r.get("course") or t["course"], r["tee_position"],
+             r["pin_position"], r["wind_strength"], t["green_speed"])
+    if body.adjusted_par is None:
+        await db.clear_adjusted_par_override(DB_PATH, *setup)
+    else:
+        if not 40 <= body.adjusted_par <= 110:
+            raise HTTPException(status_code=422, detail={
+                "code": "bad_adjusted_par",
+                "message": "Adjusted par looks out of range."})
+        await db.set_adjusted_par_override(
+            DB_PATH, *setup, body.adjusted_par)
+    await _reaward_completed_points(t)
+    return await _handicap_admin_data(t)
 
 
 @app.get("/api/tournaments/{tournament_id}/players")
@@ -7008,9 +7256,11 @@ async def matchplay_records(user: CurrentUser, format: str) -> dict:
 @app.get("/api/tournaments/{tournament_id}/leaderboard")
 async def leaderboard(tournament_id: int, user: CurrentUser) -> dict:
     t = await _tournament_or_404(tournament_id)
+    await _ensure_handicap_locks(t)
     pars = _parse_pars(t.get("pars"))
     rounds = await db.list_rounds(DB_PATH, t["id"])
     base = {
+        "scoring_mode": await db.tournament_scoring_mode(DB_PATH, t["id"]),
         "tournament_id": t["id"],
         "name": t["name"],
         "format": t["format"],
@@ -7048,6 +7298,15 @@ async def leaderboard(tournament_id: int, user: CurrentUser) -> dict:
         # Players who missed a closed round: shown in a DNF section, never
         # ranked (and excluded from season points via the ranked filter).
         dnf = await lr.dnf_rows(DB_PATH, t)
+        comparison = (
+            await _comparison_nets(t)
+            if base["scoring_mode"] == "standard"
+            and await db.squabbit_net_official(DB_PATH, t) else {})
+        base["comparison"] = bool(comparison) or (
+            base["scoring_mode"] == "standard"
+            and t.get("league") == "ggaccessible"
+            and await db.squabbit_net_official(DB_PATH, t)
+            and not db.tournament_is_historical(t))
 
         # Golf+ handles for the app's handle-first display rule. Fetched
         # here (api layer) rather than in leaderboard_render, which is
@@ -7075,6 +7334,14 @@ async def leaderboard(tournament_id: int, user: CurrentUser) -> dict:
                 "placeholder_id": c.get("placeholder_id"),
                 "is_placeholder": bool(c.get("is_placeholder")),
                 "total": c["total"],
+                "gross_total": c.get("gross_total"),
+                "handicap": c.get("handicap"),
+                "comparison_net_to_par": (
+                    comparison.get(c.get("player_discord_id"), {})
+                    .get("to_par")),
+                "comparison_rounds": (
+                    comparison.get(c.get("player_discord_id"), {})
+                    .get("rounds")),
                 "to_par": tp,
                 "to_par_display": sl.format_to_par(tp),
                 "status": "verified" if verified else c["status"],

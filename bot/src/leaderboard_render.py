@@ -135,6 +135,20 @@ def _partial_round_score(scores: list, pars: list[int] | None
     return total, to_par, thru
 
 
+async def _handicap_mode(db_path: str, t: dict) -> bool:
+    return (t.get("league") == "ggaccessible"
+            and await db.tournament_scoring_mode(db_path, t["id"])
+            == "alpenglow_handicap")
+
+
+async def round_adjusted_par(db_path: str, t: dict, r: dict):
+    """(adjusted_par or None, is_override) for a round's exact setup:
+    the round's course/tees/pins/wind, the tournament's green speed."""
+    return await db.get_adjusted_par(
+        db_path, r.get("course") or t["course"], r["tee_position"],
+        r["pin_position"], r["wind_strength"], t["green_speed"])
+
+
 async def dnf_rows(db_path: str, t: dict) -> list[dict]:
     """Real players and active placeholders who missed a closed round.
 
@@ -162,8 +176,11 @@ async def dnf_rows(db_path: str, t: dict) -> list[dict]:
         card_holders.add(pid)
         if c["status"] in ("pending", "verified"):
             completed.add((pid, rn))
-    imported = [r for r in await db.list_imported_scores(db_path, t["id"])
-                if r["to_par"] is not None and not r["suppressed"]]
+    # Alpenglow handicap mode: Squabbit net imports are not official
+    # scores, so they don't finish a round either.
+    imported = [] if await _handicap_mode(db_path, t) else [
+        r for r in await db.list_imported_scores(db_path, t["id"])
+        if r["to_par"] is not None and not r["suppressed"]]
     placeholder_done = set()
     for r in imported:
         if r.get("player_discord_id"):
@@ -225,7 +242,22 @@ async def _stroke_ranked(db_path: str, t: dict,
     play-in-order and DNF, because the player did play it.
     """
     net_official = await db.squabbit_net_official(db_path, t)
+    handicap_mode = await _handicap_mode(db_path, t)
     rounds = await db.list_rounds(db_path, t["id"])
+    # Alpenglow handicap mode (Cayden, 2026-12-13): submitted app
+    # gross cards become official net scores via the locked handicap
+    # and the round's adjusted par. Squabbit imports never rank (a
+    # different formula, no gross under them), live partial cards
+    # don't rank (whole-round strokes can't apply to part of a round),
+    # and a player with no locked handicap -- or a round with no
+    # adjusted par -- is simply unranked until an admin fixes it.
+    locks = (await db.list_tournament_handicaps(db_path, t["id"])
+             if handicap_mode else {})
+    adjusted = {}
+    if handicap_mode:
+        for r in rounds:
+            adjusted[r["round_number"]] = (
+                await round_adjusted_par(db_path, t, r))[0]
     cards = await db.get_scorecards(db_path, t["id"])
     pars_by_round = _pars_by_round(t, rounds)
     par_sum = {rn: (sum(p) if p else None)
@@ -240,7 +272,8 @@ async def _stroke_ranked(db_path: str, t: dict,
                                 {"cards": {}, "imported": {}})["cards"][rn] = c
     placeholders = {p["id"]: p for p in
                     await db.list_tournament_placeholders(db_path, t["id"])}
-    for r in await db.list_imported_scores(db_path, t["id"]):
+    for r in ([] if handicap_mode
+              else await db.list_imported_scores(db_path, t["id"])):
         if r["kind"] != "solo" or r["to_par"] is None or r["suppressed"]:
             continue
         if r.get("player_discord_id"):
@@ -274,7 +307,28 @@ async def _stroke_ranked(db_path: str, t: dict,
             c = data["cards"].get(rn)
             imp = data["imported"].get(rn)
             entry = None
-            if not net_official and c is not None \
+            if handicap_mode:
+                lock = locks.get(ident) if kind == "player" else None
+                adj = adjusted.get(rn)
+                if c is not None and c["status"] == "pending":
+                    pend_rounds += 1
+                if (c is not None and lock is not None and adj is not None
+                        and par_sum.get(rn) is not None
+                        and (c["status"] == "verified"
+                             or (c["status"] == "pending"
+                                 and include_pending))):
+                    strokes = sl.course_handicap_strokes(
+                        lock["handicap"], par_sum[rn], adj)
+                    net = c["total"] - strokes
+                    entry = {"round_number": rn, "total": net,
+                             "to_par": net - par_sum[rn],
+                             "gross_total": c["total"],
+                             "handicap_strokes": strokes,
+                             "handicap": lock["handicap"],
+                             "adjusted_par": adj,
+                             "status": c["status"], "thru": t["holes"],
+                             "source": "Alpenglow"}
+            elif not net_official and c is not None \
                     and c["status"] == "verified":
                 entry = {"round_number": rn, "total": c["total"],
                          "to_par": (c["total"] - par_sum[rn]
@@ -309,7 +363,13 @@ async def _stroke_ranked(db_path: str, t: dict,
             if entry is None:
                 detail.append({"round_number": rn, "total": None,
                                "to_par": None,
-                               "status": ("awaiting_squabbit"
+                               "status": ("missing_adjusted_par"
+                                          if handicap_mode and c
+                                          and adjusted.get(rn) is None
+                                          else "missing_handicap"
+                                          if handicap_mode and c
+                                          and locks.get(ident) is None
+                                          else "awaiting_squabbit"
                                           if net_official and c
                                           else c["status"] if c
                                           else "not_started"),
@@ -326,7 +386,7 @@ async def _stroke_ranked(db_path: str, t: dict,
             # all — the app appends the pending list after the
             # standings, where a straight-stroke total would read as
             # a ranking.
-            if data["cards"] and not net_official:
+            if data["cards"] and not net_official and not handicap_mode:
                 pending.append(max(data["cards"].values(),
                                    key=lambda c: c["submitted_at"]))
             continue
@@ -338,6 +398,11 @@ async def _stroke_ranked(db_path: str, t: dict,
             "name": name, "total": total, "to_par": to_par,
             "rounds_played": counted, "pending_rounds": pend_rounds,
             "on_course": on_course, "rounds": detail,
+            "gross_total": (sum(d["gross_total"] for d in detail
+                                if d.get("gross_total") is not None)
+                            if handicap_mode else None),
+            "handicap": (locks[ident]["handicap"]
+                         if handicap_mode and ident in locks else None),
             "_sort": (to_par if to_par is not None else total, total, name),
         })
     ranked.sort(key=lambda r: r.pop("_sort"))
@@ -382,8 +447,10 @@ async def _render_stroke(embed: discord.Embed, t: dict,
             if live_rounds:
                 thru = f" (thru {live_rounds[0]['thru']})"
         placeholder = " · Placeholder" if r.get("is_placeholder") else ""
+        gross = (f" (gross {r['gross_total']})"
+                 if r.get("gross_total") is not None else "")
         lines.append(f"**{i}.** {r['name']}{placeholder} — **{r['total']}**"
-                     f"{suffix}{thru}"
+                     f"{suffix}{gross}{thru}"
                      f"{prog}{mark}")
         if multi:
             bits = []

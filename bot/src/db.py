@@ -1082,6 +1082,39 @@ CREATE TABLE IF NOT EXISTS placeholder_season_points(
   transferred_to TEXT,
   UNIQUE(season_id, tournament_id, placeholder_id)
 );
+-- Alpenglow course-adjusted handicaps (Cayden, 2026-12-13). The mode
+-- lives in its own table: no row = 'standard' (today's behavior,
+-- including Squabbit-net-official GGAccessible), so shipping this
+-- changes nothing live. Adjusted pars themselves ship in code
+-- (src/adjusted_pars.json, imported by tools/import_adjusted_pars.py);
+-- only admin corrections are stored here, so a re-import can never
+-- overwrite a correction -- resetting deletes the override row.
+CREATE TABLE IF NOT EXISTS tournament_scoring_modes(
+  tournament_id INTEGER PRIMARY KEY
+    REFERENCES tournaments(id) ON DELETE CASCADE,
+  mode TEXT NOT NULL CHECK(mode IN ('standard','alpenglow_handicap')),
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS adjusted_par_overrides(
+  course TEXT NOT NULL,
+  tee_position TEXT NOT NULL,
+  pin_position TEXT NOT NULL,
+  wind_strength TEXT NOT NULL,
+  green_speed TEXT NOT NULL,
+  adjusted_par REAL NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(course, tee_position, pin_position, wind_strength, green_speed)
+);
+CREATE TABLE IF NOT EXISTS tournament_handicaps(
+  tournament_id INTEGER NOT NULL
+    REFERENCES tournaments(id) ON DELETE CASCADE,
+  player_discord_id TEXT NOT NULL,
+  handicap REAL NOT NULL,
+  source TEXT NOT NULL,
+  locked_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(tournament_id, player_discord_id)
+);
 """
 
 
@@ -10400,6 +10433,12 @@ async def squabbit_net_official(db_path, tournament) -> bool:
     """
     if not tournament or tournament.get("league") != "ggaccessible":
         return False
+    if await tournament_scoring_mode(db_path, tournament["id"]) \
+            == "alpenglow_handicap":
+        # Our own handicap mode (2026-12-13): app gross cards become
+        # official net scores; Squabbit's differently-formula'd net
+        # imports stay stored but never rank.
+        return False
     if await get_squabbit_source(db_path, tournament["id"]) is not None:
         return True
     row = await _fetchone(
@@ -10558,3 +10597,133 @@ async def record_final_standings_points(db_path, season_id, tournament_id,
                  r["position"], r["points"]))
             count += n
     return count
+
+
+# ---------------------------------------------------------------------------
+# Alpenglow course-adjusted handicaps (Cayden, 2026-12-13)
+
+SCORING_MODES = ("standard", "alpenglow_handicap")
+_ADJUSTED_PARS_CACHE = None
+
+
+def seeded_adjusted_pars() -> dict:
+    """Adjusted pars shipped in code (src/adjusted_pars.json).
+
+    {course: {"tee|pin|wind|green": all-18 adjusted par}} with app
+    codes (red/white/black pins, severe = the site's High wind).
+    Imported from vrgolfstats.com by tools/import_adjusted_pars.py;
+    production gets the data with the deploy, no shell step. A
+    missing/unreadable file yields {} -- handicap mode then fails
+    safe per round instead of inventing a number.
+    """
+    global _ADJUSTED_PARS_CACHE
+    if _ADJUSTED_PARS_CACHE is None:
+        try:
+            path = os.path.join(os.path.dirname(__file__),
+                                "adjusted_pars.json")
+            with open(path, encoding="utf-8") as f:
+                _ADJUSTED_PARS_CACHE = json.load(f).get("courses", {})
+        except (OSError, ValueError, AttributeError):
+            _ADJUSTED_PARS_CACHE = {}
+    return _ADJUSTED_PARS_CACHE
+
+
+async def tournament_scoring_mode(db_path, tournament_id) -> str:
+    row = await _fetchone(
+        db_path,
+        "SELECT mode FROM tournament_scoring_modes WHERE tournament_id = ?",
+        (tournament_id,))
+    return row["mode"] if row else "standard"
+
+
+async def set_tournament_scoring_mode(db_path, tournament_id, mode) -> str:
+    if mode not in SCORING_MODES:
+        raise ValueError(f"Unknown scoring mode '{mode}'")
+    await _execute(
+        db_path,
+        "INSERT INTO tournament_scoring_modes (tournament_id, mode, updated_at)"
+        " VALUES (?,?,?) ON CONFLICT(tournament_id) DO UPDATE SET"
+        " mode = excluded.mode, updated_at = excluded.updated_at",
+        (tournament_id, mode, utcnow_iso()))
+    return mode
+
+
+async def get_adjusted_par(db_path, course, tee, pin, wind, green):
+    """(adjusted_par or None, is_admin_override) for one exact setup."""
+    row = await _fetchone(
+        db_path,
+        "SELECT adjusted_par FROM adjusted_par_overrides WHERE course = ?"
+        " AND tee_position = ? AND pin_position = ? AND wind_strength = ?"
+        " AND green_speed = ?",
+        (course, tee, pin, wind, green))
+    if row is not None:
+        return float(row["adjusted_par"]), True
+    value = seeded_adjusted_pars().get(course, {}).get(
+        f"{tee}|{pin}|{wind}|{green}")
+    return (float(value) if value is not None else None), False
+
+
+async def set_adjusted_par_override(db_path, course, tee, pin, wind,
+                                    green, adjusted_par) -> None:
+    await _execute(
+        db_path,
+        "INSERT INTO adjusted_par_overrides (course, tee_position,"
+        " pin_position, wind_strength, green_speed, adjusted_par, updated_at)"
+        " VALUES (?,?,?,?,?,?,?) ON CONFLICT(course, tee_position,"
+        " pin_position, wind_strength, green_speed) DO UPDATE SET"
+        " adjusted_par = excluded.adjusted_par,"
+        " updated_at = excluded.updated_at",
+        (course, tee, pin, wind, green, float(adjusted_par), utcnow_iso()))
+
+
+async def clear_adjusted_par_override(db_path, course, tee, pin, wind,
+                                      green) -> None:
+    await _execute(
+        db_path,
+        "DELETE FROM adjusted_par_overrides WHERE course = ?"
+        " AND tee_position = ? AND pin_position = ? AND wind_strength = ?"
+        " AND green_speed = ?",
+        (course, tee, pin, wind, green))
+
+
+async def list_tournament_handicaps(db_path, tournament_id) -> dict:
+    """{player_discord_id: row} of handicaps locked for a tournament."""
+    rows = await _fetchall(
+        db_path,
+        "SELECT * FROM tournament_handicaps WHERE tournament_id = ?",
+        (tournament_id,))
+    return {r["player_discord_id"]: r for r in rows}
+
+
+async def set_tournament_handicap(db_path, tournament_id, player_id,
+                                  handicap, source) -> None:
+    now = utcnow_iso()
+    await _execute(
+        db_path,
+        "INSERT INTO tournament_handicaps (tournament_id,"
+        " player_discord_id, handicap, source, locked_at, updated_at)"
+        " VALUES (?,?,?,?,?,?) ON CONFLICT(tournament_id, player_discord_id)"
+        " DO UPDATE SET handicap = excluded.handicap,"
+        " source = excluded.source, updated_at = excluded.updated_at",
+        (tournament_id, str(player_id), float(handicap), source, now, now))
+
+
+async def lock_tournament_handicap(db_path, tournament_id, player_id,
+                                   handicap, source) -> bool:
+    """Lock only when absent (idempotent); True when this call locked it."""
+    _, n = await _execute(
+        db_path,
+        "INSERT OR IGNORE INTO tournament_handicaps (tournament_id,"
+        " player_discord_id, handicap, source, locked_at, updated_at)"
+        " VALUES (?,?,?,?,?,?)",
+        (tournament_id, str(player_id), float(handicap), source,
+         utcnow_iso(), utcnow_iso()))
+    return bool(n)
+
+
+async def list_handicap_mode_tournaments(db_path) -> list[dict]:
+    return await _fetchall(
+        db_path,
+        "SELECT t.* FROM tournaments t JOIN tournament_scoring_modes m"
+        " ON m.tournament_id = t.id WHERE m.mode = 'alpenglow_handicap'"
+        " AND t.league = 'ggaccessible' AND t.status != 'completed'")

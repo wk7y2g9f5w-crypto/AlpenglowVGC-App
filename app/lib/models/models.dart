@@ -12,6 +12,18 @@ String golferDisplayName(String displayName, String? golfplusHandle) {
   return handle.isNotEmpty ? handle : displayName;
 }
 
+/// A handicap as golfers write it. The stored sign is negative for
+/// a plus handicap, so -6 reads +6 and a plain 10 reads 10, with no
+/// trailing zeros (6.50 reads 6.5).
+String formatHandicap(double handicap) {
+  var s = handicap.abs().toStringAsFixed(2);
+  while (s.contains('.') && s.endsWith('0')) {
+    s = s.substring(0, s.length - 1);
+  }
+  if (s.endsWith('.')) s = s.substring(0, s.length - 1);
+  return handicap < 0 ? '+$s' : s;
+}
+
 /// One rostered player with an optional Golf+ handle, as sent by the API's
 /// app-only enrichment (api/main.py `_player_with_handle`).
 class RosterMember {
@@ -1028,6 +1040,19 @@ class LeaderboardEntry {
   String? get total => raw['total']?.toString();
   String? get toPar => raw['to_par']?.toString() ?? raw['toPar']?.toString();
 
+  /// Alpenglow handicap fields. In alpenglow_handicap mode [total]
+  /// and [toPar] are already the official net score and [grossTotal]
+  /// is only the small secondary number. In standard mode with the
+  /// comparison turned on, [comparisonNetToPar] is our app-cards-only
+  /// net beside the official Squabbit score; null = no comparison
+  /// score for this player (shown as a dash). [handicap] keeps the
+  /// stored sign: negative = a plus handicap (-6 displays as +6).
+  int? get grossTotal => (raw['gross_total'] as num?)?.toInt();
+  double? get handicap => (raw['handicap'] as num?)?.toDouble();
+  int? get comparisonNetToPar =>
+      (raw['comparison_net_to_par'] as num?)?.toInt();
+  int? get comparisonRounds => (raw['comparison_rounds'] as num?)?.toInt();
+
   /// Multi-round fields: how many rounds this entry has completed, out of
   /// the tournament's round count, plus the per-round breakdown.
   int? get roundsPlayed => (raw['rounds_played'] as num?)?.toInt();
@@ -1054,7 +1079,23 @@ class LeaderboardData {
   final List<LeaderboardEntry> entries;
   final List<LeaderboardEntry> dnf;
 
-  const LeaderboardData({required this.entries, required this.dnf});
+  /// 'standard' (the normal leaderboard, Squabbit official where it
+  /// is used) or 'alpenglow_handicap' (app cards only, net official).
+  /// Older payloads without the field are standard.
+  final String scoringMode;
+
+  /// Standard mode only: show our Alpenglow net beside the official
+  /// Squabbit score, for comparison only.
+  final bool comparison;
+
+  const LeaderboardData({
+    required this.entries,
+    required this.dnf,
+    this.scoringMode = 'standard',
+    this.comparison = false,
+  });
+
+  bool get isAlpenglowHandicap => scoringMode == 'alpenglow_handicap';
 }
 
 /// One row of the season points standings
