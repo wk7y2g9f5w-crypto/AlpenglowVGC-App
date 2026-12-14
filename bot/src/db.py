@@ -656,6 +656,50 @@ CREATE TABLE IF NOT EXISTS gate_board(
   message_id TEXT NOT NULL
 );
 
+-- GGA invite tracking (Cayden, 2026-12-14): clean start, no historical
+-- invite uses credited. invite_cache is the last invite snapshot the bot
+-- saw (re-baselined without credit on every startup, so joins/uses while
+-- the bot was down are never guessed at). invite_attributions holds ONE
+-- row per (guild, member) ever seen joining after tracking went live --
+-- inviter_id NULL means unknown or admin-removed, and the row persisting
+-- is what makes leave/rejoin count once and an admin removal stick.
+-- A credit only counts on the leaderboard once the member also has a
+-- gate_profiles row in the same guild (verified through the gate).
+CREATE TABLE IF NOT EXISTS invite_cache(
+  guild_id TEXT NOT NULL,
+  code TEXT NOT NULL,
+  inviter_id TEXT,
+  inviter_name TEXT,
+  uses INTEGER NOT NULL DEFAULT 0,
+  max_uses INTEGER NOT NULL DEFAULT 0,
+  deleted_at TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (guild_id, code)
+);
+CREATE TABLE IF NOT EXISTS invite_attributions(
+  guild_id TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  inviter_id TEXT,
+  inviter_name TEXT,
+  invite_code TEXT,
+  source TEXT NOT NULL
+    CHECK(source IN ('join','unknown','admin','admin_removed')),
+  joined_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (guild_id, member_id)
+);
+CREATE TABLE IF NOT EXISTS invite_board(
+  guild_id TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL,
+  message_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS invite_tracking_status(
+  guild_id TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
+
 -- GGA trading cards (Cayden, 2026-12-09): one card per player per
 -- card-season ("S1" is a trading-card season, NOT an Alpenglow season
 -- id). Serials are sequential per card-season (GGA-S1-0001, ...),
@@ -2724,6 +2768,209 @@ async def clear_gate_board(db_path, guild_id) -> None:
         db_path, "DELETE FROM gate_board WHERE guild_id = ?",
         (str(guild_id),),
     )
+
+
+# ------------------------------------------------------------ invite tracking
+# GGA invite tracking (Cayden, 2026-12-14). See the SCHEMA comment: clean
+# start, one attribution row per member ever, credit counts only once the
+# member verifies through the gate. The Discord-side logic (diffing
+# invites, the live board, commands) lives in src/cogs/invites.py.
+async def get_invite_cache(db_path, guild_id) -> dict:
+    """Last invite snapshot for a guild, keyed by invite code."""
+    rows = await _fetchall(
+        db_path, "SELECT * FROM invite_cache WHERE guild_id = ?",
+        (str(guild_id),))
+    return {r["code"]: r for r in rows}
+
+
+async def replace_invite_cache(db_path, guild_id, invites) -> None:
+    """Replace a guild's invite snapshot with `invites` (dicts with
+    code / inviter_id / inviter_name / uses / max_uses) in one
+    transaction. Used for the startup baseline and after every join —
+    the fetched list becomes the new truth, deleted rows included."""
+    now = utcnow_iso()
+    async with _connect(db_path) as con:
+        await con.execute("DELETE FROM invite_cache WHERE guild_id = ?",
+                          (str(guild_id),))
+        for inv in invites:
+            await con.execute(
+                "INSERT OR REPLACE INTO invite_cache"
+                " (guild_id, code, inviter_id, inviter_name, uses,"
+                " max_uses, deleted_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,NULL,?)",
+                (str(guild_id), inv["code"],
+                 str(inv["inviter_id"]) if inv.get("inviter_id") else None,
+                 inv.get("inviter_name"), int(inv.get("uses") or 0),
+                 int(inv.get("max_uses") or 0), now))
+        await con.commit()
+
+
+async def upsert_invite_cache(db_path, guild_id, invite) -> None:
+    """Record one newly created invite (or refresh a known one)."""
+    await _execute(
+        db_path,
+        "INSERT INTO invite_cache"
+        " (guild_id, code, inviter_id, inviter_name, uses, max_uses,"
+        " deleted_at, updated_at) VALUES (?,?,?,?,?,?,NULL,?)"
+        " ON CONFLICT(guild_id, code) DO UPDATE SET"
+        " inviter_id = excluded.inviter_id,"
+        " inviter_name = excluded.inviter_name,"
+        " uses = excluded.uses, max_uses = excluded.max_uses,"
+        " deleted_at = NULL, updated_at = excluded.updated_at",
+        (str(guild_id), invite["code"],
+         str(invite["inviter_id"]) if invite.get("inviter_id") else None,
+         invite.get("inviter_name"), int(invite.get("uses") or 0),
+         int(invite.get("max_uses") or 0), utcnow_iso()))
+
+
+async def mark_invite_deleted(db_path, guild_id, code) -> None:
+    """Mark a cached invite deleted WITHOUT dropping the row.
+
+    A single-use invite's delete event can arrive before the member-join
+    event it caused; keeping the row (with deleted_at set) lets the join
+    diff still see it as the invite that disappeared. The next snapshot
+    replace clears it for good.
+    """
+    await _execute(
+        db_path,
+        "UPDATE invite_cache SET deleted_at = ?, updated_at = ?"
+        " WHERE guild_id = ? AND code = ?",
+        (utcnow_iso(), utcnow_iso(), str(guild_id), code))
+
+
+async def get_invite_attribution(db_path, guild_id, member_id) -> dict | None:
+    return await _fetchone(
+        db_path,
+        "SELECT * FROM invite_attributions"
+        " WHERE guild_id = ? AND member_id = ?",
+        (str(guild_id), str(member_id)))
+
+
+async def record_invite_join(db_path, guild_id, member_id, inviter_id=None,
+                             inviter_name=None, invite_code=None) -> bool:
+    """Record a member's first tracked join. Returns False (and changes
+    nothing) when a row already exists — leave/rejoin counts once, an
+    unknown first join stays unknown, and an admin removal sticks until
+    an admin sets a credit again."""
+    now = utcnow_iso()
+    _, rowcount = await _execute(
+        db_path,
+        "INSERT OR IGNORE INTO invite_attributions"
+        " (guild_id, member_id, inviter_id, inviter_name, invite_code,"
+        " source, joined_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        (str(guild_id), str(member_id),
+         str(inviter_id) if inviter_id else None,
+         inviter_name if inviter_id else None,
+         invite_code if inviter_id else None,
+         "join" if inviter_id else "unknown", now, now))
+    return rowcount > 0
+
+
+async def set_invite_credit(db_path, guild_id, member_id, inviter_id,
+                            inviter_name=None) -> None:
+    """Admin correction: credit `inviter_id` for `member_id`, creating
+    the row when the join was never tracked (joined before tracking, or
+    while the bot was down)."""
+    now = utcnow_iso()
+    await _execute(
+        db_path,
+        "INSERT INTO invite_attributions"
+        " (guild_id, member_id, inviter_id, inviter_name, invite_code,"
+        " source, joined_at, updated_at) VALUES (?,?,?,?,NULL,'admin',?,?)"
+        " ON CONFLICT(guild_id, member_id) DO UPDATE SET"
+        " inviter_id = excluded.inviter_id,"
+        " inviter_name = excluded.inviter_name,"
+        " invite_code = NULL, source = 'admin',"
+        " updated_at = excluded.updated_at",
+        (str(guild_id), str(member_id), str(inviter_id), inviter_name,
+         now, now))
+
+
+async def remove_invite_credit(db_path, guild_id, member_id) -> None:
+    """Admin correction: nobody gets credit for `member_id`. The row is
+    kept with source 'admin_removed' so a later rejoin never silently
+    re-credits anyone."""
+    now = utcnow_iso()
+    await _execute(
+        db_path,
+        "INSERT INTO invite_attributions"
+        " (guild_id, member_id, inviter_id, inviter_name, invite_code,"
+        " source, joined_at, updated_at)"
+        " VALUES (?,?,NULL,NULL,NULL,'admin_removed',?,?)"
+        " ON CONFLICT(guild_id, member_id) DO UPDATE SET"
+        " inviter_id = NULL, inviter_name = NULL, invite_code = NULL,"
+        " source = 'admin_removed', updated_at = excluded.updated_at",
+        (str(guild_id), str(member_id), now, now))
+
+
+async def invite_leaderboard(db_path, guild_id) -> list[dict]:
+    """Verified-only inviters leaderboard for a guild.
+
+    A credit counts ONLY once the invited member has a gate_profiles row
+    in the same guild — never verify, no credit, and verification makes
+    an existing attribution count with no extra bookkeeping. Display
+    name prefers the inviter's own gate Golf+ username, else the name
+    stored at attribution time. Count desc, then name, then id — ties
+    are deterministic.
+    """
+    return await _fetchall(
+        db_path,
+        "SELECT a.inviter_id AS inviter_id,"
+        " COALESCE(gp.golf_username, MAX(a.inviter_name), a.inviter_id)"
+        "   AS display_name,"
+        " COUNT(*) AS verified_count"
+        " FROM invite_attributions a"
+        " JOIN gate_profiles invited"
+        "   ON invited.guild_id = a.guild_id"
+        "  AND invited.discord_id = a.member_id"
+        " LEFT JOIN gate_profiles gp"
+        "   ON gp.guild_id = a.guild_id AND gp.discord_id = a.inviter_id"
+        " WHERE a.guild_id = ? AND a.inviter_id IS NOT NULL"
+        " GROUP BY a.inviter_id, gp.golf_username"
+        " ORDER BY verified_count DESC, LOWER(display_name) ASC,"
+        " a.inviter_id ASC",
+        (str(guild_id),))
+
+
+async def get_invite_board(db_path, guild_id) -> dict | None:
+    return await _fetchone(
+        db_path, "SELECT * FROM invite_board WHERE guild_id = ?",
+        (str(guild_id),))
+
+
+async def set_invite_board(db_path, guild_id, channel_id, message_id) -> None:
+    await _execute(
+        db_path,
+        "INSERT INTO invite_board (guild_id, channel_id, message_id)"
+        " VALUES (?,?,?)"
+        " ON CONFLICT(guild_id) DO UPDATE SET"
+        " channel_id = excluded.channel_id, message_id = excluded.message_id",
+        (str(guild_id), str(channel_id), str(message_id)))
+
+
+async def clear_invite_board(db_path, guild_id) -> None:
+    await _execute(
+        db_path, "DELETE FROM invite_board WHERE guild_id = ?",
+        (str(guild_id),))
+
+
+async def get_invite_tracking_status(db_path, guild_id) -> dict | None:
+    return await _fetchone(
+        db_path,
+        "SELECT * FROM invite_tracking_status WHERE guild_id = ?",
+        (str(guild_id),))
+
+
+async def set_invite_tracking_status(db_path, guild_id, status,
+                                     detail="") -> None:
+    await _execute(
+        db_path,
+        "INSERT INTO invite_tracking_status"
+        " (guild_id, status, detail, updated_at) VALUES (?,?,?,?)"
+        " ON CONFLICT(guild_id) DO UPDATE SET"
+        " status = excluded.status, detail = excluded.detail,"
+        " updated_at = excluded.updated_at",
+        (str(guild_id), status, detail or "", utcnow_iso()))
 
 
 # ------------------------------------------------------------ trading cards

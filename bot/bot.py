@@ -2,7 +2,12 @@
 
 Guild-scoped slash command sync when GUILD_ID is set (instant registration
 while testing), otherwise global sync.
-No privileged intents required.
+
+GGA invite tracking (2026-12-14) wants the privileged Server Members
+intent for on_member_join. It is requested, but never required: if the
+Developer Portal has it off, startup falls back to default intents and
+the whole bot still runs — only invite tracking stays inactive, and
+/invite-status says exactly what to enable. See start_bot().
 """
 import asyncio
 import os
@@ -25,6 +30,7 @@ COGS = [
     "src.cogs.profile",
     "src.cogs.onboarding",
     "src.cogs.gate",
+    "src.cogs.invites",
     "src.cogs.seasons",
     "src.cogs.stats",
     "src.cogs.guides",
@@ -32,14 +38,28 @@ COGS = [
 ]
 
 
+def make_intents(members: bool = True) -> discord.Intents:
+    """Default intents, plus Server Members when asked.
+
+    discord.Intents.default() (2.7.1) already has invites and guilds;
+    members is the one privileged intent invite tracking needs, and no
+    other privileged intent is ever requested — so a
+    PrivilegedIntentsRequired at connect can only mean members is off
+    in the portal.
+    """
+    intents = discord.Intents.default()
+    intents.members = members
+    return intents
+
+
 class TournamentBot(commands.Bot):
-    def __init__(self):
+    def __init__(self, intents=None):
         # Route through the egress proxy when one is configured (sandboxed envs).
         # aiohttp reads proxy credentials straight from the URL userinfo.
         proxy_url = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
         super().__init__(
             command_prefix="!",
-            intents=discord.Intents.default(),  # no privileged intents needed
+            intents=intents if intents is not None else make_intents(),
             help_command=None,
             proxy=proxy_url,
         )
@@ -54,7 +74,10 @@ class TournamentBot(commands.Bot):
             self.tree.copy_global_to(guild=guild)
             synced = await self.tree.sync(guild=guild)
             print(f"Synced {len(synced)} commands to guild {config.GUILD_ID}")
-            # The gate also lives in GGA — but ONLY the two gate commands.
+            # The gate also lives in GGA — but ONLY the two gate commands,
+            # plus the invite commands, which are guild-scoped to GGA in
+            # src/cogs/invites.py (@app_commands.guilds) so they are
+            # already in GGA's mapping and never copied to Alpenglow.
             # A guild sync sends just that guild's mapping (global commands
             # are not included), so the rest of the tree stays
             # Alpenglow-only. If GGA sync fails the bot still starts;
@@ -68,7 +91,7 @@ class TournamentBot(commands.Bot):
                     if cmd is not None:
                         self.tree.add_command(cmd, guild=gga)
                 synced_gga = await self.tree.sync(guild=gga)
-                print(f"Synced {len(synced_gga)} gate commands to guild "
+                print(f"Synced {len(synced_gga)} gate+invite commands to guild "
                       f"{gc.GGA_GUILD_ID}")
             except Exception as e:  # noqa: BLE001 - GGA sync is best-effort
                 print(f"GGA gate sync failed: {e}")
@@ -101,13 +124,47 @@ class TournamentBot(commands.Bot):
                 print(f"guide startup failed for guild {guild.id}: {e}")
 
 
+async def start_bot(token, bot_factory=None):
+    """Start with the Server Members intent; fall back without it.
+
+    Verified against the installed discord.py 2.7.1: a gateway close
+    4014 (privileged intents not enabled in the portal) is re-raised
+    from Client.connect() as discord.PrivilegedIntentsRequired — it does
+    not reconnect-loop. So the fallback is a fresh bot on default
+    intents: the existing bot must never die because invite tracking's
+    intent is off. The invites cog sees intents.members False, persists
+    intent_missing, and /invite-status names the exact portal switch.
+    bot_factory is injectable so tests can drive the selection logic.
+    """
+    factory = bot_factory or (lambda intents: TournamentBot(intents=intents))
+    try:
+        bot = factory(make_intents(members=True))
+        async with bot:
+            await bot.start(token)
+    except discord.PrivilegedIntentsRequired:
+        # setup_hook already ran on the failed bot, so its cog loops are
+        # started; unload them or they would run alongside the fallback
+        # bot's (duplicate Squabbit syncs, reminders, outbox drains).
+        for ext in list(getattr(bot, "extensions", {}) or {}):
+            try:
+                await bot.unload_extension(ext)
+            except Exception:  # noqa: BLE001 - fallback must still start
+                pass
+        print("Server Members intent is NOT enabled in the Discord "
+              "Developer Portal (app > Bot > Privileged Gateway Intents "
+              "> Server Members Intent). Starting without it: everything "
+              "works except GGA invite tracking, which stays inactive "
+              "until it is enabled and the bot is restarted/redeployed.")
+        bot = factory(make_intents(members=False))
+        async with bot:
+            await bot.start(token)
+
+
 async def main():
     if not config.DISCORD_TOKEN:
         print("ERROR: DISCORD_TOKEN is not set. Copy .env.example to .env and fill it in.")
         sys.exit(1)
-    bot = TournamentBot()
-    async with bot:
-        await bot.start(config.DISCORD_TOKEN)
+    await start_bot(config.DISCORD_TOKEN)
 
 
 if __name__ == "__main__":

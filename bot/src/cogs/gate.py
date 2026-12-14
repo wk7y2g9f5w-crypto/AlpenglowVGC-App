@@ -549,6 +549,20 @@ async def handle_verification(interaction: discord.Interaction,
             await refresh_gate_board(bot, guild)
     except Exception:
         pass
+    # GGA inviters leaderboard (Cayden, 2026-12-14): verification is the
+    # moment an invite credit starts counting, so the live board edits
+    # in place right away. Local import — invites.py imports this module
+    # for the admin check. Best-effort, same as above.
+    try:
+        bot = getattr(interaction, "client", None)
+        guild = getattr(interaction, "guild", None)
+        if (bot is not None and guild is not None
+                and str(guild.id) == gc.GGA_GUILD_ID):
+            from src.cogs import invites as invites_mod
+
+            await invites_mod.refresh_invite_board(bot, guild)
+    except Exception:
+        pass
 
 
 class GateModal(discord.ui.Modal, title="Verify your Golf+ account"):

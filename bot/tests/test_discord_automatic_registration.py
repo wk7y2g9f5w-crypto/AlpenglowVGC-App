@@ -25,7 +25,7 @@ from src.cogs import tournaments as tc  # noqa: E402
 COG_MODULES = [
     "tournaments", "registration", "teetimes", "scoring", "leaderboard",
     "matches", "sidequests", "teesheet", "profile", "onboarding", "gate",
-    "seasons", "stats", "guides",
+    "seasons", "stats", "guides", "invites",
 ]
 
 
