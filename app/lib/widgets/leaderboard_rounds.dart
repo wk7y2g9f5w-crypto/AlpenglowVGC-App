@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/models.dart';
 import '../services/api_client.dart';
+import 'common.dart';
 import 'player_name.dart';
 import 'score_badge.dart';
 
@@ -22,6 +23,37 @@ String formatLeaderboardToPar(int? toPar) {
   if (toPar == null) return '–';
   if (toPar == 0) return 'E';
   return toPar > 0 ? '+$toPar' : '$toPar';
+}
+
+/// The dates, kept on the Leaderboard tab itself (Cayden, 2026-12-15:
+/// he opened the past Cliffs board "to eyeball the scores and dates",
+/// but the course header that carries the dates collapses away on
+/// this tab). Tournament range first, then each round's window when
+/// there is more than one round. Plain wrapping text, so a 360px
+/// phone just takes a second line instead of overflowing.
+class TournamentDatesLine extends StatelessWidget {
+  final Tournament tournament;
+
+  const TournamentDatesLine({super.key, required this.tournament});
+
+  @override
+  Widget build(BuildContext context) {
+    final rounds = tournament.rounds
+        .where((r) => r.datesSummary.isNotEmpty)
+        .toList();
+    final text = [
+      formatDateRange(tournament.startDate, tournament.endDate),
+      if (rounds.length > 1)
+        for (final r in rounds) 'R${r.roundNumber} ${r.datesSummary}',
+    ].join(' · ');
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+      child: Text(
+        text,
+        style: TextStyle(fontSize: 12.5, color: Colors.grey.shade700),
+      ),
+    );
+  }
 }
 
 int? _asInt(dynamic v) => (v as num?)?.toInt();

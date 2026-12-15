@@ -699,4 +699,51 @@ void main() {
     expect(find.textContaining('Enter'), findsNothing); // never score entry
     expect(tester.takeException(), isNull);
   });
+
+  // Cayden, 2026-12-15: the past Cliffs board, opened "to eyeball
+  // the scores and dates" — the header collapses on this tab, so the
+  // dates ride on the leaderboard itself.
+  testWidgets('dates line at 360: range plus round windows', (tester) async {
+    tester.view.physicalSize = const Size(360, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TournamentDatesLine(
+            tournament: Tournament(
+              id: '56',
+              name: 'Cliffs',
+              league: 'gga_teams',
+              status: 'registration_open',
+              startDate: '2026-12-05',
+              endDate: '2026-12-10',
+              registered: true,
+              numRounds: 2,
+              rounds: [
+                TournamentRound(
+                  roundNumber: 1,
+                  startDate: '2026-12-05',
+                  endDate: '2026-12-07',
+                ),
+                TournamentRound(
+                  roundNumber: 2,
+                  startDate: '2026-12-08',
+                  endDate: '2026-12-10',
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull, reason: 'overflow at 360');
+    expect(
+      find.text(
+        '2026-12-05 → 2026-12-10 · R1 Dec 5 – Dec 7 · R2 Dec 8 – Dec 10',
+      ),
+      findsOneWidget,
+    );
+  });
 }

@@ -1465,6 +1465,9 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
             },
           ),
         ),
+        // The header with the dates collapses on this tab, so the
+        // tournament view carries its own small date line.
+        if (_view == 0) TournamentDatesLine(tournament: widget.tournament),
         Expanded(child: _view == 0 ? _tournamentView() : _seasonView()),
       ],
     );
