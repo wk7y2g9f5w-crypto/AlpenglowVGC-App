@@ -161,7 +161,10 @@ def main():
     roles = api_get(f"/guilds/{GUILD_ID}/roles")
     role_by_id = {r["id"]: r for r in roles}
 
-    me = api_get(f"/guilds/{GUILD_ID}/members/@me")
+    # Guild member endpoints need a real snowflake; "@me" is only valid
+    # on /users/@me (production 400, 2026-12-15).
+    bot_user = api_get("/users/@me")
+    me = api_get(f"/guilds/{GUILD_ID}/members/{bot_user['id']}")
     perms = int(role_by_id.get(GUILD_ID, {}).get("permissions", "0"))
     for rid in me.get("roles", []):
         perms |= int(role_by_id.get(rid, {}).get("permissions", "0"))
