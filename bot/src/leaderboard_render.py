@@ -223,6 +223,7 @@ async def dnf_rows(db_path: str, t: dict) -> list[dict]:
 async def _stroke_ranked(db_path: str, t: dict,
                          include_in_progress: bool = False,
                          include_pending: bool = True,
+                         include_dnf: bool = False,
                          ) -> tuple[list[dict], list[dict]]:
     """Stroke leaderboard merging app cards and Squabbit final scores.
 
@@ -240,6 +241,13 @@ async def _stroke_ranked(db_path: str, t: dict,
     the top-three snapshot). A round played only in the app shows as
     awaiting its Squabbit score; it still counts as played for
     play-in-order and DNF, because the player did play it.
+
+    DNF players are left out entirely unless include_dnf — the app
+    asks for them so a DNF row can still show (and open) the rounds
+    that player did play, resolved by exactly these rules, then
+    partitions them back out of the standings itself. Every other
+    caller (Discord board, points, purse, leader) keeps the default
+    and sees no change.
     """
     net_official = await db.squabbit_net_official(db_path, t)
     handicap_mode = await _handicap_mode(db_path, t)
@@ -292,8 +300,9 @@ async def _stroke_ranked(db_path: str, t: dict,
                         if d.get("placeholder_id")}
     ranked, pending = [], []
     for (kind, ident), data in participants.items():
-        if (kind == "player" and ident in dnf_players) or \
-                (kind == "placeholder" and ident in dnf_placeholders):
+        if not include_dnf and (
+                (kind == "player" and ident in dnf_players) or
+                (kind == "placeholder" and ident in dnf_placeholders)):
             continue
         if kind == "player":
             player = await db.get_player(db_path, ident)

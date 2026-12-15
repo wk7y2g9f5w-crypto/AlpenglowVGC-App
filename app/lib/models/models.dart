@@ -1165,6 +1165,12 @@ class LeaderboardEntry {
   String? get status => raw['status']?.toString();
   bool get isPending => status == 'pending';
   bool get isPlaceholder => raw['is_placeholder'] == true;
+
+  /// Selectors for the tappable round scorecard (Cayden 2026-12-14):
+  /// a team row opens by team, a placeholder by its identity, a real
+  /// player by [discordId]. Exactly one is set on a scored row.
+  int? get placeholderId => (raw['placeholder_id'] as num?)?.toInt();
+  int? get teamId => (raw['team_id'] as num?)?.toInt();
 }
 
 /// Tournament leaderboard payload: ranked entries plus the DNF section
@@ -1182,12 +1188,29 @@ class LeaderboardData {
   /// Squabbit score, for comparison only.
   final bool comparison;
 
+  /// How many round columns the board carries (R1…Rn + TOT), and the
+  /// tournament format — match play has no round scores, so it keeps
+  /// its plain rows. Older payloads fall back to the widest row.
+  final int? numRounds;
+  final String format;
+
   const LeaderboardData({
     required this.entries,
     required this.dnf,
     this.scoringMode = 'standard',
     this.comparison = false,
+    this.numRounds,
+    this.format = 'stroke',
   });
+
+  int get roundColumns {
+    if (numRounds != null && numRounds! > 0) return numRounds!;
+    var n = 1;
+    for (final e in [...entries, ...dnf]) {
+      if (e.roundBreakdown.length > n) n = e.roundBreakdown.length;
+    }
+    return n;
+  }
 
   bool get isAlpenglowHandicap => scoringMode == 'alpenglow_handicap';
 }

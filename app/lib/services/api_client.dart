@@ -667,7 +667,31 @@ class ApiClient {
           .toList(),
       scoringMode: (body['scoring_mode'] ?? 'standard').toString(),
       comparison: body['comparison'] == true,
+      numRounds: (body['num_rounds'] as num?)?.toInt(),
+      format: (body['format'] ?? 'stroke').toString(),
     );
+  }
+
+  /// The read-only scorecard behind one leaderboard round score
+  /// (Cayden 2026-12-14), fetched lazily on tap so holes never ride
+  /// the leaderboard poll. Exactly one selector, matching the row.
+  Future<Map<String, dynamic>> getLeaderboardCard(
+    String tournamentId,
+    int roundNumber, {
+    String? discordId,
+    int? placeholderId,
+    int? teamId,
+  }) async {
+    final body = await _get(
+      '/api/tournaments/$tournamentId/rounds/$roundNumber'
+      '/leaderboard-card',
+      {
+        'discord_id': ?discordId,
+        if (placeholderId != null) 'placeholder_id': '$placeholderId',
+        if (teamId != null) 'team_id': '$teamId',
+      },
+    );
+    return (body as Map<String, dynamic>? ?? {});
   }
 
   /// Tournament players list: every account with a Golf+ username, each

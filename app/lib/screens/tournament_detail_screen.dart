@@ -7,6 +7,7 @@ import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../widgets/common.dart';
 import '../widgets/course_art.dart';
+import '../widgets/leaderboard_rounds.dart';
 import '../widgets/player_name.dart';
 import '../widgets/season_standings_view.dart';
 import 'handicap_admin_screen.dart';
@@ -1437,14 +1438,6 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
     await f;
   }
 
-  String _formatToPar(String? toPar) {
-    if (toPar == null || toPar.isEmpty || toPar == 'null') return '–';
-    final n = int.tryParse(toPar);
-    if (n == null) return toPar;
-    if (n == 0) return 'E';
-    return n > 0 ? '+$n' : '$n';
-  }
-
   @override
   Widget build(BuildContext context) {
     return Column(
@@ -1483,9 +1476,7 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
       future: _future,
       onRefresh: _refresh,
       builder: (context, data) {
-        final entries = data.entries;
-        final dnf = data.dnf;
-        if (entries.isEmpty && dnf.isEmpty) {
+        if (data.entries.isEmpty && data.dnf.isEmpty) {
           return ListView(
             physics: const AlwaysScrollableScrollPhysics(),
             children: const [
@@ -1494,435 +1485,28 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
             ],
           );
         }
+        // Round columns + TOT, DNF rounds kept, and a tapped round
+        // score opens its read-only card (Cayden, 2026-12-14). The
+        // card is fetched on tap only; the 30s poll above still
+        // carries no holes.
         return ListView(
           physics: const AlwaysScrollableScrollPhysics(),
           children: [
-            if (entries.isNotEmpty &&
-                (data.isAlpenglowHandicap || data.comparison))
-              _scoreHeader(data),
-            ...List.generate(
-                entries.length, (i) => _rankedRow(entries[i], i, data)),
-            if (dnf.isNotEmpty)
-              const Padding(
-                padding: EdgeInsets.fromLTRB(16, 20, 16, 4),
-                child: Text('Did not finish',
-                    style: TextStyle(
-                        fontWeight: FontWeight.bold, fontSize: 14)),
+            TournamentLeaderboardTable(
+              api: _api,
+              data: data,
+              onRoundTap: (entry, roundNumber) => showLeaderboardScorecard(
+                context,
+                api: _api,
+                tournamentId: widget.tournament.id,
+                entry: entry,
+                roundNumber: roundNumber,
               ),
-            ...dnf.map((e) => ListTile(
-                  leading: CircleAvatar(
-                    backgroundColor: Colors.red.shade50,
-                    child: const Text('DNF',
-                        style: TextStyle(
-                            fontSize: 9,
-                            fontWeight: FontWeight.bold,
-                            color: Colors.red)),
-                  ),
-                  title: PlayerName(
-                    api: _api,
-                    discordId: e.discordId ?? '',
-                    displayName: e.name,
-                    style: const TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                  subtitle:
-                      Text('Missed Round ${e['missed_round'] ?? '–'}'),
-                )),
+            ),
           ],
         );
       },
     );
-  }
-
-  /// The members under a team row: every real member with their
-  /// avatar head, a member with no id (a placeholder) as plain text.
-  /// Reads the raw members because [LeaderboardEntry.teamMembers]
-  /// keeps only the names.
-  Widget _teamMemberNames(LeaderboardEntry e) {
-    final members = ((e.raw['members'] as List?) ?? [])
-        .whereType<Map<String, dynamic>>()
-        .toList();
-    if (members.isEmpty) {
-      return Text(e.teamMembers.join('  &  '),
-          style: const TextStyle(fontSize: 12, color: Colors.green));
-    }
-    return Wrap(
-      spacing: 10,
-      runSpacing: 2,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        for (final m in members)
-          PlayerName(
-            api: _api,
-            discordId: (m['discord_id'] ?? '').toString(),
-            displayName: golferDisplayName(
-                (m['display_name'] ?? '?').toString(),
-                m['golfplus_handle']?.toString()),
-            style: const TextStyle(fontSize: 12, color: Colors.green),
-            headSize: 24,
-          ),
-      ],
-    );
-  }
-
-  /// The two comparison columns, sized so a phone row still leaves
-  /// the name room to ellipsise instead of overflowing: rank circle
-  /// and gaps take about 88, these take 122, the name gets the rest.
-  static const double _officialCol = 64;
-  static const double _ourNetCol = 58;
-
-  /// The plain-words note over a handicap leaderboard. Comparison
-  /// gets column labels too, lined up with the rows below (16 of
-  /// tile padding, the 40-wide rank circle, its 16 gap), so nobody
-  /// has to guess which number is official.
-  Widget _scoreHeader(LeaderboardData data) {
-    const noteStyle = TextStyle(color: Colors.grey, fontSize: 12);
-    if (data.isAlpenglowHandicap) {
-      return const Padding(
-        padding: EdgeInsets.fromLTRB(16, 12, 16, 4),
-        child: Text(
-            'Alpenglow handicaps — net is official. '
-            'Gross is the small number.',
-            style: noteStyle),
-      );
-    }
-    const labelStyle = TextStyle(
-        color: Colors.grey, fontSize: 11, fontWeight: FontWeight.bold);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Padding(
-          padding: EdgeInsets.fromLTRB(16, 12, 16, 6),
-          child: Text(
-              'Squabbit is official. Our net is for comparison '
-              'only, app cards only.',
-              style: noteStyle),
-        ),
-        const Padding(
-          padding: EdgeInsets.symmetric(horizontal: 16),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              SizedBox(width: 56),
-              Expanded(child: Text('Player', style: labelStyle)),
-              SizedBox(
-                width: _officialCol,
-                child: Text('Squabbit\nofficial',
-                    textAlign: TextAlign.center, style: labelStyle),
-              ),
-              SizedBox(
-                width: _ourNetCol,
-                child: Text('Our net',
-                    textAlign: TextAlign.center, style: labelStyle),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 4),
-        const Divider(height: 1),
-      ],
-    );
-  }
-
-  /// One fixed-width score column: the to-par big, one small line
-  /// under it (a space when there is nothing, so both columns stay
-  /// the same height).
-  Widget _scoreColumn(double width, String score, String small,
-      {bool official = false}) {
-    return SizedBox(
-      width: width,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(score,
-              maxLines: 1,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                  fontSize: 16,
-                  fontWeight:
-                      official ? FontWeight.bold : FontWeight.w600,
-                  color: official ? null : Colors.grey)),
-          Text(small,
-              maxLines: 1,
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: Colors.grey, fontSize: 11)),
-        ],
-      ),
-    );
-  }
-
-  /// Standard mode with the comparison on: the official Squabbit
-  /// score, then our app-cards-only net — a dash when a player has
-  /// no comparison score.
-  Widget _comparisonScore(LeaderboardEntry e) {
-    final ours = e.comparisonNetToPar;
-    final rounds = e.comparisonRounds;
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        _scoreColumn(_officialCol, _formatToPar(e.toPar),
-            e.total == null ? ' ' : 'Total ${e.total}',
-            official: true),
-        _scoreColumn(
-            _ourNetCol,
-            _formatToPar(ours?.toString()),
-            ours == null || rounds == null
-                ? ' '
-                : '$rounds ${rounds == 1 ? 'round' : 'rounds'}'),
-      ],
-    );
-  }
-
-  /// Alpenglow handicap mode: total and to-par arrive already net,
-  /// so the net leads and the gross sits small underneath.
-  Widget _handicapScore(LeaderboardEntry e) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.end,
-      children: [
-        Text('${_formatToPar(e.toPar)} net',
-            maxLines: 1,
-            style:
-                const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-        Text('Net ${e.total ?? '–'} · Gross ${e.grossTotal ?? '–'}',
-            maxLines: 1,
-            style: const TextStyle(color: Colors.grey, fontSize: 11)),
-      ],
-    );
-  }
-
-  /// 68.40 reads 68.4, 72.0 reads 72.
-  String _trimNum(num v) {
-    var s = v.toDouble().toStringAsFixed(2);
-    while (s.contains('.') && s.endsWith('0')) {
-      s = s.substring(0, s.length - 1);
-    }
-    return s.endsWith('.') ? s.substring(0, s.length - 1) : s;
-  }
-
-  /// The checkable line under an Alpenglow round — what was shot,
-  /// what the handicap did, and the par it was measured against.
-  /// Null when the round carries none of it.
-  String? _roundHandicapLine(Map<String, dynamic> d) {
-    final gross = d['gross_total'] as num?;
-    final strokes = d['handicap_strokes'] as num?;
-    final adjusted = d['adjusted_par'] as num?;
-    final parts = [
-      if (gross != null) 'Gross ${_trimNum(gross)}',
-      if (strokes != null) 'Handicap strokes ${_trimNum(strokes)}',
-      if (adjusted != null) 'Adjusted par ${_trimNum(adjusted)}',
-    ];
-    return parts.isEmpty ? null : parts.join(' · ');
-  }
-
-  /// One ranked leaderboard row.
-  Widget _rankedRow(LeaderboardEntry e, int i, LeaderboardData data) {
-            final rank = e.rank ?? '${i + 1}';
-            final rp = e.roundsPlayed;
-            final nr = e.numRounds;
-            final progress = (rp != null && nr != null && nr > 1)
-                ? '$rp/$nr rounds'
-                : null;
-            // A handicap score takes more of the row than the plain
-            // one, so those rows keep the name to one ellipsised line
-            // and move the Placeholder chip down into the subtitle —
-            // a phone row can't hold chip, name, and two columns.
-            // Every other mode renders exactly as it always has.
-            final alpenglow = data.isAlpenglowHandicap;
-            final comparison = data.comparison && !alpenglow;
-            final compact = alpenglow || comparison;
-            final detail = [
-              ?progress,
-              if (compact && e.handicap != null)
-                'Hcp ${formatHandicap(e.handicap!)}',
-              if (compact && e.isPlaceholder) 'Placeholder',
-            ].join(' · ');
-            final breakdown = e.roundBreakdown;
-            return ExpansionTile(
-              leading: CircleAvatar(
-                backgroundColor:
-                    i == 0 ? Colors.amber.shade700 : Colors.grey.shade300,
-                child: Text(rank,
-                    style: TextStyle(
-                        color: i == 0 ? Colors.white : Colors.black87,
-                        fontWeight: FontWeight.bold)),
-              ),
-              title: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Flexible(
-                    child: PlayerName(
-                      api: _api,
-                      discordId: e.discordId ?? '',
-                      displayName: e.name,
-                      style:
-                          const TextStyle(fontWeight: FontWeight.w600),
-                      maxLines: compact ? 1 : null,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  if (e.isPlaceholder && !compact) ...[
-                    const SizedBox(width: 6),
-                    const Chip(
-                        label: Text('Placeholder'),
-                        visualDensity: VisualDensity.compact),
-                  ],
-                  if (e.onCourse || e.isPending)
-                    Text(
-                      '${e.onCourse ? ' ⛳' : ''}${e.isPending ? ' ⏳' : ''}',
-                      style:
-                          const TextStyle(fontWeight: FontWeight.w600),
-                    ),
-                ],
-              ),
-              subtitle: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (e.teamMembers.isNotEmpty) _teamMemberNames(e),
-                  if (detail.isNotEmpty)
-                    Text(detail,
-                        style: compact
-                            ? const TextStyle(
-                                color: Colors.grey, fontSize: 12)
-                            : null),
-                  if (e.onCourse)
-                    Text('⛳ thru ${e.thru ?? '–'}',
-                        style: const TextStyle(
-                            color: Colors.green,
-                            fontWeight: FontWeight.w600)),
-                  if (e.isPending)
-                    const Text('⏳ awaiting verification',
-                        style: TextStyle(
-                            color: Colors.grey,
-                            fontStyle: FontStyle.italic)),
-                ],
-              ),
-              trailing: alpenglow
-                  ? _handicapScore(e)
-                  : comparison
-                      ? _comparisonScore(e)
-                      : Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(_formatToPar(e.toPar),
-                                style: const TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 16)),
-                            const SizedBox(width: 12),
-                            Text('Total ${e.total ?? '–'}',
-                                style:
-                                    const TextStyle(color: Colors.grey)),
-                          ],
-                        ),
-              children: breakdown.isEmpty
-                  ? []
-                  : [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                        child: Column(
-                          children: breakdown.map((d) {
-                            final rn =
-                                (d['round_number'] as num?)?.toInt() ?? 0;
-                            final tot =
-                                (d['total'] as num?)?.toInt();
-                            final tp =
-                                (d['to_par'] as num?)?.toInt();
-                            final live = d['status'] == 'in_progress';
-                            final thru =
-                                (d['thru'] as num?)?.toInt();
-                            // Round format label (Mixed tournaments) and
-                            // the partial marker for a strokeplay round
-                            // where not every member has posted yet.
-                            final fmt = d['format']?.toString();
-                            final fmtLabel = fmt == null
-                                ? null
-                                : (roundFormatLabels[fmt] ?? fmt);
-                            final isPartial = d['partial'] == true;
-                            final posted = (d['posted'] as num?)?.toInt();
-                            final rosterSize =
-                                (d['roster_size'] as num?)?.toInt();
-                            final source = d['source']?.toString();
-                            final handicapLine =
-                                alpenglow ? _roundHandicapLine(d) : null;
-                            final members =
-                                ((d['member_scores'] as List?) ?? [])
-                                    .whereType<Map<String, dynamic>>()
-                                    .toList(growable: false);
-                            return Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  mainAxisAlignment:
-                                      MainAxisAlignment.spaceBetween,
-                                  children: [
-                                    Text(
-                                        'Round $rn'
-                                        '${fmtLabel != null ? ' · $fmtLabel' : ''}'
-                                        '${isPartial ? ' · partial' : ''}'
-                                        '${posted != null && rosterSize != null ? ' · $posted/$rosterSize' : ''}'
-                                        '${source == 'Squabbit' ? ' · Squabbit' : ''}'                                         '${live ? ' ⛳ thru ${thru ?? '–'}' : ''}',
-                                        style: const TextStyle(
-                                            color: Colors.grey)),
-                                    Text(
-                                        '${_formatToPar(tp?.toString())} · ${tot ?? '–'}',
-                                        style: const TextStyle(
-                                            color: Colors.grey)),
-                                  ],
-                                ),
-                                if (handicapLine != null)
-                                  Padding(
-                                    padding: const EdgeInsets.only(left: 12),
-                                    child: Text(handicapLine,
-                                        style: const TextStyle(
-                                            color: Colors.grey,
-                                            fontSize: 12)),
-                                  ),
-                                // Strokeplay rounds: each member's own
-                                // card total, so the team sum is
-                                // checkable at a glance.
-                                for (final m in members)
-                                  Padding(
-                                    padding: const EdgeInsets.only(left: 12),
-                                    child: Row(
-                                      mainAxisAlignment:
-                                          MainAxisAlignment.spaceBetween,
-                                      children: [
-                                        Expanded(
-                                          child: PlayerName(
-                                            api: _api,
-                                            discordId:
-                                                (m['discord_id'] ?? '')
-                                                    .toString(),
-                                            displayName:
-                                                '${m['display_name'] ?? '?'}'
-                                                '${m['is_placeholder'] == true ? ' · Placeholder' : ''}'
-                                                '${m['source'] == 'Squabbit' ? ' · Squabbit' : ''}',
-
-                                            style: const TextStyle(
-                                                color: Colors.grey,
-                                                fontSize: 12),
-                                            overflow:
-                                                TextOverflow.ellipsis,
-                                            headSize: 24,
-                                          ),
-                                        ),
-                                        Text(
-                                            (m['total'] as num?)
-                                                    ?.toString() ??
-                                                '–',
-                                            style: const TextStyle(
-                                                color: Colors.grey,
-                                                fontSize: 12)),
-                                      ],
-                                    ),
-                                  ),
-                              ],
-                            );
-                          }).toList(),
-                        ),
-                      ),
-                    ],
-            );
   }
 }
 

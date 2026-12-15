@@ -7317,11 +7317,27 @@ async def leaderboard(tournament_id: int, user: CurrentUser) -> dict:
         # Same ranking helpers the bot uses (lr._stroke_ranked aggregates
         # verified cards across rounds; to_par is the cumulative value).
         # Live in-progress cards are included so the board moves hole by hole.
+        # include_dnf so a DNF row can still show the rounds that
+        # player did play (Cayden 2026-12-14); they are partitioned
+        # straight back out below, so the standings and the pending
+        # list are exactly what the default call returns.
         ranked, pending = await lr._stroke_ranked(
-            DB_PATH, t, include_in_progress=True)
+            DB_PATH, t, include_in_progress=True, include_dnf=True)
         # Players who missed a closed round: shown in a DNF section, never
         # ranked (and excluded from season points via the ranked filter).
         dnf = await lr.dnf_rows(DB_PATH, t)
+        dnf_keys = {(d.get("player_discord_id"), d.get("placeholder_id"))
+                    for d in dnf}
+        dnf_played = {
+            (c.get("player_discord_id"), c.get("placeholder_id")): c
+            for c in ranked
+            if (c.get("player_discord_id"),
+                c.get("placeholder_id")) in dnf_keys}
+        ranked = [c for c in ranked
+                  if (c.get("player_discord_id"),
+                      c.get("placeholder_id")) not in dnf_keys]
+        pending = [c for c in pending
+                   if (c.get("player_discord_id"), None) not in dnf_keys]
         comparison = (
             await _comparison_nets(t)
             if base["scoring_mode"] == "standard"
@@ -7385,24 +7401,47 @@ async def leaderboard(tournament_id: int, user: CurrentUser) -> dict:
                 False,
             )
 
+        def _dnf_row(d: dict) -> dict:
+            # The rounds this player did play, in the same per-round
+            # cells the standings carry, so the app's round columns
+            # and tappable cards work in the DNF section too. A DNF
+            # with nothing counted gets a dash cell per round.
+            played = dnf_played.get(
+                (d.get("player_discord_id"), d.get("placeholder_id")), {})
+            return {
+                "discord_id": d["player_discord_id"],
+                "display_name": d["name"],
+                "golfplus_handle": handle_by_pid.get(
+                    d.get("player_discord_id")),
+                "placeholder_id": d.get("placeholder_id"),
+                "is_placeholder": bool(d.get("is_placeholder")),
+                "missed_round": d["missed_round"],
+                "status": "dnf",
+                "total": played.get("total"),
+                "gross_total": played.get("gross_total"),
+                "handicap": played.get("handicap"),
+                "comparison_net_to_par": (
+                    comparison.get(d.get("player_discord_id"), {})
+                    .get("to_par")),
+                "comparison_rounds": (
+                    comparison.get(d.get("player_discord_id"), {})
+                    .get("rounds")),
+                "to_par": played.get("to_par"),
+                "to_par_display": sl.format_to_par(played.get("to_par")),
+                "on_course": bool(played.get("on_course")),
+                "rounds_played": played.get("rounds_played", 0),
+                "rounds": played.get("rounds") or [
+                    {"round_number": r["round_number"], "total": None,
+                     "to_par": None, "status": "not_started", "thru": 0}
+                    for r in rounds],
+            }
+
         return {
             **base,
             "standings": [_row(i, c, True)
                           for i, c in enumerate(ranked, 1)],
             "pending": [await _pending_row(c) for c in pending],
-            "dnf": [
-                {
-                    "discord_id": d["player_discord_id"],
-                    "display_name": d["name"],
-                    "golfplus_handle": handle_by_pid.get(
-                        d.get("player_discord_id")),
-                    "placeholder_id": d.get("placeholder_id"),
-                    "is_placeholder": bool(d.get("is_placeholder")),
-                    "missed_round": d["missed_round"],
-                    "status": "dnf",
-                }
-                for d in dnf
-            ],
+            "dnf": [_dnf_row(d) for d in dnf],
         }
     if fmt in ("best_ball", "alt_shot", "scramble", "mixed"):
         # Same ranking the bot uses (lr._team_rows aggregates per round,
@@ -7478,6 +7517,323 @@ async def leaderboard(tournament_id: int, user: CurrentUser) -> dict:
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         detail=f"Unknown tournament format: {fmt}",
     )
+
+
+# --------------------------------------------------------------------------
+# Leaderboard scorecard (read-only, Cayden 2026-12-14)
+#
+# Tapping a round score on a tournament leaderboard opens that round's
+# card. One composite endpoint, resolved through the very same ranking
+# helpers the leaderboard uses (lr._stroke_ranked / lr._team_rows), so
+# format, roster, and app-vs-Squabbit priority can never drift from the
+# board: a round with no counted score there has no card here either,
+# which is also what keeps hidden cards hidden (a Teams card still
+# awaiting verification, a GGAccessible app-only gross card, a live
+# handicap partial). Fetched lazily on tap — holes never ride the
+# leaderboard's 30s poll.
+#
+# The response is built from a whitelist, never from a card row: no
+# tracked shots, hole times, witness names or ids, tee-time ids,
+# submitted/verified-by, or timestamps ever leave here. Holes are
+# never invented — a Squabbit score has no hole-by-hole card, and the
+# sheet says so.
+# --------------------------------------------------------------------------
+_SQUABBIT_CARD_NOTE = "Squabbit score, no hole-by-hole card in the app"
+
+
+def _card_not_found() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail={"code": "leaderboard_card_not_found",
+                "message": "No posted score for that round."})
+
+
+def _public_official(cell: dict) -> dict:
+    """The leaderboard cell behind the tap, whitelisted (the imported
+    score's row id, for one, stays server-side)."""
+    return {k: cell.get(k) for k in (
+        "total", "to_par", "status", "thru", "source", "gross_total",
+        "handicap_strokes", "handicap", "adjusted_par", "partial",
+        "posted", "roster_size")}
+
+
+def _public_card_shell(kind: str, display_name: str,
+                       golfplus_handle: str | None = None,
+                       is_placeholder: bool = False,
+                       label: str | None = None) -> dict:
+    return {
+        "kind": kind,  # app | squabbit | missing
+        "display_name": display_name,
+        "golfplus_handle": golfplus_handle,
+        "is_placeholder": bool(is_placeholder),
+        "label": label,
+        "status": None,
+        "scores": None,
+        "thru": 0,
+        "total": None,
+        "to_par": None,
+        "out_total": None,
+        "in_total": None,
+        "handicap": None,
+        "note": None,
+    }
+
+
+def _public_app_card(card: dict, pars: list[int] | None, display_name: str,
+                     golfplus_handle: str | None = None,
+                     is_placeholder: bool = False,
+                     label: str | None = None,
+                     handicap: dict | None = None) -> dict:
+    """One app card as the public sheet sees it: holes and golf sums.
+
+    To-par is against the pars of the holes actually entered (a live
+    partial through 7 is never measured against all 18 — that is why
+    _card_json's whole-card to-par is not reused here)."""
+    try:
+        scores = json.loads(card["holes_json"])
+    except (ValueError, TypeError):
+        scores = []
+    scores = [s if isinstance(s, int) else None for s in scores]
+    entered = [s for s in scores if s is not None]
+    to_par = None
+    if pars and len(pars) == len(scores) and entered:
+        to_par = sum(entered) - sum(p for p, s in zip(pars, scores)
+                                    if s is not None)
+
+    def _nine(part: list) -> int | None:
+        got = [s for s in part if s is not None]
+        return sum(got) if got else None
+
+    out = _public_card_shell("app", display_name, golfplus_handle,
+                             is_placeholder, label)
+    out.update({
+        # A pending solo card still waiting on its witness says so;
+        # who the witness is never does.
+        "status": ("awaiting_witness"
+                   if card["status"] == "pending"
+                   and card.get("awaiting_witness")
+                   else card["status"]),
+        "scores": scores,
+        "thru": len(entered),
+        "total": sum(entered) if entered else None,
+        "to_par": to_par,
+        "out_total": _nine(scores[:9]),
+        "in_total": _nine(scores[9:]) if len(scores) > 9 else None,
+        "handicap": handicap,
+    })
+    return out
+
+
+def _public_squabbit_card(cell: dict, display_name: str,
+                          golfplus_handle: str | None = None,
+                          is_placeholder: bool = False) -> dict:
+    out = _public_card_shell("squabbit", display_name, golfplus_handle,
+                             is_placeholder)
+    out.update({"status": "squabbit", "thru": cell.get("thru") or 0,
+                "total": cell.get("total"), "to_par": cell.get("to_par"),
+                "note": _SQUABBIT_CARD_NOTE})
+    return out
+
+
+async def _latest_solo_card(tournament_id: int, pid: str,
+                            round_number: int) -> dict | None:
+    """The card lr._stroke_ranked ranked for this player/round: the
+    latest by submission, picked the same way it picks."""
+    latest = None
+    for c in sorted(await db.get_scorecards(DB_PATH, tournament_id),
+                    key=lambda c: c["submitted_at"]):
+        if (c["player_discord_id"] == pid
+                and (c.get("round_number") or 1) == round_number):
+            latest = c
+    return latest
+
+
+@app.get("/api/tournaments/{tournament_id}/rounds/{round_number}"
+         "/leaderboard-card")
+async def leaderboard_card(tournament_id: int, round_number: int,
+                           user: CurrentUser,
+                           discord_id: str | None = None,
+                           placeholder_id: int | None = None,
+                           team_id: int | None = None) -> dict:
+    """Read-only scorecard behind one leaderboard round score.
+
+    Exactly one selector: ``discord_id`` / ``placeholder_id`` for a
+    stroke board, ``team_id`` for a team board. 404 whenever the
+    leaderboard shows no counted score for that round — unplayed,
+    hidden pending Teams card, app-only gross in GGAccessible, live
+    handicap partial, match play — so this can never surface a card
+    the board itself keeps back. DNF players keep the rounds they
+    played.
+    """
+    if sum(x is not None for x in (discord_id, placeholder_id, team_id)) != 1:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "one_selector_required",
+                    "message": "Pick exactly one player, placeholder, "
+                               "or team."})
+    t = await _tournament_or_404(tournament_id)
+    await _ensure_handicap_locks(t)
+    rounds = await db.list_rounds(DB_PATH, t["id"])
+    rnd = next((r for r in rounds
+                if r["round_number"] == round_number), None)
+    if rnd is None:
+        raise _card_not_found()
+    pars = _parse_pars(rnd.get("pars") or t.get("pars"))
+    base = {
+        "tournament_name": t["name"],
+        "round_number": round_number,
+        "format": db.effective_round_format(t, rnd),
+        "scoring_mode": await db.tournament_scoring_mode(DB_PATH, t["id"]),
+        "course": rnd.get("course") or t["course"],
+        "holes": t["holes"],
+        "pars": pars,
+        "setup": {
+            "tee_position": rnd["tee_position"],
+            "pin_position": rnd["pin_position"],
+            "wind_strength": rnd["wind_strength"],
+            "green_speed": t["green_speed"],
+            "label": sl.format_settings(
+                {**rnd, "green_speed": t["green_speed"]}),
+        },
+    }
+    fmt = t["format"]
+    if fmt == "stroke":
+        if team_id is not None:
+            raise _card_not_found()
+        ranked, _ = await lr._stroke_ranked(
+            DB_PATH, t, include_in_progress=True, include_dnf=True)
+        entry = next(
+            (c for c in ranked
+             if (c.get("player_discord_id") == discord_id
+                 if discord_id is not None
+                 else c.get("placeholder_id") == placeholder_id)), None)
+        cell = next((d for d in (entry or {}).get("rounds", [])
+                     if d["round_number"] == round_number), None)
+        if entry is None or cell is None or cell.get("total") is None:
+            raise _card_not_found()
+        pid = entry.get("player_discord_id")
+        player = await db.get_player(DB_PATH, pid) if pid else None
+        handle = player.get("golfplus_handle") if player else None
+        name = entry["name"]
+        placeholder = bool(entry.get("is_placeholder"))
+        if cell["status"] == "squabbit":
+            # Squabbit is official and carries no holes. The one
+            # exception to the short sheet: a submitted app card also
+            # exists (GGAccessible, where the gross card never ranks
+            # against the net) — show it, labelled as the player's
+            # own app card beside the official Squabbit net. A live
+            # partial is not a posted card and stays back.
+            card = (await _latest_solo_card(t["id"], pid, round_number)
+                    if pid else None)
+            if card is not None and card["status"] in ("pending", "verified"):
+                cards = [_public_app_card(
+                    card, pars, name, handle, placeholder,
+                    label="Player's app card")]
+            else:
+                cards = [_public_squabbit_card(cell, name, handle,
+                                               placeholder)]
+        else:
+            card = (await _latest_solo_card(t["id"], pid, round_number)
+                    if pid else None)
+            if card is None or card["status"] != cell["status"]:
+                raise _card_not_found()
+            handicap = None
+            if cell.get("gross_total") is not None:
+                handicap = {
+                    "gross_total": cell["gross_total"],
+                    "strokes": cell.get("handicap_strokes"),
+                    "net_total": cell["total"],
+                    "net_to_par": cell.get("to_par"),
+                    "handicap": cell.get("handicap"),
+                    "adjusted_par": cell.get("adjusted_par"),
+                }
+            cards = [_public_app_card(card, pars, name, handle, placeholder,
+                                      handicap=handicap)]
+        return {**base,
+                "subject": {"kind": "placeholder" if placeholder
+                            else "player",
+                            "display_name": name,
+                            "golfplus_handle": handle,
+                            "is_placeholder": placeholder},
+                "official": _public_official(cell), "cards": cards}
+    if fmt in ("best_ball", "alt_shot", "scramble", "mixed"):
+        if team_id is None:
+            raise _card_not_found()
+        rows, _ = await lr._team_rows(DB_PATH, t, include_in_progress=True)
+        row = next((r for r in rows if r["team_id"] == team_id), None)
+        cell = next((d for d in (row or {}).get("rounds", [])
+                     if d["round_number"] == round_number), None)
+        if row is None or cell is None or cell.get("total") is None:
+            raise _card_not_found()
+        rfmt = cell.get("format") or base["format"]
+        base["format"] = rfmt
+        team_name = row["name"]
+
+        async def _member_card(pid, name, placeholder, member_cell):
+            """One roster slot's card, or a dashed missing one. A slot
+            the board counted nothing for (not posted, or a Teams
+            card still awaiting verification) is missing here too —
+            its holes and score stay hidden."""
+            player = await db.get_player(DB_PATH, pid) if pid else None
+            handle = (player.get("golfplus_handle") if player
+                      else name if placeholder else None)
+            if member_cell is None or member_cell.get("total") is None:
+                return _public_card_shell("missing", name, handle,
+                                          placeholder)
+            if member_cell["status"] == "squabbit":
+                return _public_squabbit_card(member_cell, name, handle,
+                                             placeholder)
+            card = (await db.get_latest_player_card(
+                        DB_PATH, t["id"], pid, round_number)
+                    if pid else None)
+            if card is None or card["status"] != member_cell["status"]:
+                return _public_card_shell("missing", name, handle,
+                                          placeholder)
+            return _public_app_card(card, pars, name, handle, placeholder)
+
+        if rfmt == "strokeplay":
+            # GGA Teams singles: all three players together, a
+            # missing one dashed, in the board's own roster order.
+            cards = [await _member_card(m.get("discord_id"),
+                                        m["display_name"],
+                                        bool(m.get("is_placeholder")), m)
+                     for m in cell.get("member_scores", [])]
+        elif rfmt == "best_ball":
+            # The counted member cards behind the per-hole best:
+            # verified, or live with holes entered. Pending stays
+            # hidden, exactly as _team_rows counts it.
+            cards = []
+            for m in await db.get_team_members(DB_PATH, team_id):
+                card = await db.get_latest_player_card(
+                    DB_PATH, t["id"], m["discord_id"], round_number)
+                counted = card is not None and (
+                    card["status"] == "verified"
+                    or (card["status"] == "in_progress"
+                        and lr._holes_played(card) > 0))
+                cards.append(await _member_card(
+                    m["discord_id"], m["display_name"], False,
+                    {"total": card["total"], "status": card["status"]}
+                    if counted else None))
+            for ph in await db.get_team_placeholders(DB_PATH, team_id):
+                cards.append(_public_card_shell(
+                    "missing", ph["placeholder_name"],
+                    ph["placeholder_name"], True))
+        elif cell["status"] == "squabbit":
+            cards = [_public_squabbit_card(cell, team_name)]
+        else:
+            # Scramble / alt-shot: the one shared team card.
+            card = await db.get_latest_team_card(
+                DB_PATH, t["id"], team_id, round_number, shared_only=True)
+            if card is None or card["status"] != cell["status"]:
+                raise _card_not_found()
+            cards = [_public_app_card(card, pars, team_name)]
+        return {**base,
+                "subject": {"kind": "team", "display_name": team_name,
+                            "golfplus_handle": None,
+                            "is_placeholder": False},
+                "official": _public_official(cell), "cards": cards}
+    # Match play has no round scores to tap.
+    raise _card_not_found()
 
 
 # --------------------------------------------------------------------------
