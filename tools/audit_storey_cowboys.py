@@ -222,6 +222,13 @@ def main():
               "the bot can see (locked channels are omitted by Discord)")
     cowboys_ids = {c["id"] for c in cowboys}
     channel_by_id = {c["id"]: c for c in channels}
+    # The channel may be invisible, but an overwrite change against a
+    # Cowboys ROLE is still identifiable in the audit log.
+    cowboys_role_ids = {r["id"] for r in roles
+                        if "cowboy" in r.get("name", "").lower()}
+    if cowboys_role_ids:
+        print("Cowboys roles: " + ",".join(
+            clean(role_by_id[r]["name"]) for r in sorted(cowboys_role_ids)))
 
     # Audit log, one action type at a time, all 45 days Discord keeps.
     entries, users = [], {}
@@ -277,8 +284,9 @@ def main():
         if action in OVERWRITE_ACTIONS:
             # target_id is the channel; options.id is the overwritten
             # role ("0") or member ("1").
-            if str(options.get("id") or "") in storey_ids \
-                    or target in cowboys_ids:
+            if str(options.get("id") or "") in storey_ids | cowboys_role_ids \
+                    or target in cowboys_ids \
+                    or "cowboy" in str(options.get("role_name") or "").lower():
                 relevant.append(e)
         elif target in storey_ids:
             relevant.append(e)
