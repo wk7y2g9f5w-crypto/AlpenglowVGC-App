@@ -379,9 +379,13 @@ class Tournament {
   /// date is open on that side, so a dateless legacy round counts as
   /// current rather than disappearing. Null only when the payload
   /// carries no rounds at all.
-  TournamentRound? currentRoundOn(String todayKey) {
-    if (rounds.isEmpty) return null;
-    final sorted = [...rounds]
+  TournamentRound? currentRoundOn(String todayKey) =>
+      _currentAmong(rounds, todayKey);
+
+  static TournamentRound? _currentAmong(
+      List<TournamentRound> candidates, String todayKey) {
+    if (candidates.isEmpty) return null;
+    final sorted = [...candidates]
       ..sort((a, b) => a.roundNumber.compareTo(b.roundNumber));
     final today = _dateOnly(todayKey);
     if (today == null) return sorted.first;
@@ -398,6 +402,17 @@ class Tournament {
     }
     return next ?? sorted.last;
   }
+
+  /// Round a NEW tee time starts on (Cayden 2026-12-15): the round
+  /// being played today, never blindly Round 1 — an admin booking
+  /// during Round 2 used to get a Round 1 scramble sheet because
+  /// admins keep every round in the picker and the form took the
+  /// first one. Between rounds the next bookable round wins; after
+  /// the last, the last. [bookable] is the picker list (completed
+  /// rounds already removed for non-admins).
+  int defaultTeeTimeRoundNumber(
+          List<TournamentRound> bookable, String todayKey) =>
+      _currentAmong(bookable, todayKey)?.roundNumber ?? 1;
 
   /// The season this tournament counts toward, or null for none.
   Season? get season => seasons.isEmpty ? null : seasons.first;

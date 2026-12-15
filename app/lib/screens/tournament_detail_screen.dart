@@ -1047,8 +1047,12 @@ class _TeeTimesTabState extends State<_TeeTimesTab> {
             .where((r) => !widget.tournament.myCompletedRounds
                 .contains(r.roundNumber))
             .toList();
-    int roundNumber =
-        bookableRounds.isNotEmpty ? bookableRounds.first.roundNumber : 1;
+    // Default to the round whose date range we're in (Cayden
+    // 2026-12-15), not the first picker entry — admins keep every
+    // round in the list, so Round 1 stuck around into Round 2. The
+    // picker stays changeable for future/past rounds.
+    int roundNumber = widget.tournament
+        .defaultTeeTimeRoundNumber(bookableRounds, pacificTodayKey());
     final isGgaTeams = widget.tournament.league == 'gga_teams';
     final isTeamFormat = const {'best_ball', 'alt_shot', 'scramble'}
         .contains(widget.tournament.format);
