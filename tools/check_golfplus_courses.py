@@ -9,7 +9,10 @@ Detection chain (hashes change on every Golf+ deploy, so resolve
 dynamically):
   1. GET https://golfplusvr.com/ -> main bundle /code/index.<hash>.js
   2. GET main bundle -> Courses chunk Courses.<hash>.js
-  3. GET Courses chunk -> parse the course array (name, pars)
+  3. GET Courses chunk -> parse the course array (name, pars). Since
+     2026-12-17 the array lives in a separate courses.<hash>.js chunk
+     the Courses chunk imports, so follow that import when the chunk
+     itself carries no course data.
 
 Actions:
   - New 18-hole course in Golf+ but not in Alpenglow: add it to
@@ -85,26 +88,53 @@ def fetch(url: str) -> str:
     return r.stdout
 
 
-def golfplus_courses() -> dict[str, list[int]]:
-    """name -> hole-by-hole pars, from Golf+'s own website data."""
-    home = fetch(HOME)
-    m = re.search(r'/code/index\.([A-Za-z0-9]+)\.js', home)
-    if not m:
-        raise RuntimeError("main bundle not found on golfplusvr.com homepage")
-    main = fetch(f"https://golfplusvr.com/code/index.{m.group(1)}.js")
-    m = re.search(r'Courses\.([A-Za-z0-9]+)\.js', main)
-    if not m:
-        raise RuntimeError("Courses chunk not found in main bundle")
-    chunk = fetch(f"https://golfplusvr.com/code/Courses.{m.group(1)}.js")
+def parse_courses(text: str) -> dict[str, list[int]]:
+    """Course entries in a JS chunk; {} when the chunk carries no data.
+
+    Refuses a partial parse: if the chunk holds pars arrays the entry
+    regex did not match, the data format changed and silently using
+    the subset that matched could miss a new course or a pars change.
+    """
     out: dict[str, list[int]] = {}
-    for mm in COURSE_RE.finditer(chunk):
+    for mm in COURSE_RE.finditer(text):
         name, _cat, _loc, _elev, par, _yards, pars = mm.groups()
         plist = [int(x) for x in pars.split(",")]
         if sum(plist) != int(par):
             raise RuntimeError(f"Golf+ data inconsistent for {name}: par field {par} != sum {sum(plist)}")
         out[name] = plist
+    arrays = text.count("pars:[")
+    if arrays != len(out):
+        raise RuntimeError(
+            f"Golf+ course data format changed: {arrays} pars arrays "
+            f"but only {len(out)} entries parsed")
+    return out
+
+
+def golfplus_courses() -> dict[str, list[int]]:
+    """name -> hole-by-hole pars, from Golf+'s own website data."""
+    home = fetch(HOME)
+    m = re.search(r'/code/index\.([A-Za-z0-9_-]+)\.js', home)
+    if not m:
+        raise RuntimeError("main bundle not found on golfplusvr.com homepage")
+    main = fetch(f"https://golfplusvr.com/code/index.{m.group(1)}.js")
+    m = re.search(r'Courses\.([A-Za-z0-9_-]+)\.js', main)
+    if not m:
+        raise RuntimeError("Courses chunk not found in main bundle")
+    chunk = fetch(f"https://golfplusvr.com/code/Courses.{m.group(1)}.js")
+    out = parse_courses(chunk)
     if not out:
-        raise RuntimeError("no courses parsed from Golf+ Courses chunk")
+        # The course array moved to its own chunk (seen 2026-12-17):
+        # the Courses chunk imports ./courses.<hash>.js. The leading
+        # ./ keeps this off course-pictures.<hash>.js.
+        m = re.search(r'"\./courses\.([A-Za-z0-9_-]+)\.js"', chunk)
+        if not m:
+            raise RuntimeError(
+                "no courses parsed from Golf+ Courses chunk and no "
+                "courses data chunk import found in it")
+        out = parse_courses(
+            fetch(f"https://golfplusvr.com/code/courses.{m.group(1)}.js"))
+    if not out:
+        raise RuntimeError("no courses parsed from Golf+ course data")
     return out
 
 
@@ -224,7 +254,8 @@ def main() -> int:
     if mismatches:
         parts.append("correct pars to Golf+ for " + ", ".join(mismatches))
     msg = "Courses: auto-update from Golf+ website (" + "; ".join(parts) + ")"
-    run(["git", "commit", "-m", msg])
+    # Path-limited: a plain commit would sweep any unrelated staged work.
+    run(["git", "commit", "-m", msg, "--", "bot/src/golfplus_courses.py"])
     run(["git", "push", "origin", "pwa"])
     head = run(["git", "ls-remote", "origin", "pwa"]).split()[0]
     print(f"Pushed. Remote pwa HEAD: {head}")
