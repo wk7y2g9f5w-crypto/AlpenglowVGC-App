@@ -44,6 +44,53 @@ def course_handicap_strokes(handicap: float, par: int,
     return math.floor(raw + 0.5 + 1e-9)
 
 
+# League handicap shadow trial (Cayden, 2026-12-16). A player is
+# seeded once from Golf+, then only verified app rounds in that
+# league's season move the number. Like Golf+/WHS this counts the
+# better rounds, never a plain average (an average would drift
+# everyone up from a best-of seed, volatile players most). The seed
+# counts like four good rounds and fades as league rounds arrive.
+LEAGUE_HANDICAP_SEED_WEIGHT = 4
+LEAGUE_HANDICAP_BEST_FRACTION = 0.40
+LEAGUE_HANDICAP_UPWARD_CAP = 4.0
+LEAGUE_HANDICAP_HOLE_CAP_OVER_PAR = 3
+
+
+def handicap_differential(holes, pars, adjusted_par: float) -> float:
+    """One round as a handicap number, inverse of the strokes formula.
+
+    D = (gross - adjusted par) / (1 + 0.015*(adjusted par - par)),
+    so a round on a hard setup is not overstated next to an easy
+    one. For handicap purposes only each hole caps at par+3 (there
+    is no stroke index for true net double bogey); the official
+    gross score is never touched.
+    """
+    capped = sum(min(int(s), int(p) + LEAGUE_HANDICAP_HOLE_CAP_OVER_PAR)
+                 for s, p in zip(holes, pars))
+    diff = float(adjusted_par) - sum(int(p) for p in pars)
+    return (capped - float(adjusted_par)) / (
+        1 + HANDICAP_SCALING_PER_STROKE * diff)
+
+
+def league_handicap(seed: float, differentials) -> float:
+    """Season league handicap from the seed + eligible differentials.
+
+    k = the best 40% of rounds (rounded to the nearest round,
+    minimum 1: 2 rounds count 1, 10 count 4, 30 count 12), then
+    H = (4*seed + sum(best k)) / (4 + k). No cap downward -- good
+    golf counts at once; upward it stops at seed+4 for the season.
+    No eligible rounds yet is just the seed.
+    """
+    diffs = sorted(float(d) for d in differentials)
+    if not diffs:
+        return float(seed)
+    k = max(1, math.floor(LEAGUE_HANDICAP_BEST_FRACTION * len(diffs)
+                          + 0.5 + 1e-9))
+    raw = (LEAGUE_HANDICAP_SEED_WEIGHT * float(seed) + sum(diffs[:k])) / (
+        LEAGUE_HANDICAP_SEED_WEIGHT + k)
+    return min(raw, float(seed) + LEAGUE_HANDICAP_UPWARD_CAP)
+
+
 def format_settings(t) -> str:
     """One-line summary of a tournament's round settings.
 

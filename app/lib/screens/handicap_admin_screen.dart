@@ -156,6 +156,32 @@ class _HandicapAdminScreenState extends State<HandicapAdminScreen> {
         '$name handicap saved.');
   }
 
+  Future<void> _editSeed(Map<String, dynamic> p) async {
+    final name = golferDisplayName((p['display_name'] ?? '?').toString(),
+        p['golfplus_handle']?.toString());
+    final current = (p['league_seed'] as num?)?.toDouble();
+    final value = await showDialog<double>(
+      context: context,
+      builder: (_) => _NumberEditDialog(
+        title: '$name starting handicap',
+        explanation: 'The season starting number. Future tournaments '
+            'derive from it; this tournament keeps its locked handicap '
+            'until you edit that itself.',
+        initial: current == null ? '' : formatHandicap(current),
+        label: 'Starting handicap',
+        hint: '+6 or 10',
+        keyboardType: TextInputType.text,
+        parse: _parseHandicap,
+        error: 'Use +6 for a plus handicap, or 10 for a 10.',
+      ),
+    );
+    if (value == null || !mounted) return;
+    await _act(
+        () => widget.api.setHandicapSeed(
+            widget.tournamentId, p['discord_id'].toString(), value),
+        '$name starting handicap saved.');
+  }
+
   double? _parseAdjustedPar(String raw) {
     final v = double.tryParse(raw.trim());
     return v == null || !v.isFinite || v <= 0 ? null : v;
@@ -265,22 +291,48 @@ class _HandicapAdminScreenState extends State<HandicapAdminScreen> {
       'gate' || 'gate_profile' || 'gate_form' => 'from the gate form',
       'profile' => 'from their profile',
       'squabbit' => 'from Squabbit',
+      'league_season' => 'league handicap',
+      'last_known' => 'last known Golf+',
       _ => 'source: ${s.replaceAll('_', ' ')}',
     };
   }
 
-  Widget _player(Map<String, dynamic> p) {
+  Widget _player(Map<String, dynamic> p, {bool trial = false}) {
     final handicap = (p['handicap'] as num?)?.toDouble();
     final source = _sourceLabel(p['handicap_source']);
+    final league = (p['league_handicap'] as num?)?.toDouble();
+    final seed = (p['league_seed'] as num?)?.toDouble();
+    final leagueRounds = (p['league_rounds'] as num?)?.toInt() ?? 0;
     return ListTile(
       contentPadding: EdgeInsets.zero,
       title: Text(golferDisplayName((p['display_name'] ?? '?').toString(),
           p['golfplus_handle']?.toString())),
-      subtitle: handicap == null
-          ? const Text('No handicap — not ranked',
-              style: TextStyle(color: Colors.red))
-          : Text('Locked for this tournament'
-              '${source == null ? '' : ' · $source'}'),
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (handicap == null)
+            const Text('No handicap — not ranked',
+                style: TextStyle(color: Colors.red))
+          else
+            Text('Locked for this tournament'
+                '${source == null ? '' : ' · $source'}'),
+          if (trial && league != null)
+            Text('League ${formatHandicap(league)} · started '
+                '${seed == null ? '–' : formatHandicap(seed)} · '
+                '$leagueRounds counted '
+                '${leagueRounds == 1 ? 'round' : 'rounds'}'),
+          if (trial)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: _busy ? null : () => _editSeed(p),
+                child: Text(seed == null
+                    ? 'Enter starting handicap'
+                    : 'Edit starting handicap'),
+              ),
+            ),
+        ],
+      ),
       trailing: Row(mainAxisSize: MainAxisSize.min, children: [
         Text(handicap == null ? '–' : formatHandicap(handicap),
             style:
@@ -312,6 +364,8 @@ class _HandicapAdminScreenState extends State<HandicapAdminScreen> {
           final imports = (data['squabbit_imports'] as num?)?.toInt() ?? 0;
           final rounds = _list(data, 'rounds');
           final players = _list(data, 'players');
+          final trial = data['league_handicap_trial']
+              as Map<String, dynamic>?;
           return ListView(padding: const EdgeInsets.all(16), children: [
             Text(widget.tournamentName,
                 style: Theme.of(context).textTheme.titleLarge),
@@ -344,6 +398,15 @@ class _HandicapAdminScreenState extends State<HandicapAdminScreen> {
                   'This tournament is completed, so its scoring mode '
                   'can\'t be changed.',
                   style: TextStyle(color: Colors.grey)),
+            if (trial != null) ...[
+              const SizedBox(height: 12),
+              Text('League handicap shadow trial',
+                  style: Theme.of(context).textTheme.titleMedium),
+              Text('Squabbit stays official. Our handicap starts from '
+                  'Golf+ once, then moves only on verified app rounds '
+                  'in this league after each tournament ends. Events '
+                  'ending before ${trial['counts_from']} never count.'),
+            ],
             const Divider(height: 32),
             Text('Rounds', style: Theme.of(context).textTheme.titleMedium),
             const Text('Adjusted par is what net scores are measured '
@@ -355,7 +418,7 @@ class _HandicapAdminScreenState extends State<HandicapAdminScreen> {
             const Text('Handicaps are locked for this tournament. '
                 'Editing one here changes this tournament only.'),
             if (players.isEmpty) const Text('No players.'),
-            for (final p in players) _player(p),
+            for (final p in players) _player(p, trial: trial != null),
           ]);
         },
       ),

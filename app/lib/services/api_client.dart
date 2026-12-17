@@ -753,6 +753,17 @@ class ApiClient {
               {'handicap': handicap}) as Map<String, dynamic>? ??
           {});
 
+  /// Correct a player's season starting handicap in the league
+  /// shadow trial. Future locks derive from it; a started event
+  /// keeps its lock until that lock itself is edited.
+  Future<Map<String, dynamic>> setHandicapSeed(
+          String tournamentId, String playerId, double handicap) async =>
+      (await _put(
+              '/api/tournaments/$tournamentId/handicap-seeds/'
+              '${Uri.encodeComponent(playerId)}',
+              {'handicap': handicap}) as Map<String, dynamic>? ??
+          {});
+
   /// Set one round's adjusted par by hand; null clears the override
   /// and goes back to the seeded value, if there is one.
   Future<Map<String, dynamic>> setAdjustedPar(

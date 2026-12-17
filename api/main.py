@@ -3062,18 +3062,45 @@ def _tournament_has_started(t: dict) -> bool:
     return str(start)[:10] <= datetime.now(timezone.utc).date().isoformat()
 
 
+async def _pull_golfplus_handicap(t: dict, pid: str):
+    """(handicap, source) or (None, None): fresh Golf+ Pro pull
+    first; Golf+ down falls back to the last known handicap (gate
+    profile, then card stats)."""
+    profile = await db.get_gate_profile(DB_PATH, t["guild_id"], pid)
+    if profile and profile.get("golf_user_id"):
+        payload = await fetch_golfplus_pro_stats(profile["golf_user_id"])
+        value = payload.get("handicap") if isinstance(payload, dict) else None
+        if isinstance(value, (int, float)):
+            return float(value), "golfplus"
+    if profile and profile.get("pro_handicap") is not None:
+        return float(profile["pro_handicap"]), "last_known"
+    card = await db.get_player_card(DB_PATH, t["guild_id"], pid)
+    stats = (card or {}).get("stats") or {}
+    if stats.get("pro_handicap") is not None:
+        return float(stats["pro_handicap"]), "last_known"
+    return None, None
+
+
 async def _ensure_handicap_locks(t: dict) -> None:
-    """Lock missing Golf+ Pro handicaps for a started handicap event.
+    """Lock missing handicaps for a started handicap event.
 
     Idempotent (INSERT OR IGNORE): a locked handicap never moves on
     its own, so the minute loop, the switch itself, and lazy reads
     can all call this. Registered players plus anyone holding a card
-    are covered, which is also how a mid-tournament joiner gets
-    theirs locked. Fresh Golf+ pull first; Golf+ down falls back to
-    the last known handicap (gate profile, then card stats); nothing
-    on file leaves the player unlocked and unranked until an admin
-    enters one. One pull per player per tournament, GGAccessible
-    handicap-mode events only.
+    are covered in handicap mode, which is also how a mid-tournament
+    joiner gets theirs locked; the comparison/shadow view covers
+    app-card holders only. Nothing on file leaves the player
+    unlocked until an admin enters one.
+
+    League shadow trial (Cayden, 2026-12-16): in a trial season the
+    lock is our own league handicap -- seeded once from Golf+ when
+    first needed (a pre-trial Golf+/last-known lock on the current
+    event becomes the seed, so the number a player is already
+    playing off is the number they start from), then moved only by
+    verified rounds in that league. Squabbit stays official; this
+    only feeds the comparison net unless an admin ever flips the
+    tournament itself. Outside a trial, the Dec 13 behavior exactly:
+    a fresh Golf+ pull per player per tournament.
     """
     if (t.get("league") != "ggaccessible" or t["status"] == "completed"
             or db.tournament_is_historical(t)
@@ -3081,11 +3108,15 @@ async def _ensure_handicap_locks(t: dict) -> None:
         return
     handicap_mode = (await db.tournament_scoring_mode(DB_PATH, t["id"])
                      == "alpenglow_handicap")
+    trial = await db.tournament_handicap_trial(DB_PATH, t)
     # Comparison view (Cayden, 2026-12-13): while Squabbit stays
     # official, players with a real app gross card still get a locked
     # handicap so our net can sit next to Squabbit's for analysis.
-    # Official standings, points, and purse never read it.
-    if not handicap_mode and not await db.squabbit_net_official(DB_PATH, t):
+    # Official standings, points, and purse never read it. A trial
+    # event locks its card holders even before a Squabbit source is
+    # attached, so the seed is pulled when they first play.
+    if (not handicap_mode and trial is None
+            and not await db.squabbit_net_official(DB_PATH, t)):
         return
     locks = await db.list_tournament_handicaps(DB_PATH, t["id"])
     pids = ({r["discord_id"] for r in await db.get_roster(DB_PATH, t["id"])}
@@ -3094,26 +3125,32 @@ async def _ensure_handicap_locks(t: dict) -> None:
              for c in await db.get_scorecards(DB_PATH, t["id"])
              if c.get("player_discord_id")
              and c["status"] in ("pending", "verified")}
-    for pid in sorted(pids - set(locks)):
-        profile = await db.get_gate_profile(DB_PATH, t["guild_id"], pid)
-        handicap = source = None
-        if profile and profile.get("golf_user_id"):
-            payload = await fetch_golfplus_pro_stats(profile["golf_user_id"])
-            value = payload.get("handicap") if isinstance(payload, dict) else None
-            if isinstance(value, (int, float)):
-                handicap, source = float(value), "golfplus"
-        if handicap is None and profile \
-                and profile.get("pro_handicap") is not None:
-            handicap, source = float(profile["pro_handicap"]), "last_known"
-        if handicap is None:
-            card = await db.get_player_card(DB_PATH, t["guild_id"], pid)
-            stats = (card or {}).get("stats") or {}
-            if stats.get("pro_handicap") is not None:
-                handicap = float(stats["pro_handicap"])
-                source = "last_known"
-        if handicap is not None:
-            await db.lock_tournament_handicap(
-                DB_PATH, t["id"], pid, handicap, source)
+    for pid in sorted(pids):
+        if trial is not None:
+            season_id = trial["season_id"]
+            if await db.get_season_handicap_seed(
+                    DB_PATH, season_id, pid) is None:
+                lock = locks.get(pid)
+                if lock and lock["source"] in ("golfplus", "last_known"):
+                    handicap, source = lock["handicap"], lock["source"]
+                else:
+                    handicap, source = await _pull_golfplus_handicap(t, pid)
+                if handicap is not None:
+                    await db.seed_season_handicap(
+                        DB_PATH, season_id, pid, handicap, source)
+            if pid in locks:
+                continue  # a started event never moves on its own
+            current = await db.current_league_handicap(
+                DB_PATH, season_id, pid)
+            if current is not None:
+                await db.lock_tournament_handicap(
+                    DB_PATH, t["id"], pid, current["handicap"],
+                    "league_season")
+        elif pid not in locks:
+            handicap, source = await _pull_golfplus_handicap(t, pid)
+            if handicap is not None:
+                await db.lock_tournament_handicap(
+                    DB_PATH, t["id"], pid, handicap, source)
 
 
 async def _ensure_all_handicap_locks() -> None:
@@ -3150,7 +3187,8 @@ async def _comparison_nets(t: dict) -> dict:
                 continue
             strokes = sl.course_handicap_strokes(
                 locks[pid]["handicap"], sum(pars), adj)
-            row = out.setdefault(pid, {"to_par": 0, "rounds": 0})
+            row = out.setdefault(pid, {"to_par": 0, "rounds": 0,
+                                       "handicap": locks[pid]["handicap"]})
             row["to_par"] += c["total"] - strokes - sum(pars)
             row["rounds"] += 1
     return out
@@ -3168,6 +3206,14 @@ async def _handicap_admin_data(t: dict) -> dict:
             players[pid] = {"discord_id": pid,
                             "display_name": db.display_name_of(p, pid),
                             "golfplus_handle": p.get("golfplus_handle")}
+    trial = await db.tournament_handicap_trial(DB_PATH, t)
+    league = {}
+    if trial is not None:
+        for pid in await db.list_season_handicap_seeds(
+                DB_PATH, trial["season_id"]):
+            if pid in players:
+                league[pid] = await db.current_league_handicap(
+                    DB_PATH, trial["season_id"], pid)
     rounds = []
     for r in await db.list_rounds(DB_PATH, t["id"]):
         adj, override = await lr.round_adjusted_par(DB_PATH, t, r)
@@ -3190,12 +3236,22 @@ async def _handicap_admin_data(t: dict) -> dict:
             r for r in await db.list_imported_scores(DB_PATH, t["id"])
             if r["to_par"] is not None]),
         "rounds": rounds,
+        # Shadow trial (2026-12-16): None outside a trial season.
+        "league_handicap_trial": (
+            {"season_id": trial["season_id"],
+             "season_name": trial["season"]["name"],
+             "counts_from": trial["counts_from"]}
+            if trial is not None else None),
         "players": [{
             "discord_id": pid,
             "display_name": p.get("display_name") or pid,
             "golfplus_handle": p.get("golfplus_handle"),
             "handicap": locks[pid]["handicap"] if pid in locks else None,
             "handicap_source": locks[pid]["source"] if pid in locks else None,
+            "league_handicap": (league.get(pid) or {}).get("handicap"),
+            "league_seed": (league.get(pid) or {}).get("seed"),
+            "league_seed_source": (league.get(pid) or {}).get("seed_source"),
+            "league_rounds": (league.get(pid) or {}).get("rounds"),
         } for pid, p in sorted(
             players.items(),
             key=lambda kv: (kv[1].get("golfplus_handle")
@@ -3258,6 +3314,31 @@ async def put_locked_handicap(tournament_id: int, player_id: str,
     await db.set_tournament_handicap(
         DB_PATH, t["id"], player_id, body.handicap, "admin")
     await _reaward_completed_points(t)
+    return await _handicap_admin_data(t)
+
+
+@app.put("/api/tournaments/{tournament_id}/handicap-seeds/{player_id}")
+async def put_handicap_seed(tournament_id: int, player_id: str,
+                            body: LockedHandicapUpdate,
+                            user: AdminUser) -> dict:
+    """Correct a player's season starting handicap (shadow trial).
+    Future locks derive from the corrected seed; an event already
+    locked keeps its lock until an admin edits that lock itself, so
+    a seed fix can never silently rewrite a started tournament."""
+    t = await _tournament_or_404(tournament_id)
+    if not -20 <= body.handicap <= 54:
+        raise HTTPException(status_code=422, detail={
+            "code": "bad_handicap",
+            "message": "Handicap looks out of range (plus handicaps "
+                       "are negative, e.g. +6 is -6)."})
+    trial = await db.tournament_handicap_trial(DB_PATH, t)
+    if trial is None:
+        raise HTTPException(status_code=409, detail={
+            "code": "no_handicap_trial",
+            "message": "This tournament is not in a league handicap "
+                       "trial season."})
+    await db.set_season_handicap_seed(
+        DB_PATH, trial["season_id"], player_id, body.handicap)
     return await _handicap_admin_data(t)
 
 
@@ -7375,7 +7456,12 @@ async def leaderboard(tournament_id: int, user: CurrentUser) -> dict:
                 "is_placeholder": bool(c.get("is_placeholder")),
                 "total": c["total"],
                 "gross_total": c.get("gross_total"),
-                "handicap": c.get("handicap"),
+                # Official handicap in handicap mode; beside the
+                # shadow comparison net, the locked league handicap
+                # it was measured with (2026-12-16).
+                "handicap": c.get("handicap") if c.get("handicap") is not None
+                else comparison.get(c.get("player_discord_id"), {})
+                .get("handicap"),
                 "comparison_net_to_par": (
                     comparison.get(c.get("player_discord_id"), {})
                     .get("to_par")),
@@ -7419,7 +7505,10 @@ async def leaderboard(tournament_id: int, user: CurrentUser) -> dict:
                 "status": "dnf",
                 "total": played.get("total"),
                 "gross_total": played.get("gross_total"),
-                "handicap": played.get("handicap"),
+                "handicap": played.get("handicap")
+                if played.get("handicap") is not None
+                else comparison.get(d.get("player_discord_id"), {})
+                .get("handicap"),
                 "comparison_net_to_par": (
                     comparison.get(d.get("player_discord_id"), {})
                     .get("to_par")),

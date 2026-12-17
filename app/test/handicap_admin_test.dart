@@ -10,6 +10,7 @@ class _FakeApi extends ApiClient {
   String? savedMode;
   double? savedHandicap;
   double? savedAdjustedPar;
+  double? savedSeed;
 
   final Map<String, dynamic> data = {
     'tournament_id': 41,
@@ -75,6 +76,13 @@ class _FakeApi extends ApiClient {
   Future<Map<String, dynamic>> setTournamentHandicap(
       String tournamentId, String playerId, double handicap) async {
     savedHandicap = handicap;
+    return data;
+  }
+
+  @override
+  Future<Map<String, dynamic>> setHandicapSeed(
+      String tournamentId, String playerId, double handicap) async {
+    savedSeed = handicap;
     return data;
   }
 
@@ -179,6 +187,46 @@ void main() {
     await tester.pumpAndSettle();
     expect(api.savedAdjustedPar, 69.1);
 
+    expect(tester.takeException(), isNull);
+    await tester.pump(const Duration(seconds: 10));
+  });
+
+  testWidgets('shadow trial shows league number and edits the seed',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 2800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final api = _FakeApi();
+    api.data['league_handicap_trial'] = {
+      'season_id': 7,
+      'season_name': 'Accessible S2',
+      'counts_from': '2026-12-16',
+    };
+    (api.data['players'] as List).first.addAll({
+      'league_handicap': -5.25,
+      'league_seed': -6.0,
+      'league_seed_source': 'golfplus',
+      'league_rounds': 2,
+    });
+    await tester.pumpWidget(MaterialApp(
+      home: HandicapAdminScreen(
+        api: api,
+        tournamentId: '41',
+        tournamentName: 'Fazio Canyon',
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('League handicap shadow trial'), findsOneWidget);
+    expect(find.textContaining('Squabbit stays official'), findsOneWidget);
+    expect(find.text('League +5.25 · started +6 · 2 counted rounds'),
+        findsOneWidget);
+    await tester.ensureVisible(find.text('Edit starting handicap'));
+    await tester.tap(find.text('Edit starting handicap'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '+5');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(api.savedSeed, -5);
     expect(tester.takeException(), isNull);
     await tester.pump(const Duration(seconds: 10));
   });

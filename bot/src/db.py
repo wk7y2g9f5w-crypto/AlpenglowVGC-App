@@ -1159,6 +1159,32 @@ CREATE TABLE IF NOT EXISTS tournament_handicaps(
   updated_at TEXT NOT NULL,
   PRIMARY KEY(tournament_id, player_discord_id)
 );
+-- League handicap shadow trial (Cayden, 2026-12-16): Squabbit net
+-- stays official while our own GGAccessible handicap builds beside
+-- it from app cards. Opt-in per season -- no row, no trial, so a
+-- deploy changes nothing. counts_from is a Pacific date: only
+-- tournaments ending on/after it ever feed the handicap, which is
+-- how starting mid-season counts the current event onward without
+-- backfilling events that had already ended. The seed is pulled
+-- once per player per season and never re-pulled; the current
+-- handicap itself is derived on read (no mutable table), so score
+-- corrections carry into future events on their own, while the
+-- tournament_handicaps lock keeps a started event still.
+CREATE TABLE IF NOT EXISTS season_handicap_trials(
+  season_id INTEGER PRIMARY KEY
+    REFERENCES seasons(id) ON DELETE CASCADE,
+  counts_from TEXT NOT NULL,
+  activated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS season_handicap_seeds(
+  season_id INTEGER NOT NULL REFERENCES seasons(id) ON DELETE CASCADE,
+  player_discord_id TEXT NOT NULL,
+  seed_handicap REAL NOT NULL,
+  source TEXT NOT NULL,
+  seeded_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(season_id, player_discord_id)
+);
 """
 
 
@@ -10988,3 +11014,200 @@ async def list_handicap_mode_tournaments(db_path) -> list[dict]:
         "SELECT t.* FROM tournaments t JOIN tournament_scoring_modes m"
         " ON m.tournament_id = t.id WHERE m.mode = 'alpenglow_handicap'"
         " AND t.league = 'ggaccessible' AND t.status != 'completed'")
+
+
+# ---------------------------------------------------------------------------
+# League handicap shadow trial (Cayden, 2026-12-16)
+#
+# Squabbit stays official. A season opts in once; each real player is
+# seeded once (the API does the Golf+ pull, this layer only stores),
+# and the current handicap is derived on read from the seed plus
+# verified app rounds in that league's season. Placeholders have no
+# Discord identity and no Golf+ number, so they never get one.
+# Adjusted pars are read live, not snapshotted per round: an admin
+# correction to a setup is meant to recalculate, and the tournament
+# lock (not the adjusted par) is what keeps a started event's
+# handicaps still.
+
+async def season_handicap_trial(db_path, season_id) -> dict | None:
+    return await _fetchone(
+        db_path,
+        "SELECT * FROM season_handicap_trials WHERE season_id = ?",
+        (season_id,))
+
+
+async def activate_season_handicap_trial(db_path, season_id,
+                                         counts_from=None) -> dict:
+    """Opt a GGAccessible season in, once. Idempotent: an existing
+    trial keeps its original counts_from, so re-running the
+    activation can never move the boundary. ``counts_from`` is a
+    Pacific date (default today Pacific); tournaments ending
+    before it never feed the handicap."""
+    season = await get_season(db_path, season_id)
+    if season is None or season["league"] != "ggaccessible":
+        raise ValueError("League handicaps are for GGAccessible seasons.")
+    await _execute(
+        db_path,
+        "INSERT OR IGNORE INTO season_handicap_trials"
+        " (season_id, counts_from, activated_at) VALUES (?,?,?)",
+        (season_id,
+         str(counts_from or scoring_logic.pacific_today())[:10],
+         utcnow_iso()))
+    return await season_handicap_trial(db_path, season_id)
+
+
+async def tournament_handicap_trial(db_path, tournament) -> dict | None:
+    """{season, counts_from, ...} when this GGAccessible stroke
+    tournament plays in a trial season and ends on/after the
+    boundary, else None. Dateless events are outside the trial:
+    there is no honest way to say whether they had already ended."""
+    t = tournament or {}
+    if (t.get("league") != "ggaccessible" or t.get("format") != "stroke"
+            or t.get("holes") != 18 or not t.get("end_date")):
+        return None
+    for season in await get_seasons_for_tournament(
+            db_path, t["id"], status=None):
+        if season["league"] != "ggaccessible":
+            continue
+        trial = await season_handicap_trial(db_path, season["id"])
+        if trial and str(t["end_date"])[:10] >= trial["counts_from"]:
+            return {**trial, "season": season}
+    return None
+
+
+async def get_season_handicap_seed(db_path, season_id, player_id):
+    return await _fetchone(
+        db_path,
+        "SELECT * FROM season_handicap_seeds WHERE season_id = ?"
+        " AND player_discord_id = ?",
+        (season_id, str(player_id)))
+
+
+async def list_season_handicap_seeds(db_path, season_id) -> dict:
+    rows = await _fetchall(
+        db_path,
+        "SELECT * FROM season_handicap_seeds WHERE season_id = ?",
+        (season_id,))
+    return {r["player_discord_id"]: r for r in rows}
+
+
+async def seed_season_handicap(db_path, season_id, player_id, handicap,
+                               source) -> dict:
+    """Seed only when absent (pulled once, never re-pulled)."""
+    now = utcnow_iso()
+    await _execute(
+        db_path,
+        "INSERT OR IGNORE INTO season_handicap_seeds (season_id,"
+        " player_discord_id, seed_handicap, source, seeded_at, updated_at)"
+        " VALUES (?,?,?,?,?,?)",
+        (season_id, str(player_id), float(handicap), source, now, now))
+    return await get_season_handicap_seed(db_path, season_id, player_id)
+
+
+async def set_season_handicap_seed(db_path, season_id, player_id,
+                                   handicap, source="admin") -> dict:
+    """Admin correction of the starting number. Future locks derive
+    from it; an event already locked keeps its lock until an admin
+    edits that lock itself."""
+    now = utcnow_iso()
+    await _execute(
+        db_path,
+        "INSERT INTO season_handicap_seeds (season_id, player_discord_id,"
+        " seed_handicap, source, seeded_at, updated_at) VALUES (?,?,?,?,?,?)"
+        " ON CONFLICT(season_id, player_discord_id) DO UPDATE SET"
+        " seed_handicap = excluded.seed_handicap,"
+        " source = excluded.source, updated_at = excluded.updated_at",
+        (season_id, str(player_id), float(handicap), source, now, now))
+    return await get_season_handicap_seed(db_path, season_id, player_id)
+
+
+def _handicap_pars(text):
+    try:
+        pars = [int(x) for x in (text or "").split(",")]
+    except ValueError:
+        return None
+    return pars if len(pars) == 18 else None
+
+
+async def league_handicap_differentials(db_path, season_id, player_id,
+                                        today=None) -> list[dict]:
+    """Eligible rounds for one player, oldest event first.
+
+    GGAccessible stroke, 18 holes, this season, ending on/after the
+    trial boundary, and the tournament has ENDED (completed, or its
+    end date fully passed Pacific) -- so the handicap updates after
+    a tournament, never between its rounds. Verified app cards
+    only: Squabbit gives one net number and no gross, and a gross is
+    never estimated back out of a net. Every verified round counts,
+    including the single round of an event the player DNF'd, so
+    abandoning a bad event protects nothing. A round with no
+    adjusted par is skipped, never invented.
+    """
+    trial = await season_handicap_trial(db_path, season_id)
+    if trial is None:
+        return []
+    out = []
+    tournaments = await get_season_tournaments(db_path, season_id)
+    tournaments.sort(key=lambda t: (str(t.get("end_date") or ""),
+                                    t["id"]))
+    for t in tournaments:
+        if (t["league"] != "ggaccessible" or t["format"] != "stroke"
+                or t["holes"] != 18 or not t.get("end_date")
+                or str(t["end_date"])[:10] < trial["counts_from"]
+                or not tournament_is_historical(t, today=today)):
+            continue
+        cards = {}
+        for c in await get_scorecards(db_path, t["id"]):
+            if (c.get("player_discord_id") == str(player_id)
+                    and c.get("team_id") is None
+                    and c["status"] == "verified"
+                    and not c.get("awaiting_witness")):
+                # Submitted order: a later card for the round wins,
+                # which is how a corrected score flows through.
+                cards[c.get("round_number") or 1] = c
+        if not cards:
+            continue
+        for r in await list_rounds(db_path, t["id"]):
+            c = cards.get(r["round_number"])
+            pars = _handicap_pars(r.get("pars") or t.get("pars"))
+            if c is None or pars is None:
+                continue
+            try:
+                holes = json.loads(c["holes_json"])
+            except (ValueError, TypeError):
+                continue
+            if (not isinstance(holes, list) or len(holes) != 18
+                    or any(not isinstance(s, int) or isinstance(s, bool)
+                           for s in holes)):
+                continue
+            adj, _ = await get_adjusted_par(
+                db_path, r.get("course") or t["course"],
+                r["tee_position"], r["pin_position"], r["wind_strength"],
+                t["green_speed"])
+            if adj is None:
+                continue
+            out.append({
+                "tournament_id": t["id"],
+                "round_number": r["round_number"],
+                "differential": scoring_logic.handicap_differential(
+                    holes, pars, adj),
+            })
+    return out
+
+
+async def current_league_handicap(db_path, season_id, player_id,
+                                  today=None) -> dict | None:
+    """{handicap, seed, seed_source, rounds} derived on read, or
+    None when the player has no seed yet."""
+    seed = await get_season_handicap_seed(db_path, season_id, player_id)
+    if seed is None:
+        return None
+    diffs = await league_handicap_differentials(
+        db_path, season_id, player_id, today=today)
+    return {
+        "handicap": scoring_logic.league_handicap(
+            seed["seed_handicap"], [d["differential"] for d in diffs]),
+        "seed": seed["seed_handicap"],
+        "seed_source": seed["source"],
+        "rounds": len(diffs),
+    }
