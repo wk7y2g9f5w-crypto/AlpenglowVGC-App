@@ -770,6 +770,41 @@ async def _course_pars_for_round(t: dict,
     return _round_effective(t, rnd)
 
 
+def _reject_nine_hole_only(course: str | None, holes: int) -> None:
+    """422 when a 9-hole-only course (e.g. Top of the Rock, Cayden
+    2026-12-17) is used for anything but a 9-hole round.
+
+    The check goes through getattr: a course module too old to know
+    about 9-hole-only courses (the local test mirror's snapshot) has
+    none in its data, so treating every course as 18-hole there is
+    correct for that data. Production loads the current module.
+    """
+    check = getattr(gc, "is_nine_hole_only", None)
+    if course and holes != 9 and check is not None and check(course):
+        message = getattr(gc, "nine_hole_only_message", None)
+        detail = (message(course) if message is not None else
+                  "That course is a 9-hole course — it can only be "
+                  "used for 9-hole rounds.")
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=detail,
+        )
+
+
+def _pars_or_422(course: str, holes: int) -> list[int]:
+    """Auto-fill pars for a course, or 422 with the right reason:
+    the 9-hole-only refusal for a short course used over more holes,
+    'Unknown course' for a name the course database doesn't know."""
+    _reject_nine_hole_only(course, holes)
+    auto = gc.course_pars(course, holes)
+    if not auto:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Unknown course — pick one from the course list.",
+        )
+    return auto
+
+
 async def _require_previous_round_played(tournament_id: int,
                                          player_discord_id: str,
                                          round_number: int) -> None:
@@ -1770,12 +1805,7 @@ def _validated_round(r: "RoundCreate", body: "TournamentCreate") -> dict:
     course = None
     pars_csv = None
     if r.course:
-        auto = gc.course_pars(r.course, body.holes)
-        if not auto:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Unknown course — pick one from the course list.",
-            )
+        auto = _pars_or_422(r.course, body.holes)
         course = r.course
         pars_csv = ",".join(str(p) for p in auto)
     return {
@@ -2196,6 +2226,9 @@ async def create_tournament(body: TournamentCreate, user: CrewUser) -> dict:
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)
         )
 
+    # A 9-hole-only course is refused for 18-hole tournaments even
+    # when the creator supplies manual pars — the course has no back 9.
+    _reject_nine_hole_only(body.course, body.holes)
     pars_clean = None
     if body.pars:
         try:
@@ -4417,6 +4450,9 @@ async def edit_tournament(
     tournament_id: int, patch: TournamentUpdate, user: CrewUser
 ) -> dict:
     t = await _tournament_or_404(tournament_id)
+    # A 9-hole-only course can't be moved onto an 18-hole tournament.
+    if patch.course is not None:
+        _reject_nine_hole_only(patch.course, t["holes"])
     new_start = patch.start_date or t.get("start_date")
     new_end = patch.end_date or t.get("end_date")
     try:
@@ -4564,12 +4600,7 @@ async def update_round(
     course = None
     pars_csv = None
     if patch.course is not None:
-        auto = gc.course_pars(patch.course, t["holes"])
-        if not auto:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Unknown course — pick one from the course list.",
-            )
+        auto = _pars_or_422(patch.course, t["holes"])
         course = patch.course
         pars_csv = ",".join(str(p) for p in auto)
     if patch.format is not None and t["format"] != "mixed":
@@ -6050,12 +6081,8 @@ async def list_casual_tee_times(user: CurrentUser) -> dict:
 async def create_casual_tee_time(body: CasualTeeTimeCreate,
                                 user: CurrentUser) -> dict:
     # Pars auto-fill from the course database, like tournaments.
-    auto = gc.course_pars(body.course.strip(), 18)
-    if not auto:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Unknown course — pick one from the course list.",
-        )
+    # Casual cards are 18 holes, so 9-hole-only courses are refused.
+    auto = _pars_or_422(body.course.strip(), 18)
     pars = ",".join(str(x) for x in auto)
     try:
         tt_id = await db.create_casual_tee_time(
@@ -6143,11 +6170,7 @@ async def update_casual_tee_time(tt_id: str, body: CasualTeeTimeUpdate,
     fields.pop("matchplay", None)
     fields.pop("altshot", None)
     if "course" in fields:
-        auto = gc.course_pars(fields["course"].strip(), 18)
-        if not auto:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Unknown course — pick one from the course list.")
+        auto = _pars_or_422(fields["course"].strip(), 18)
         fields["pars"] = ",".join(str(x) for x in auto)
     await db.update_casual_tee_time(DB_PATH, tt_id, fields)
     return await _casual_json(DB_PATH, await _casual_or_404(tt_id))
@@ -6749,12 +6772,8 @@ async def list_altshot_tee_times(user: CurrentUser) -> dict:
 @app.post("/api/altshot-tee-times")
 async def create_altshot_tee_time(body: AltShotTeeTimeCreate,
                                   user: CurrentUser) -> dict:
-    auto = gc.course_pars(body.course.strip(), 18)
-    if not auto:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Unknown course — pick one from the course list.",
-        )
+    # Alt-shot cards are 18 holes, so 9-hole-only courses are refused.
+    auto = _pars_or_422(body.course.strip(), 18)
     pars = ",".join(str(x) for x in auto)
     try:
         tt_id = await db.create_altshot_tee_time(
@@ -6788,11 +6807,7 @@ async def update_altshot_tee_time(tt_id: str, body: AltShotTeeTimeUpdate,
     fields = {k: v for k, v in body.model_dump(exclude_unset=True).items()
               if v is not None or k == "team_size"}
     if "course" in fields:
-        auto = gc.course_pars(fields["course"].strip(), 18)
-        if not auto:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Unknown course — pick one from the course list.")
+        auto = _pars_or_422(fields["course"].strip(), 18)
         fields["pars"] = ",".join(str(x) for x in auto)
     try:
         return await _enrich_altshot_tt(
@@ -7187,12 +7202,8 @@ async def list_matchplay_tee_times(user: CurrentUser) -> dict:
 @app.post("/api/matchplay/tee-times")
 async def create_matchplay_tee_time(body: MatchPlayTeeTimeCreate,
                                     user: CurrentUser) -> dict:
-    auto = gc.course_pars(body.course.strip(), 18)
-    if not auto:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Unknown course — pick one from the course list.",
-        )
+    # Match-play cards are 18 holes, so 9-hole-only courses are refused.
+    auto = _pars_or_422(body.course.strip(), 18)
     pars = ",".join(str(x) for x in auto)
     try:
         tt_id = await db.create_matchplay_tee_time(
@@ -7233,11 +7244,7 @@ async def update_matchplay_tee_time(tt_id: str, body: MatchPlayTeeTimeUpdate,
     fields = {k: v for k, v in body.model_dump(exclude_unset=True).items()
               if v is not None}
     if "course" in fields:
-        auto = gc.course_pars(fields["course"].strip(), 18)
-        if not auto:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Unknown course — pick one from the course list.")
+        auto = _pars_or_422(fields["course"].strip(), 18)
         fields["pars"] = ",".join(str(x) for x in auto)
     return await _enrich_matchplay_tt(
         await db.update_matchplay_tee_time(DB_PATH, tt_id, fields))

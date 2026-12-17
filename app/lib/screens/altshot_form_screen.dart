@@ -78,7 +78,9 @@ class _AltShotFormScreenState extends State<AltShotFormScreen> {
       final courses = await _api.getCourses();
       final e = widget.existing;
       setState(() {
-        _courses = courses;
+        // Alt-shot cards are 18 holes: 9-hole-only courses (Top of
+        // the Rock) are not offered here.
+        _courses = courses.where((c) => !c.isNineHoleOnly).toList();
         if (e != null) {
           for (final c in courses) {
             if (c.name == e.course) _course = c;

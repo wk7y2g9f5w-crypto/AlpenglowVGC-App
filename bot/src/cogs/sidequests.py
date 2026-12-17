@@ -84,6 +84,13 @@ class SideQuests(commands.Cog):
     ):
         db_path = self.bot.db_path
         guild_id = str(interaction.guild_id)
+        # 9-hole-only courses (Top of the Rock, Cayden 2026-12-17) can
+        # only be logged as 9-hole rounds.
+        if holes != 9 and golfplus_courses.is_nine_hole_only(course.strip()):
+            await interaction.response.send_message(
+                f"❌ {golfplus_courses.nine_hole_only_message(course.strip())}",
+                ephemeral=True)
+            return
         try:
             names = sl.parse_names_list(players)
         except ValueError as e:

@@ -14,7 +14,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "bot"))
-from src.golfplus_courses import COURSES  # noqa: E402
+from src.golfplus_courses import COURSES, NINE_HOLE_ONLY  # noqa: E402
 
 DATA = json.loads((REPO / "bot" / "src" / "adjusted_pars.json").read_text())
 
@@ -35,7 +35,12 @@ class AdjustedParsDataTest(unittest.TestCase):
         date.fromisoformat(DATA["imported_at"])  # raises if not ISO
 
     def test_every_app_course_covered_exactly(self):
-        self.assertEqual(set(DATA["courses"]), set(COURSES))
+        # 9-hole-only courses (Top of the Rock, Cayden 2026-12-17) are
+        # exempt: vrgolfstats' adjusted-par tables are built for
+        # 18-hole cards, so the short course carries none and the
+        # handicap code fails safe (skips it) when a setup is missing.
+        self.assertEqual(set(DATA["courses"]),
+                         set(COURSES) - set(NINE_HOLE_ONLY))
 
     def test_every_course_has_all_108_setups(self):
         self.assertEqual(len(EXPECTED_KEYS), 108)

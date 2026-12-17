@@ -329,6 +329,13 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
       showSnack(context, 'Pick a course.', error: true);
       return;
     }
+    if (_course!.isNineHoleOnly && _holes != 9) {
+      showSnack(context,
+          '${_course!.name} is a 9-hole course — set the tournament '
+          'to 9 holes.',
+          error: true);
+      return;
+    }
     if (_startDate == null || _endDate == null) {
       showSnack(context, 'Pick a start and end date.', error: true);
       return;
@@ -687,15 +694,18 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
                           decoration: InputDecoration(
                             labelText: 'Holes',
                             border: const OutlineInputBorder(),
-                            helperText: _numRounds > 1
-                                ? 'Multi-round is 18 holes'
-                                : null,
+                            helperText: _course?.isNineHoleOnly == true
+                                ? '9-hole course'
+                                : _numRounds > 1
+                                    ? 'Multi-round is 18 holes'
+                                    : null,
                           ),
                           items: const [9, 18]
                               .map((h) => DropdownMenuItem(
                                   value: h, child: Text('$h holes')))
                               .toList(),
-                          onChanged: _numRounds > 1
+                          onChanged: _numRounds > 1 ||
+                                  _course?.isNineHoleOnly == true
                               ? null
                               : (v) =>
                                   setState(() => _holes = v ?? 18),
@@ -720,6 +730,17 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
                               .toList(),
                           onChanged: (v) => setState(() {
                             _course = v;
+                            // 9-hole-only courses (Top of the Rock)
+                            // force a single 9-hole round.
+                            if (v != null && v.isNineHoleOnly) {
+                              _holes = 9;
+                              if (_numRounds > 1) {
+                                _numRounds = 1;
+                                _roundSettings =
+                                    _roundSettings.sublist(0, 1);
+                                _applyDefaultRoundDates();
+                              }
+                            }
                             _applyDefaultRoundCourses();
                           }),
                         ),
@@ -776,7 +797,9 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
                                   fontWeight: FontWeight.bold)),
                           IconButton(
                             icon: const Icon(Icons.add),
-                            onPressed: _numRounds < 5 && _format != 'match'
+                            onPressed: _numRounds < 5 &&
+                                    _format != 'match' &&
+                                    _course?.isNineHoleOnly != true
                                 ? () => _setNumRounds(_numRounds + 1)
                                 : null,
                           ),
@@ -787,6 +810,10 @@ class _CreateTournamentScreenState extends State<CreateTournamentScreen> {
                   if (_format == 'match')
                     const Text(
                         'Match play is single-round.',
+                        style: TextStyle(color: Colors.grey, fontSize: 12)),
+                  if (_course?.isNineHoleOnly == true)
+                    const Text(
+                        'This is a 9-hole course — single round, 9 holes.',
                         style: TextStyle(color: Colors.grey, fontSize: 12)),
                   if (_numRounds > 1) ...[
                     const Text(

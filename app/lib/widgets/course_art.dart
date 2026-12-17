@@ -47,6 +47,7 @@ const _courseArt = {
   'bellerive-country-club': 'Bellerive Country Club',
   'royal-dornoch': 'Royal Dornoch',
   'te-arai-north': 'Te Arai North',
+  'top-of-the-rock': 'Top of the Rock',
   'alpine': 'Alpine',
   'bethpage-black': 'Bethpage Black',
   'grass-clippings': 'Grass Clippings',

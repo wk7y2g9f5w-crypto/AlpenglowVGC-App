@@ -1416,6 +1416,13 @@ class GolfCourse {
 
   int get parTotal => pars.fold(0, (a, b) => a + b);
 
+  /// Holes this course has, from its official pars (9 or 18).
+  int get holes => pars.length;
+
+  /// 9-hole-only courses (Top of the Rock, Cayden 2026-12-17) can
+  /// only host 9-hole rounds — 18-hole forms must not offer them.
+  bool get isNineHoleOnly => pars.length == 9;
+
   factory GolfCourse.fromJson(Map<String, dynamic> j) => GolfCourse(
         name: j['name'].toString(),
         pars: ((j['pars'] as List?) ?? [])

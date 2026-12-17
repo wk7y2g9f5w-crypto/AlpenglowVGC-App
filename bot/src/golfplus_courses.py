@@ -64,6 +64,10 @@ COURSES = [
     "Te Arai North",
     "Alpine",
     "Bethpage Black",
+    # Added 2026-12-17 (Cayden): Golf+'s new 9-hole short course.
+    # 9-HOLE ONLY — see NINE_HOLE_ONLY below; it must never host an
+    # 18-hole round or tournament.
+    "Top of the Rock",
 ]
 
 
@@ -88,7 +92,8 @@ def course_choices(current: str, limit: int = 25) -> list[tuple[str, str]]:
 # entered from Golf+ rounds; the real course's official card is NOT the
 # source when Golf+ differs (e.g. Medinah, TPC Southwind, East Lake,
 # Lofoten Links were all corrected to Golf+ pars 2026-12-10).
-# Each entry was verified: 18 holes, pars 3-6, sum == Golf+ total par.
+# Each entry was verified: 18 holes, pars 3-6, sum == Golf+ total par —
+# except NINE_HOLE_ONLY courses, whose entries hold exactly their 9 pars.
 # Keys must match COURSES entries exactly. Courses without an entry
 # simply don't auto-fill — pars stay manual.
 COURSE_PARS = {
@@ -267,7 +272,61 @@ COURSE_PARS = {
     "Alpine": [4, 3, 4, 5, 3, 4, 4, 4, 4, 5, 4, 3, 4, 3, 4, 5, 4, 4],
     # Bethpage Black (Farmingdale NY), total par 70.
     "Bethpage Black": [4, 4, 3, 5, 4, 4, 4, 3, 4, 4, 4, 4, 5, 3, 4, 4, 3, 4],
+
+    # Added 2026-12-17 (Cayden: add as 9-hole only).
+    # Source: Golf+ website Courses data (golfplusvr.com) — Golf+ pars.
+    # Top of the Rock (Big Cedar Lodge short course): 9 holes, all
+    # par 3, total par 27. This entry intentionally has 9 pars, not 18.
+    "Top of the Rock": [3, 3, 3, 3, 3, 3, 3, 3, 3],
 }
+
+
+# Courses that exist in Golf+ as 9-hole courses only (Cayden 2026-12-17:
+# Top of the Rock is added as 9-hole only). A course is 9-hole-only when
+# its COURSE_PARS entry holds 9 pars; such a course may only be used for
+# 9-hole rounds/tournaments, and every creation/edit path must refuse it
+# for 18 holes (course_pars below returns None for holes > 9, and the
+# API/bot guards turn that into a clear refusal).
+NINE_HOLE_ONLY = frozenset(
+    name for name, pars in COURSE_PARS.items() if len(pars) == 9
+)
+
+
+def _lookup(course_name: str) -> tuple[str, list[int]] | None:
+    """(canonical name, full pars) for a known course, or None.
+
+    Exact match first, then an unambiguous case-insensitive substring
+    match (so "pebble" finds Pebble Beach Golf Links).
+    """
+    key = (course_name or "").strip()
+    if key in COURSE_PARS:
+        return key, COURSE_PARS[key]
+    needle = key.lower()
+    matches = [(name, pars) for name, pars in COURSE_PARS.items()
+               if needle and needle in name.lower()]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def course_holes(course_name: str) -> int | None:
+    """How many holes a known course has (9 or 18), or None if unknown."""
+    found = _lookup(course_name)
+    return len(found[1]) if found else None
+
+
+def is_nine_hole_only(course_name: str) -> bool:
+    """True when the course is a 9-hole-only course (see NINE_HOLE_ONLY)."""
+    found = _lookup(course_name)
+    return bool(found) and found[0] in NINE_HOLE_ONLY
+
+
+def nine_hole_only_message(course_name: str) -> str:
+    """Clear refusal text for using a 9-hole-only course over 18 holes."""
+    found = _lookup(course_name)
+    name = found[0] if found else (course_name or "").strip()
+    return (f"{name} is a 9-hole course — it can only be used for "
+            f"9-hole rounds.")
 
 
 def course_pars(course_name: str, holes: int) -> list[int] | None:
@@ -275,16 +334,15 @@ def course_pars(course_name: str, holes: int) -> list[int] | None:
 
     Exact match first, then an unambiguous case-insensitive substring
     match (so "pebble" finds Pebble Beach Golf Links). Returns the front
-    9 for 9-hole events. Pure function, unit-testable.
+    9 for 9-hole events. A 9-hole-only course returns None when more
+    than 9 holes are asked for — it has no back 9 to slice from, and
+    callers must refuse rather than pad or repeat its pars. Pure
+    function, unit-testable.
     """
-    key = (course_name or "").strip()
-    full = COURSE_PARS.get(key)
-    if full is None:
-        needle = key.lower()
-        matches = [pars for name, pars in COURSE_PARS.items()
-                   if needle and needle in name.lower()]
-        if len(matches) == 1:
-            full = matches[0]
-    if not full:
+    found = _lookup(course_name)
+    if not found:
+        return None
+    full = found[1]
+    if holes > len(full):
         return None
     return list(full[:holes])

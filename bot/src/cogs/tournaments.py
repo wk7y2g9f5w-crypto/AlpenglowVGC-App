@@ -686,6 +686,16 @@ class Tournaments(commands.Cog):
             await interaction.followup.send(f"❌ {e}", ephemeral=True)
             return
 
+        # 9-hole-only courses (Top of the Rock, Cayden 2026-12-17) can
+        # never host an 18-hole tournament — refused even with manual
+        # pars, since the course has no back 9.
+        if holes != 9 and golfplus_courses.is_nine_hole_only(course.strip()):
+            await interaction.followup.send(
+                f"❌ {golfplus_courses.nine_hole_only_message(course.strip())}",
+                ephemeral=True,
+            )
+            return
+
         pars_clean = None
         pars_auto = False
         if pars:
@@ -1104,6 +1114,13 @@ class Tournaments(commands.Cog):
             await interaction.response.send_message(
                 "❌ Nothing to change — give me a new `name`, `description`, "
                 "`start_date`, `end_date` or `course`.", ephemeral=True)
+            return
+        # A 9-hole-only course can't be moved onto an 18-hole tournament.
+        if (course and course.strip() and t["holes"] != 9
+                and golfplus_courses.is_nine_hole_only(course.strip())):
+            await interaction.response.send_message(
+                f"❌ {golfplus_courses.nine_hole_only_message(course.strip())}",
+                ephemeral=True)
             return
         new_start = start_date or t.get("start_date")
         new_end = end_date or t.get("end_date")
