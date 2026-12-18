@@ -57,6 +57,7 @@ from src import db  # noqa: E402
 from src import config  # noqa: E402
 from src import scoring_logic as sl  # noqa: E402
 from src import leaderboard_render as lr  # noqa: E402
+from src import teams_boards  # noqa: E402
 from src import golfplus_courses as gc  # noqa: E402
 from src import push as push_mod  # noqa: E402
 from src import score_events  # noqa: E402
@@ -7853,9 +7854,84 @@ async def leaderboard_card(tournament_id: int, round_number: int,
                             "is_placeholder": placeholder},
                 "official": _public_official(cell), "cards": cards}
     if fmt in ("best_ball", "alt_shot", "scramble", "mixed"):
+        rows, _ = await lr._team_rows(DB_PATH, t, include_in_progress=True)
+        if team_id is None and (discord_id is not None
+                                or placeholder_id is not None):
+            # A player tap from the native Singles board (Cayden
+            # 2026-12-18): resolve the player's team from the same
+            # _team_rows member cells. A strokeplay round returns
+            # that player's own card; any other round falls through
+            # to the team's card below (a scramble tap is the shared
+            # team card, exactly like a team-row tap).
+            def _member_matches(m: dict) -> bool:
+                if discord_id is not None:
+                    return m.get("discord_id") == discord_id
+                return m.get("placeholder_id") == placeholder_id
+
+            found_row = found_cell = found_member = None
+            for r in rows:
+                for d in r.get("rounds", []):
+                    if d.get("format") != "strokeplay":
+                        continue
+                    m = next((mm for mm in d.get("member_scores", [])
+                              if _member_matches(mm)), None)
+                    if m is not None:
+                        found_row, found_member = r, m
+                        if d["round_number"] == round_number:
+                            found_cell = d
+                        break
+                if found_row is not None:
+                    break
+            if found_row is None:
+                raise _card_not_found()
+            if found_cell is not None:
+                if found_member.get("total") is None:
+                    raise _card_not_found()
+                member_pars = pars
+                member_player = (
+                    await db.get_player(
+                        DB_PATH, found_member.get("discord_id"))
+                    if found_member.get("discord_id") else None)
+                member_handle = (
+                    member_player.get("golfplus_handle")
+                    if member_player else
+                    found_member["display_name"]
+                    if found_member.get("is_placeholder") else None)
+                if found_member["status"] == "squabbit":
+                    cards = [_public_squabbit_card(
+                        found_member, found_member["display_name"],
+                        member_handle,
+                        bool(found_member.get("is_placeholder")))]
+                else:
+                    card = (await db.get_latest_player_card(
+                        DB_PATH, t["id"], found_member.get("discord_id"),
+                        round_number)
+                        if found_member.get("discord_id") else None)
+                    if (card is None
+                            or card["status"] != found_member["status"]):
+                        raise _card_not_found()
+                    cards = [_public_app_card(
+                        card, member_pars, found_member["display_name"],
+                        member_handle,
+                        bool(found_member.get("is_placeholder")))]
+                return {
+                    **base,
+                    "format": "strokeplay",
+                    "subject": {
+                        "kind": ("placeholder"
+                                 if found_member.get("is_placeholder")
+                                 else "player"),
+                        "display_name": found_member["display_name"],
+                        "golfplus_handle": member_handle,
+                        "is_placeholder": bool(
+                            found_member.get("is_placeholder")),
+                    },
+                    "official": _public_official(found_member),
+                    "cards": cards,
+                }
+            team_id = found_row["team_id"]
         if team_id is None:
             raise _card_not_found()
-        rows, _ = await lr._team_rows(DB_PATH, t, include_in_progress=True)
         row = next((r for r in rows if r["team_id"] == team_id), None)
         cell = next((d for d in (row or {}).get("rounds", [])
                      if d["round_number"] == round_number), None)
@@ -7930,6 +8006,167 @@ async def leaderboard_card(tournament_id: int, round_number: int,
                 "official": _public_official(cell), "cards": cards}
     # Match play has no round scores to tap.
     raise _card_not_found()
+
+
+# --------------------------------------------------------------------------
+# Native GGA Teams boards (Cayden 2026-12-18)
+#
+# The Discord bot's Scoreboard / Singles / Standings boards, computed
+# by src/teams_boards.py from the app's own scores (the leaderboard's
+# helpers, so app cards win over Squabbit imports) for the Flutter
+# app to draw natively. One payload carries all three boards so
+# they can never disagree with each other. Corrections — a week's
+# matchups, the seeded Week 1 historical finals, missing-player
+# penalties — are admin-editable per season/week and stored in
+# teams_board_config over the defaults in src/teams_boards.py.
+# --------------------------------------------------------------------------
+@app.get("/api/tournaments/{tournament_id}/teams-boards")
+async def teams_boards_payload(tournament_id: int,
+                               user: CurrentUser) -> dict:
+    t = await _tournament_or_404(tournament_id)
+    if t.get("league") != "gga_teams":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "teams_boards_unavailable",
+                    "message": "Teams boards are for GGA Teams events."})
+    return await teams_boards.compute_boards(DB_PATH, t)
+
+
+class TeamsBoardConfigUpdate(BaseModel):
+    """One week's board correction. ``matchups`` replaces the
+    week's pairings (six pairings, each team exactly once);
+    ``historical_finals`` replaces the week's seeded record-only
+    finals (or null clears the seed); ``penalties`` replaces the
+    week's missing-player penalties (or null clears them). Fields
+    left out are untouched."""
+
+    week: int
+    matchups: list[list[str]] | None = None
+    historical_finals: dict[str, int] | None = None
+    penalties: dict[str, dict[str, int]] | None = None
+
+
+async def _teams_season_or_404(tournament_id: int) -> tuple[dict, dict]:
+    t = await _tournament_or_404(tournament_id)
+    if t.get("league") != "gga_teams":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "teams_boards_unavailable",
+                    "message": "Teams boards are for GGA Teams events."})
+    seasons = await db.get_seasons_for_tournament(
+        DB_PATH, t["id"], status=None)
+    season = next((s for s in seasons if s.get("league") == "gga_teams"),
+                  None)
+    if season is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "no_teams_season",
+                    "message": "This tournament is not in a Teams season."})
+    return t, season
+
+
+@app.get("/api/tournaments/{tournament_id}/teams-board-config")
+async def get_teams_board_config(tournament_id: int,
+                                 user: AdminUser) -> dict:
+    """The effective board config (defaults + admin corrections) for
+    this tournament's season, plus the stored correction rows."""
+    t, season = await _teams_season_or_404(tournament_id)
+    effective = await teams_boards.resolve_config(
+        DB_PATH, t["guild_id"], season["id"])
+    overrides = await db.get_teams_board_config(
+        DB_PATH, t["guild_id"], season["id"])
+    return {
+        "season_id": season["id"],
+        "matchups": {
+            str(week): [list(pair) for pair in pairs]
+            for week, pairs in effective["matchups"].items()
+        },
+        "penalties": {
+            str(week): value
+            for week, value in effective["penalties"].items()
+        },
+        "historical_finals": {
+            str(week): value
+            for week, value in effective["historical_finals"].items()
+        },
+        "overrides": [
+            {"week": row["week"], "kind": row["kind"],
+             "data": row["data"], "updated_by": row.get("updated_by"),
+             "updated_at": row.get("updated_at")}
+            for row in overrides
+        ],
+    }
+
+
+@app.put("/api/tournaments/{tournament_id}/teams-board-config")
+async def put_teams_board_config(tournament_id: int,
+                                 body: TeamsBoardConfigUpdate,
+                                 user: AdminUser) -> dict:
+    """Correct one week's matchups / historical finals / penalties.
+    A correction carries its consequences: records, standings, and
+    the scoreboard all recompute from it on the next read."""
+    t, season = await _teams_season_or_404(tournament_id)
+    fields = body.model_fields_set
+    if body.week < 1:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "invalid_week",
+                    "message": "Week must be 1 or higher."})
+    if "matchups" in fields:
+        if teams_boards._valid_matchups(body.matchups) is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={"code": "invalid_matchups",
+                        "message": "Matchups must be six pairings "
+                                   "covering each of the twelve teams "
+                                   "exactly once."})
+        await db.set_teams_board_config(
+            DB_PATH, t["guild_id"], season["id"], body.week, "matchups",
+            body.matchups, user["discord_id"])
+    if "historical_finals" in fields:
+        if (body.historical_finals is not None
+                and teams_boards._valid_totals(body.historical_finals)
+                is None):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={"code": "invalid_historical_finals",
+                        "message": "Historical finals must map team "
+                                   "names to to-par totals."})
+        await db.set_teams_board_config(
+            DB_PATH, t["guild_id"], season["id"], body.week,
+            "historical_finals", body.historical_finals,
+            user["discord_id"])
+    if "penalties" in fields:
+        if (body.penalties is not None
+                and teams_boards._valid_penalties(body.penalties) is None):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={"code": "invalid_penalties",
+                        "message": "Penalties must map teams to "
+                                   "{player: strokes}."})
+        await db.set_teams_board_config(
+            DB_PATH, t["guild_id"], season["id"], body.week, "penalties",
+            body.penalties, user["discord_id"])
+    return await get_teams_board_config(tournament_id, user)
+
+
+@app.delete("/api/tournaments/{tournament_id}/teams-board-config")
+async def delete_teams_board_config(tournament_id: int, week: int,
+                                    kind: str, user: AdminUser) -> dict:
+    """Remove one week's correction entirely (the built-in default
+    applies again). ``kind`` is matchups, historical_finals, or
+    penalties."""
+    t, season = await _teams_season_or_404(tournament_id)
+    if kind not in ("matchups", "historical_finals", "penalties"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "invalid_kind",
+                    "message": "kind must be matchups, historical_finals, "
+                               "or penalties."})
+    removed = await db.delete_teams_board_config(
+        DB_PATH, t["guild_id"], season["id"], week, kind)
+    return {"removed": removed,
+            **(await get_teams_board_config(tournament_id, user))}
 
 
 # --------------------------------------------------------------------------

@@ -371,7 +371,14 @@ class LeaderboardCardApiTest(unittest.TestCase):
 
         self.assertEqual(self.get_card(tid, 1, team_id=bills).status_code,
                          404)
-        self.assertEqual(self.get_card(tid, 1, discord_id="10").status_code,
+        # A member's player selector on the scramble round resolves to
+        # their team's shared card (Cayden, 2026-12-18: tapping a
+        # player score anywhere opens the relevant card). A player on
+        # no team still 404s.
+        body = self.card_ok(tid, 1, discord_id="10")
+        self.assertEqual(body["format"], "scramble")
+        self.assertEqual(body["subject"]["display_name"], "Raiders")
+        self.assertEqual(self.get_card(tid, 1, discord_id="99").status_code,
                          404)
 
     def test_teams_squabbit_scramble_live_and_placeholder_single(self):

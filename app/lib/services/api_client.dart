@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 
 import '../models/models.dart';
+import '../models/teams_boards.dart';
 import 'auth.dart';
 
 /// Error thrown for non-2xx API responses. [code] is the backend's
@@ -647,6 +648,18 @@ class ApiClient {
             '/api/tournaments/$tournamentId/rounds/$roundNumber', fields)
         as Map<String, dynamic>;
     return Tournament.fromJson(body);
+  }
+
+  /// The native GGA Teams boards (Scoreboard / Singles / Standings)
+  /// for a Teams tournament; an unavailable payload (not in a Teams
+  /// season, no saved matchups for the week) parses to
+  /// TeamsBoardsData.available == false.
+  Future<TeamsBoardsData> getTeamsBoards(String tournamentId) async {
+    final body = await _get('/api/tournaments/$tournamentId/teams-boards');
+    if (body is! Map<String, dynamic>) {
+      return const TeamsBoardsData(available: false);
+    }
+    return TeamsBoardsData.fromJson(body);
   }
 
   Future<LeaderboardData> getLeaderboard(String tournamentId) async {

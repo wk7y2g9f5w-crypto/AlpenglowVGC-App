@@ -3,12 +3,14 @@ import 'dart:async';
 
 import '../models/gga_teams.dart';
 import '../models/models.dart';
+import '../models/teams_boards.dart';
 import '../services/api_client.dart';
 import '../services/auth.dart';
 import '../widgets/common.dart';
 import '../widgets/course_art.dart';
 import '../widgets/leaderboard_rounds.dart';
 import '../widgets/player_name.dart';
+import '../widgets/teams_boards.dart';
 import '../widgets/season_standings_view.dart';
 import 'handicap_admin_screen.dart';
 import 'squabbit_admin_screen.dart';
@@ -79,7 +81,9 @@ class _TournamentDetailScreenState extends State<TournamentDetailScreen> {
       'Tee Times',
       'Leaderboard',
       if (showPlayers) 'Players',
-      if (isTeamFormat) 'Teams',
+      // The GGA Teams tab is the season standings page (rosters and
+      // their management live on it) — Cayden, 2026-12-18.
+      if (isTeamFormat) t.league == 'gga_teams' ? 'Standings' : 'Teams',
     ];
     final tabs = tabLabels.map((label) => Tab(text: label)).toList();
     // Derived, not a magic number, so adding/removing a tab above
@@ -1411,22 +1415,32 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
   late Future<LeaderboardData> _future;
 
   /// 0 = tournament leaderboard, 1 = season points standings.
+  /// GGA Teams adds the native boards (Cayden, 2026-12-18):
+  /// 2 = Scoreboard, 3 = Singles, 4 = Standings.
   int _view = 0;
+
+  Future<TeamsBoardsData>? _boardsFuture;
 
   Timer? _poll;
 
   ApiClient get _api => ApiClient(
       baseUrl: widget.settings.baseUrl, token: widget.auth.token ?? '');
 
+  bool get _isGgaTeams => widget.tournament.league == 'gga_teams';
+
   @override
   void initState() {
     super.initState();
     _future = _api.getLeaderboard(widget.tournament.id);
+    if (_isGgaTeams) {
+      _boardsFuture = _fetchBoards();
+    }
     // Live leaderboard: silently re-fetch every 30s while this screen is
     // open, so newly submitted cards appear without a manual pull. Only
     // the tournament view polls; the season view refreshes on pull only.
     _poll = Timer.periodic(const Duration(seconds: 30), (_) {
       if (mounted && _view == 0) _refresh();
+      if (mounted && _view >= 2) _refreshBoards();
     });
   }
 
@@ -1442,6 +1456,26 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
     await f;
   }
 
+  Future<TeamsBoardsData> _fetchBoards() {
+    // The board views consume this through a FutureBuilder, but the
+    // future also sits unlistened while another view is showing —
+    // swallow errors on a side branch so a failed boards fetch never
+    // becomes an unhandled async error. The FutureBuilder still sees
+    // the error on the original future.
+    final f = _api.getTeamsBoards(widget.tournament.id);
+    f.then((_) {}, onError: (_) {});
+    return f;
+  }
+
+  Future<void> _refreshBoards() async {
+    if (!_isGgaTeams) return;
+    final f = _fetchBoards();
+    setState(() => _boardsFuture = f);
+    try {
+      await f;
+    } catch (_) {}
+  }
+
   @override
   Widget build(BuildContext context) {
     return Column(
@@ -1455,9 +1489,14 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
               border: OutlineInputBorder(),
               isDense: true,
             ),
-            items: const [
-              DropdownMenuItem(value: 0, child: Text('Tournament')),
-              DropdownMenuItem(value: 1, child: Text('Season')),
+            items: [
+              const DropdownMenuItem(value: 0, child: Text('Tournament')),
+              const DropdownMenuItem(value: 1, child: Text('Season')),
+              if (_isGgaTeams) ...const [
+                DropdownMenuItem(value: 2, child: Text('Scoreboard')),
+                DropdownMenuItem(value: 3, child: Text('Singles')),
+                DropdownMenuItem(value: 4, child: Text('Standings')),
+              ],
             ],
             onChanged: (v) {
               if (v == null) return;
@@ -1468,8 +1507,48 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
         // The header with the dates collapses on this tab, so the
         // tournament view carries its own small date line.
         if (_view == 0) TournamentDatesLine(tournament: widget.tournament),
-        Expanded(child: _view == 0 ? _tournamentView() : _seasonView()),
+        Expanded(
+          child: _view == 0
+              ? _tournamentView()
+              : _view == 1
+                  ? _seasonView()
+                  : _boardView(),
+        ),
       ],
+    );
+  }
+
+  /// One of the native Teams boards, picked by [_view] (2/3/4).
+  Widget _boardView() {
+    return AsyncBody<TeamsBoardsData>(
+      future: _boardsFuture!,
+      onRefresh: _refreshBoards,
+      builder: (context, data) {
+        if (!data.available) {
+          return ListView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            children: const [
+              SizedBox(height: 120),
+              Center(
+                child: Text(
+                  'No saved matchups for this week yet, so the '
+                  'boards are not available.',
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            ],
+          );
+        }
+        final view = switch (_view) {
+          3 => TeamsSinglesView(
+              api: _api, tournamentId: widget.tournament.id, data: data),
+          4 => TeamsStandingsView(
+              api: _api, tournamentId: widget.tournament.id, data: data),
+          _ => TeamsScoreboardView(
+              api: _api, tournamentId: widget.tournament.id, data: data),
+        };
+        return RefreshIndicator(onRefresh: _refreshBoards, child: view);
+      },
     );
   }
 
@@ -1672,14 +1751,39 @@ class _TeamsTabState extends State<_TeamsTab> {
   String? _myDiscordId;
   bool _isAdmin = false;
 
+  /// Season standings for the GGA Teams tab (Cayden, 2026-12-18):
+  /// the tab reads as the standings page first — teams in standings
+  /// order with their W-L-T records — while the roster cards and
+  /// every management action stay exactly where they were. Records
+  /// come from the teams-boards endpoint (the same final-only logic
+  /// as the native boards); rosters still come from getTeams, merged
+  /// on the team name. Null until loaded, and null for good when the
+  /// boards are unavailable — the tab then keeps its plain order.
+  TeamsBoardsData? _boards;
+
   ApiClient get _api => ApiClient(
       baseUrl: widget.settings.baseUrl, token: widget.auth.token ?? '');
+
+  bool get _isGgaTeams => widget.tournament.league == 'gga_teams';
 
   @override
   void initState() {
     super.initState();
     _future = _api.getTeams(widget.tournament.id);
     _loadMe();
+    if (_isGgaTeams) _loadBoards();
+  }
+
+  Future<void> _loadBoards() async {
+    try {
+      final boards = await _api.getTeamsBoards(widget.tournament.id);
+      if (mounted && boards.available) {
+        setState(() => _boards = boards);
+      }
+    } catch (_) {
+      // Standings are an overlay on the roster tab; a boards failure
+      // leaves the tab exactly as it was.
+    }
   }
 
   Future<void> _loadMe() async {
@@ -1698,6 +1802,19 @@ class _TeamsTabState extends State<_TeamsTab> {
     final f = _api.getTeams(widget.tournament.id);
     setState(() => _future = f);
     await f;
+    if (_isGgaTeams) await _loadBoards();
+  }
+
+  /// Standings lookup by team name, plus the flattened standings
+  /// order (division by division, as on the standings graphic).
+  ({Map<String, StandingsTeamLine> lines, Map<String, int> order})
+      get _standingsIndex {
+    final boards = _boards;
+    if (boards == null) return (lines: {}, order: {});
+    return (
+      lines: standingsLinesByTeam(boards),
+      order: standingsOrderByTeam(boards),
+    );
   }
 
   Future<void> _formTeam() async {
@@ -1917,14 +2034,51 @@ class _TeamsTabState extends State<_TeamsTab> {
               ),
             );
           }
+          // Standings-first ordering (GGA Teams): cards follow the
+          // season standings order and carry each team's record;
+          // teams the standings don't know keep their API order at
+          // the end. Rosters and management are untouched.
+          final standings = _standingsIndex;
+          final displayTeams = [...teams]..sort((a, b) {
+              final ai = standings.order[a['name']?.toString()] ?? 1 << 30;
+              final bi = standings.order[b['name']?.toString()] ?? 1 << 30;
+              return ai.compareTo(bi);
+            });
+          final showStandingsHeader = _boards != null;
           return RefreshIndicator(
             onRefresh: _refresh,
             child: ListView.builder(
               padding: const EdgeInsets.fromLTRB(12, 12, 12, 80),
-              itemCount: teams.length,
+              itemCount: displayTeams.length + (showStandingsHeader ? 1 : 0),
               itemBuilder: (context, i) {
-                final raw = teams[i];
+                if (showStandingsHeader && i == 0) {
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'SEASON STANDINGS',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 15,
+                            letterSpacing: 1.5,
+                          ),
+                        ),
+                        Text(
+                          'Week ${_boards!.week ?? ''} · '
+                          '${_boards!.latestWeekFinal ? 'FINAL' : 'IN PROGRESS'}'
+                          ' · records move only when a matchup goes final',
+                          style: const TextStyle(
+                              color: Colors.grey, fontSize: 12),
+                        ),
+                      ],
+                    ),
+                  );
+                }
+                final raw = displayTeams[i - (showStandingsHeader ? 1 : 0)];
                 final team = GgaTeam.fromJson(raw);
+                final standingLine = standings.lines[team.name];
                 final canDelete = _isAdmin ||
                     team.createdBy == _myDiscordId;
                 // GGA Teams squads are exactly 3 (alt-shot pairs 2,
@@ -1956,6 +2110,23 @@ class _TeamsTabState extends State<_TeamsTab> {
                                       fontWeight: FontWeight.bold,
                                       fontSize: 16)),
                             ),
+                            if (standingLine != null) ...[
+                              Text(
+                                standingLine.record,
+                                style: const TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 15),
+                              ),
+                              if (standingLine.streak != null) ...[
+                                const SizedBox(width: 6),
+                                Text(
+                                  standingLine.streak!,
+                                  style: const TextStyle(
+                                      color: Colors.grey, fontSize: 12),
+                                ),
+                              ],
+                              const SizedBox(width: 4),
+                            ],
                             if (canAdd)
                               IconButton(
                                 tooltip: 'Add a teammate',

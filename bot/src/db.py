@@ -371,6 +371,16 @@ CREATE TABLE IF NOT EXISTS season_points(
   points INTEGER NOT NULL,
   UNIQUE(season_id, tournament_id, player_discord_id)
 );
+CREATE TABLE IF NOT EXISTS teams_board_config(
+  guild_id TEXT NOT NULL,
+  season_id INTEGER NOT NULL REFERENCES seasons(id) ON DELETE CASCADE,
+  week INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('matchups','historical_finals','penalties')),
+  data TEXT NOT NULL,
+  updated_by TEXT,
+  updated_at TEXT,
+  PRIMARY KEY (guild_id, season_id, week, kind)
+);
 CREATE TABLE IF NOT EXISTS tournament_leaders(
   tournament_id INTEGER PRIMARY KEY REFERENCES tournaments(id) ON DELETE CASCADE,
   leader_key TEXT NOT NULL,
@@ -7363,6 +7373,60 @@ async def get_season_tournaments(db_path, season_id) -> list[dict]:
         " ON st.tournament_id = t.id WHERE st.season_id = ? ORDER BY t.id ASC",
         (season_id,),
     )
+
+
+async def get_teams_board_config(db_path, guild_id, season_id) -> list[dict]:
+    """Admin correction rows for the native GGA Teams boards
+    (src/teams_boards.py): one row per (week, kind) override, with
+    ``data`` already JSON-decoded (None when the stored text is not
+    valid JSON — the caller then falls back to the defaults). Kinds:
+    'matchups', 'historical_finals', 'penalties'."""
+    rows = await _fetchall(
+        db_path,
+        "SELECT * FROM teams_board_config WHERE guild_id = ?"
+        " AND season_id = ? ORDER BY week, kind",
+        (str(guild_id), season_id),
+    )
+    for row in rows:
+        try:
+            row["data"] = json.loads(row["data"])
+        except (ValueError, TypeError):
+            row["data"] = None
+    return rows
+
+
+async def set_teams_board_config(db_path, guild_id, season_id, week, kind,
+                                 data, updated_by) -> None:
+    """Upsert one Teams-board correction row. ``data`` is any
+    JSON-serializable value; None is stored as a JSON null, which
+    src/teams_boards.resolve_config reads as "no value for this
+    week" — the way an admin clears a seeded default (e.g. the
+    Week 1 historical finals) without deleting history. Use
+    delete_teams_board_config to remove a correction entirely."""
+    await _execute(
+        db_path,
+        "INSERT INTO teams_board_config"
+        " (guild_id, season_id, week, kind, data, updated_by, updated_at)"
+        " VALUES (?,?,?,?,?,?,?)"
+        " ON CONFLICT(guild_id, season_id, week, kind) DO UPDATE SET"
+        " data = excluded.data, updated_by = excluded.updated_by,"
+        " updated_at = excluded.updated_at",
+        (str(guild_id), season_id, week, kind, json.dumps(data),
+         updated_by, utcnow_iso()),
+    )
+
+
+async def delete_teams_board_config(db_path, guild_id, season_id, week,
+                                    kind) -> bool:
+    """Remove one Teams-board correction row entirely, so the
+    built-in default applies again. True when a row was removed."""
+    _, rowcount = await _execute(
+        db_path,
+        "DELETE FROM teams_board_config WHERE guild_id = ?"
+        " AND season_id = ? AND week = ? AND kind = ?",
+        (str(guild_id), season_id, week, kind),
+    )
+    return bool(rowcount)
 
 
 async def get_seasons_for_tournament(db_path, tournament_id,

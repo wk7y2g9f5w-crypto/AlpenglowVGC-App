@@ -76,12 +76,15 @@ void main() {
     });
   }
 
-  testWidgets('GGA Teams keeps Players and Teams tabs', (tester) async {
+  testWidgets('GGA Teams keeps Players and its standings tab',
+      (tester) async {
     await pump(tester, event('gga_teams', format: 'mixed'));
     expect(find.text('Tee Times'), findsOneWidget);
     expect(find.text('Leaderboard'), findsOneWidget);
     expect(find.text('Players'), findsOneWidget);
-    expect(find.text('Teams'), findsOneWidget);
+    // The Teams tab is the Standings page now (Cayden, 2026-12-18).
+    expect(find.text('Standings'), findsOneWidget);
+    expect(find.text('Teams'), findsNothing);
 
     await tester.tap(find.text('Leaderboard'));
     await tester.pumpAndSettle();
@@ -89,8 +92,17 @@ void main() {
     expect(tester.getSize(find.byType(TabBarView)).height,
         greaterThanOrEqualTo(844 * 0.75));
 
-    // Header returns on the roster tab.
-    await tester.tap(find.text('Teams'));
+    // The leaderboard's board switcher offers the native boards.
+    await tester.tap(find.byType(DropdownButtonFormField<int>));
+    await tester.pumpAndSettle();
+    expect(find.text('Scoreboard'), findsOneWidget);
+    expect(find.text('Singles'), findsOneWidget);
+    await tester.tap(find.text('Tournament').last);
+    await tester.pumpAndSettle();
+
+    // Header returns on the standings/roster tab. (The dropdown's
+    // own "Standings" item also matches the text, so tap the Tab.)
+    await tester.tap(find.widgetWithText(Tab, 'Standings'));
     await tester.pumpAndSettle();
     expect(find.text('Test Course'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
