@@ -1,13 +1,15 @@
-// PortraitStatusNotes tests: the Profile "Card photo (optional)"
-// status lines — the portrait lock ("Your portrait is set until
-// <date>", Cayden 2026-12-09) and the placed-portrait note.
+// PortraitStatusNotes tests: the "Card photo (optional)" status
+// lines — the portrait lock ("Your portrait is set until <date>",
+// Cayden 2026-12-09) and the placed-portrait note. The photo
+// section moved from Profile to the Player card options screen
+// (Cayden, 2026-12-19); the notes widget moved with it.
 //
 // The notes live in their own widget (PortraitStatusNotes) so they
-// can be driven with a bare TradingCard: the full Profile screen
+// can be driven with a bare TradingCard: the full options screen
 // needs auth + settings scaffolding to pump.
 
 import 'package:alpenglow_vgc/models/models.dart';
-import 'package:alpenglow_vgc/screens/profile_screen.dart';
+import 'package:alpenglow_vgc/screens/player_card_options_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 

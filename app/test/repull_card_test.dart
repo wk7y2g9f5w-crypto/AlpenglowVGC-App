@@ -2,9 +2,10 @@
 // player re-pulls their OWN card — results rarity, foil and
 // pull artwork, locked season stats, same serial, old version saved to
 // history. 1 free re-roll per tournament, no stacking. The button
-// lives on Profile and, when viewing your own card, on the
-// player-profile screen; everyone sees it (not Cayden-only like
-// the regen). Tapping it asks for confirmation first (it rewrites
+// lives on the Player card options screen (behind the button at
+// the top of Profile, Cayden 2026-12-19) and, when viewing your
+// own card, on the player-profile screen; everyone sees it (not
+// Cayden-only like the regen). Tapping it asks for confirmation first (it rewrites
 // the card), then the pack flow runs: the roll happens when the
 // slice completes (backing out before the slice consumes nothing),
 // the card comes out back-first, flips, Done, and only then the
@@ -610,6 +611,13 @@ void main() {
       expect(find.textContaining('118'), findsNothing);
       expect(find.text('Use current card'), findsNothing);
       expect(find.byKey(const Key('profile-card-vault')), findsNothing);
+      // Card settings moved behind the Player card options button
+      // (Cayden, 2026-12-19): the re-pull lives on that screen now.
+      expect(find.text('Re-pull my card'), findsNothing);
+      await tester.tap(find.text('Player card options'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump();
       await toWarning(tester);
       // Tap outside the warning: backed out, nothing consumed.
       await tester.tapAt(const Offset(8, 8));
