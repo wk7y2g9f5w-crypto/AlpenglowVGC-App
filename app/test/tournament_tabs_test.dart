@@ -72,6 +72,17 @@ void main() {
       expect(find.text('Test Course'), findsNothing);
       expect(tester.getSize(find.byType(TabBarView)).height,
           greaterThanOrEqualTo(844 * 0.75));
+
+      // Non-Teams keeps the Season view in the switcher, exactly
+      // Tournament + Season and nothing else.
+      final button = tester.widget<DropdownButton<int>>(
+          find.byType(DropdownButton<int>));
+      expect(button.items!.map((i) => i.value), [0, 1]);
+      await tester.tap(find.byType(DropdownButtonFormField<int>));
+      await tester.pumpAndSettle();
+      expect(find.text('Season'), findsOneWidget);
+      await tester.tap(find.text('Tournament').last);
+      await tester.pumpAndSettle();
       await tester.pumpWidget(const SizedBox());
     });
   }
@@ -92,9 +103,15 @@ void main() {
     expect(tester.getSize(find.byType(TabBarView)).height,
         greaterThanOrEqualTo(844 * 0.75));
 
-    // The leaderboard's board switcher offers the native boards.
+    // The leaderboard's board switcher offers the native boards —
+    // and no Season item: the Standings board replaces it on GGA
+    // Teams (Cayden, 2026-12-19).
+    final button = tester.widget<DropdownButton<int>>(
+        find.byType(DropdownButton<int>));
+    expect(button.items!.map((i) => i.value), [0, 2, 3, 4]);
     await tester.tap(find.byType(DropdownButtonFormField<int>));
     await tester.pumpAndSettle();
+    expect(find.text('Season'), findsNothing);
     expect(find.text('Scoreboard'), findsOneWidget);
     expect(find.text('Singles'), findsOneWidget);
     await tester.tap(find.text('Tournament').last);

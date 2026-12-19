@@ -1416,8 +1416,15 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
 
   /// 0 = tournament leaderboard, 1 = season points standings.
   /// GGA Teams adds the native boards (Cayden, 2026-12-18):
-  /// 2 = Scoreboard, 3 = Singles, 4 = Standings.
+  /// 2 = Scoreboard, 3 = Singles, 4 = Standings. On GGA Teams the
+  /// Season item is not offered at all — the Standings board
+  /// replaces it (Cayden, 2026-12-19).
   int _view = 0;
+
+  /// The view actually shown. A GGA Teams tournament can never be
+  /// on the Season view (it is not in the switcher), so a stale
+  /// Season selection falls back to the tournament leaderboard.
+  int get _shownView => _isGgaTeams && _view == 1 ? 0 : _view;
 
   Future<TeamsBoardsData>? _boardsFuture;
 
@@ -1439,8 +1446,8 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
     // open, so newly submitted cards appear without a manual pull. Only
     // the tournament view polls; the season view refreshes on pull only.
     _poll = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (mounted && _view == 0) _refresh();
-      if (mounted && _view >= 2) _refreshBoards();
+      if (mounted && _shownView == 0) _refresh();
+      if (mounted && _shownView >= 2) _refreshBoards();
     });
   }
 
@@ -1483,7 +1490,7 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
           child: DropdownButtonFormField<int>(
-            initialValue: _view,
+            initialValue: _shownView,
             decoration: const InputDecoration(
               labelText: 'Standings',
               border: OutlineInputBorder(),
@@ -1491,7 +1498,8 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
             ),
             items: [
               const DropdownMenuItem(value: 0, child: Text('Tournament')),
-              const DropdownMenuItem(value: 1, child: Text('Season')),
+              if (!_isGgaTeams)
+                const DropdownMenuItem(value: 1, child: Text('Season')),
               if (_isGgaTeams) ...const [
                 DropdownMenuItem(value: 2, child: Text('Scoreboard')),
                 DropdownMenuItem(value: 3, child: Text('Singles')),
@@ -1506,11 +1514,11 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
         ),
         // The header with the dates collapses on this tab, so the
         // tournament view carries its own small date line.
-        if (_view == 0) TournamentDatesLine(tournament: widget.tournament),
+        if (_shownView == 0) TournamentDatesLine(tournament: widget.tournament),
         Expanded(
-          child: _view == 0
+          child: _shownView == 0
               ? _tournamentView()
-              : _view == 1
+              : _shownView == 1
                   ? _seasonView()
                   : _boardView(),
         ),
@@ -1539,7 +1547,7 @@ class _LeaderboardTabState extends State<_LeaderboardTab> {
             ],
           );
         }
-        final view = switch (_view) {
+        final view = switch (_shownView) {
           3 => TeamsSinglesView(
               api: _api, tournamentId: widget.tournament.id, data: data),
           4 => TeamsStandingsView(
