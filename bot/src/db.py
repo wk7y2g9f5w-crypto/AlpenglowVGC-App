@@ -2940,31 +2940,35 @@ async def remove_invite_credit(db_path, guild_id, member_id) -> None:
 
 
 async def invite_leaderboard(db_path, guild_id) -> list[dict]:
-    """Verified-only inviters leaderboard for a guild.
+    """Inviters leaderboard for a guild: verified + pending counts.
 
-    A credit counts ONLY once the invited member has a gate_profiles row
-    in the same guild — never verify, no credit, and verification makes
-    an existing attribution count with no extra bookkeeping. Display
-    name prefers the inviter's own gate Golf+ username, else the name
-    stored at attribution time. Count desc, then name, then id — ties
-    are deterministic.
+    A verified credit counts ONLY once the invited member has a
+    gate_profiles row in the same guild — never verify, no credit, and
+    verification makes an existing attribution count with no extra
+    bookkeeping. An attribution whose member has no gate profile yet is
+    pending: it shows on the board with its own count (Cayden,
+    2026-12-19) but earns no verified credit until they verify.
+    Display name prefers the inviter's own gate Golf+ username, else
+    the name stored at attribution time. Verified desc, then pending
+    desc, then name, then id — ties are deterministic.
     """
     return await _fetchall(
         db_path,
         "SELECT a.inviter_id AS inviter_id,"
         " COALESCE(gp.golf_username, MAX(a.inviter_name), a.inviter_id)"
         "   AS display_name,"
-        " COUNT(*) AS verified_count"
+        " COUNT(invited.discord_id) AS verified_count,"
+        " COUNT(*) - COUNT(invited.discord_id) AS pending_count"
         " FROM invite_attributions a"
-        " JOIN gate_profiles invited"
+        " LEFT JOIN gate_profiles invited"
         "   ON invited.guild_id = a.guild_id"
         "  AND invited.discord_id = a.member_id"
         " LEFT JOIN gate_profiles gp"
         "   ON gp.guild_id = a.guild_id AND gp.discord_id = a.inviter_id"
         " WHERE a.guild_id = ? AND a.inviter_id IS NOT NULL"
         " GROUP BY a.inviter_id, gp.golf_username"
-        " ORDER BY verified_count DESC, LOWER(display_name) ASC,"
-        " a.inviter_id ASC",
+        " ORDER BY verified_count DESC, pending_count DESC,"
+        " LOWER(display_name) ASC, a.inviter_id ASC",
         (str(guild_id),))
 
 

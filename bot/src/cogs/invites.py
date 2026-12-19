@@ -7,6 +7,8 @@ His rules:
   diffing the invite list against the last snapshot, and remember it.
 - A credit counts ONLY once that person verifies through the gate.
   Never verify = no credit (the leaderboard query joins gate_profiles).
+  The board also shows each inviter's pending count on the same line —
+  invites attributed but not yet verified (Cayden, 2026-12-19).
 - Leave/rejoin still counts once; unknown joins stay uncredited and are
   never guessed at (vanity URL, no diff, or more than one invite
   changed = unknown).
@@ -142,26 +144,34 @@ def render_invite_leaderboard(rows) -> str:
     """Board text for the live inviters message. Pure function.
 
     Names, never mentions — posting or editing the board pings nobody.
+    Each line shows the player's verified count first, then how many
+    of their invites are still pending gate verification (Cayden,
+    2026-12-19). The empty state means no verified AND no pending
+    attributions — a pending-only board still lists its players.
     """
     lines = [
         "**🏆 GGA Inviters Leaderboard**",
         "Credit counts once the person you invited verifies through "
-        "the gate.",
+        "the gate. Pending invites are still waiting on verification.",
         "",
     ]
     if not rows:
-        lines.append("No verified invites yet — everyone starts at zero. "
+        lines.append("No invites yet — everyone starts at zero. "
                      "Bring someone in! ⛳")
         return "\n".join(lines)
     for i, row in enumerate(rows[:BOARD_TOP], start=1):
         name = discord.utils.escape_markdown(str(row["display_name"]))
-        count = int(row["verified_count"])
-        lines.append(f"{i}. **{name}** — {count} verified "
-                     f"{'invite' if count == 1 else 'invites'}")
+        verified = int(row["verified_count"])
+        pending = int(row.get("pending_count") or 0)
+        lines.append(f"{i}. **{name}** — {verified} verified "
+                     f"· {pending} pending")
     total = sum(int(r["verified_count"]) for r in rows)
+    pending_total = sum(int(r.get("pending_count") or 0) for r in rows)
     lines.append("")
     lines.append(f"{total} verified {'member' if total == 1 else 'members'}"
                  f" invited in total"
+                 + (f" · {pending_total} pending verification"
+                    if pending_total else "")
                  + (f" · top {BOARD_TOP} shown" if len(rows) > BOARD_TOP
                     else ""))
     return "\n".join(lines)

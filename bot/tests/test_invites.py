@@ -275,12 +275,16 @@ class TestTracking(InviteCase):
         guild.invite_list[0].uses = 41
         used = await cog.handle_join(FakeMember(333, guild, "New"))
         self.assertEqual(used["inviter_id"], "111")
-        # Joined but never verified: no credit.
-        self.assertEqual(await db.invite_leaderboard(self.db_path, GGA), [])
+        # Joined but never verified: no verified credit, one pending.
+        rows = await db.invite_leaderboard(self.db_path, GGA)
+        self.assertEqual([(r["display_name"], r["verified_count"],
+                           r["pending_count"]) for r in rows],
+                         [("Alice", 0, 1)])
         await self.verify(333)
         rows = await db.invite_leaderboard(self.db_path, GGA)
-        self.assertEqual([(r["display_name"], r["verified_count"])
-                          for r in rows], [("Alice", 1)])
+        self.assertEqual([(r["display_name"], r["verified_count"],
+                           r["pending_count"])
+                          for r in rows], [("Alice", 1, 0)])
         # Re-verify still once.
         await self.verify(333)
         self.assertEqual((await db.invite_leaderboard(
@@ -412,6 +416,67 @@ class TestTracking(InviteCase):
         self.assertEqual(await db.get_invite_cache(self.db_path, GGA), {})
 
 
+class TestPendingCounts(InviteCase):
+    """Pending = attributed, no gate profile yet (Cayden, 2026-12-19):
+    shown on the board on the same line as the verified count."""
+
+    async def test_pending_only_player_appears_with_zero_verified(self):
+        for mid in (301, 302):
+            await db.record_invite_join(self.db_path, GGA, mid,
+                                        inviter_id=111, inviter_name="Alice",
+                                        invite_code="x")
+        rows = await db.invite_leaderboard(self.db_path, GGA)
+        self.assertEqual([(r["display_name"], r["verified_count"],
+                           r["pending_count"]) for r in rows],
+                         [("Alice", 0, 2)])
+        text = invites.render_invite_leaderboard(rows)
+        self.assertIn("1. **Alice** — 0 verified · 2 pending", text)
+        self.assertIn("0 verified members invited in total", text)
+        self.assertIn("2 pending verification", text)
+        # Not the empty state: pending alone fills the board.
+        self.assertNotIn("No invites yet", text)
+        self.assertNotIn("everyone starts at zero", text)
+
+    async def test_ranking_verified_first_then_pending(self):
+        # Carol 1 verified + 2 pending; Alice 1 verified + 0 pending;
+        # Bob 0 verified + 3 pending. Verified outranks pending, and
+        # pending breaks the verified tie.
+        joins = [(401, 333, "Carol", True), (402, 333, "Carol", False),
+                 (403, 333, "Carol", False), (404, 111, "Alice", True),
+                 (405, 222, "Bob", False), (406, 222, "Bob", False),
+                 (407, 222, "Bob", False)]
+        for mid, inv, name, verified in joins:
+            await db.record_invite_join(self.db_path, GGA, mid,
+                                        inviter_id=inv, inviter_name=name,
+                                        invite_code="x")
+            if verified:
+                await self.verify(mid)
+        rows = await db.invite_leaderboard(self.db_path, GGA)
+        self.assertEqual([(r["display_name"], r["verified_count"],
+                           r["pending_count"]) for r in rows],
+                         [("Carol", 1, 2), ("Alice", 1, 0), ("Bob", 0, 3)])
+        text = invites.render_invite_leaderboard(rows)
+        self.assertLess(text.index("**Carol**"), text.index("**Alice**"))
+        self.assertLess(text.index("**Alice**"), text.index("**Bob**"))
+
+    async def test_pending_flips_to_verified_on_gate_profile(self):
+        await db.record_invite_join(self.db_path, GGA, 301, inviter_id=111,
+                                    inviter_name="Alice", invite_code="x")
+        rows = await db.invite_leaderboard(self.db_path, GGA)
+        self.assertEqual([(r["verified_count"], r["pending_count"])
+                          for r in rows], [(0, 1)])
+        await self.verify(301)
+        rows = await db.invite_leaderboard(self.db_path, GGA)
+        self.assertEqual([(r["verified_count"], r["pending_count"])
+                          for r in rows], [(1, 0)])
+
+    async def test_unknown_joins_are_neither_verified_nor_pending(self):
+        await db.record_invite_join(self.db_path, GGA, 301)  # no inviter
+        self.assertEqual(await db.invite_leaderboard(self.db_path, GGA), [])
+        self.assertIn("No invites yet",
+                      invites.render_invite_leaderboard([]))
+
+
 class TestBoardAndCommands(InviteCase):
     async def _board(self, guild, bot):
         channel = FakeChannel(10)
@@ -441,7 +506,7 @@ class TestBoardAndCommands(InviteCase):
         self.assertEqual([r["display_name"] for r in rows],
                          ["Bob", "AliceGolf", "Zed"])
         text = invites.render_invite_leaderboard(rows)
-        self.assertIn("1. **Bob** — 2 verified invites", text)
+        self.assertIn("1. **Bob** — 2 verified · 0 pending", text)
         self.assertIn("4 verified members invited in total", text)
         self.assertNotIn("<@", text)  # names, never pings
 
@@ -462,14 +527,14 @@ class TestBoardAndCommands(InviteCase):
         self.assertIn('Gate "heard from": "Bob from Golf+"',
                       ix.followup.sent[0][0])
         self.assertEqual(len(msg.edited), 1)  # same message, edited
-        self.assertIn("**Bob** — 1 verified invite", msg.content)
+        self.assertIn("**Bob** — 1 verified · 0 pending", msg.content)
         self.assertEqual(len(channel.sent), 1)  # nothing re-posted
 
         ix = self._admin_ix(guild, bot)
         await invites.Invites.invite_uncredit.callback(
             cog, ix, member=member)
         self.assertEqual(len(msg.edited), 2)
-        self.assertIn("No verified invites yet", msg.content)
+        self.assertIn("No invites yet", msg.content)
         # Rejoin on Alice's link: removal sticks.
         guild.invite_list[0].uses = 1
         self.assertIsNone(await cog.handle_join(FakeMember(333, guild)))
@@ -565,7 +630,7 @@ class TestBoardAndCommands(InviteCase):
                 ix, "NewGolfer", "Alice", "30", "America/Denver", "")
         self.assertIn("Verified as **NewGolfer**", ix.followup.sent[0][0])
         self.assertEqual(len(msg.edited), 1)  # prompt, in place
-        self.assertIn("**Alice** — 1 verified invite", msg.content)
+        self.assertIn("**Alice** — 1 verified · 0 pending", msg.content)
         self.assertEqual(len(channel.sent), 1)
 
 
