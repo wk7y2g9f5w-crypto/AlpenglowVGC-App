@@ -3,16 +3,17 @@
 A persistent button in #gga-profile-setup opens one form: Golf+ username,
 where they heard about us, age, and timezone (list + optional typed
 other). The bot verifies the name exactly against Golf+ (src/golfplus),
-saves the profile (Golf+ username + Pro handicap + tours + form answers)
-and hands out roles: the handicap places them — 5 or better gets ProTour
-and Accessible, anything else gets Accessible — plus Teams for everyone.
+saves the profile (Golf+ username + Pro handicap + tours + form answers).
+The handicap still places them on paper — 5 or better places ProTour and
+Accessible, anything else Accessible — and that placement is recorded in
+the profile, but the bot hands out NO roles (Cayden, 2026-12-22: league
+roles are assigned manually by admins from now on).
 New members see only #start-here, #server-rules and #gga-profile-setup
 until verified; the channel locks are applied by setup_gate.py (one-time,
 REST) and the map lives in src/gate_config.py.
 
-Re-verifying updates the profile (including the form answers) and grants
-any newly placed tour roles — roles are never removed (a member keeps
-every role once acquired).
+Re-verifying updates the profile (including the form answers). It never
+grants or removes roles.
 
 The live board: /post-gate-status creates #gate-status (admin-only,
 Welcome category) and posts one message the bot keeps updated — new
@@ -105,34 +106,27 @@ def status_message(status: str, name: str) -> str:
 
 
 def success_message(username: str, handicap: float | None,
-                    granted: list[str], already: list[str],
-                    failed: list[str], tz_note: str | None = None,
-                    config=None) -> str:
+                    tz_note: str | None = None,
+                    config=None, tours=None) -> str:
     """User-facing text for a successful verification. Pure function.
 
     config is a get_config() dict; None means the Alpenglow config
     (the module's convention — the cog always passes the resolved one).
+    tours is the placed tour list recorded on the profile (the handicap
+    placement still shows, but no roles are granted — Cayden,
+    2026-12-22: admins assign league roles manually).
     """
     cfg = config or gc.ALPENGLOW_CONFIG
-    tours = ", ".join(
+    placed = ", ".join(
         cfg["tour_label"][t] for t in ("protour", "ggaccessible")
-        if cfg["tour_role"][t] in granted + already
+        if t in (tours or [])
     ) or "—"
     lines = [
         f"✅ Verified as **{username}** "
         f"(Golf+ Pro handicap {golfplus.display_handicap(handicap)}) — "
-        f"your handicap places you in: {tours}."
+        f"your handicap places you in: {placed}.",
+        "An admin will assign your league roles.",
     ]
-    roles = granted + already
-    if roles:
-        lines.append(f"Your roles: {', '.join(f'**{r}**' for r in roles)}.")
-    if failed:
-        lines.append(
-            "⚠️ I couldn't hand out "
-            + ", ".join(f"**{r}**" for r in failed)
-            + " — an admin should move my role above the gate roles in "
-            "Server Settings → Roles, then you can re-verify."
-        )
     if tz_note:
         lines.append(tz_note)
     lines.append(f"Welcome to {cfg['guild_name']}! ⛳")
@@ -342,37 +336,6 @@ async def refresh_all_gate_boards(bot) -> None:
                           getattr(guild, "id", "?"))
 
 
-async def grant_gate_roles(guild: discord.Guild, member: discord.Member,
-                           role_names: list[str]) -> tuple[list[str], list[str], list[str]]:
-    """Grant gate roles (creating them when missing).
-
-    Returns (granted, already_had, failed). A role the bot can't manage
-    (Forbidden — its role sits too low) lands in `failed` with no exception.
-    """
-    granted, already, failed = [], [], []
-    for name in role_names:
-        role = discord.utils.get(guild.roles, name=name)
-        if role is None:
-            try:
-                role = await guild.create_role(
-                    name=name,
-                    permissions=discord.Permissions.none(),
-                    reason="New-member gate role (auto-created)",
-                )
-            except discord.Forbidden:
-                failed.append(name)
-                continue
-        if role in member.roles:
-            already.append(name)
-            continue
-        try:
-            await member.add_roles(role)
-            granted.append(name)
-        except discord.Forbidden:
-            failed.append(name)
-    return granted, already, failed
-
-
 def parse_age(raw) -> int | None:
     """Age from the form (a whole number, 13–100), or None. Pure."""
     if raw is None:
@@ -426,7 +389,11 @@ async def handle_verification(interaction: discord.Interaction,
                               username: str, heard_from: str, age: str,
                               tz_choice: str | None,
                               tz_text: str) -> None:
-    """Verify one member's Golf+ username and grant their roles.
+    """Verify one member's Golf+ username and save their gate profile.
+
+    No roles are granted (Cayden, 2026-12-22): admins assign league
+    roles manually. The handicap placement is still recorded on the
+    profile (tours), which is what app registration reads.
 
     Called by the gate modal; kept separate from the modal so tests can
     drive it with fake interactions. The form fields are validated first
@@ -436,7 +403,7 @@ async def handle_verification(interaction: discord.Interaction,
     member still gets verified and the welcome message says so.
 
     The guild's config is resolved first (raises ValueError for a guild
-    the gate doesn't serve) — roles, tour labels, and the welcome text
+    the gate doesn't serve) — tour labels and the welcome text
     all come from it, so the same button serves Alpenglow and GGA.
     """
     cfg = _guild_config(interaction.guild)
@@ -494,6 +461,8 @@ async def handle_verification(interaction: discord.Interaction,
                                  result.user["username"])
     # Tours are placed by handicap (Cayden, 2026-12-03): 5 or better
     # gets both, anything else (or no handicap on file) gets Accessible.
+    # The placement is recorded on the profile only — no Discord roles
+    # are granted anymore (Cayden, 2026-12-22; admins assign manually).
     picked = gc.tours_for_handicap(result.handicap)
     await db.save_gate_profile(
         db_path, interaction.guild.id, str(member.id),
@@ -502,13 +471,9 @@ async def handle_verification(interaction: discord.Interaction,
         heard_from=heard, age=age_years, timezone=timezone_name)
     if timezone_name is not None:
         await db.set_timezone(db_path, str(member.id), timezone_name)
-    role_names = gc.roles_for_tours(picked, cfg)
-    granted, already, failed = await grant_gate_roles(
-        interaction.guild, member, role_names)
     await interaction.followup.send(
         success_message(result.user["username"], result.handicap,
-                        granted, already, failed, tz_note=tz_note,
-                        config=cfg),
+                        tz_note=tz_note, config=cfg, tours=picked),
         ephemeral=True,
     )
     # Trading card (Cayden, 2026-12-09): mint on verification,

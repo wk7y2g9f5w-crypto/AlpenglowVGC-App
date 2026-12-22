@@ -9,9 +9,12 @@ His decisions (read-back answers, 2026-12-02 19:11 MST):
 - #moderator-only stays mods-only (admins only until a moderator role is
   named).
 - #new-members is verified-only (not one of the 3 open channels).
-- Every verified member gets the Teams role, plus Pro and/or Accessible
-  by handicap (2026-12-03: 5 or better gets both, anything else gets
-  Accessible). Once verified, a member keeps their roles.
+- Placement by handicap (2026-12-03: 5 or better places both tours,
+  anything else places Accessible) is recorded on the gate profile.
+  The bot used to also grant the matching Discord roles (Teams for
+  everyone) at verification; since 2026-12-22 it grants NONE — admins
+  assign league roles manually (Cayden). The role names below still
+  drive this channel map for when an admin grants them.
 
 Decisions are one of:
 - "open"   — no overwrite; everyone can see it.
@@ -28,8 +31,9 @@ overwrite is written, so the bot never locks itself out.
 import difflib
 
 
-# Roles the gate hands out (already in the server, made by Cayden —
-# verified live 2026-12-02: ProTour, Accessible, Teams at position 1).
+# League roles (already in the server, made by Cayden — verified live
+# 2026-12-02: ProTour, Accessible, Teams at position 1). Admins assign
+# them manually since 2026-12-22; the names still drive the channel map.
 GATE_ROLE_NAMES = ("ProTour", "Accessible", "Teams")
 
 # Tour values from the setup form -> role name and display label.
@@ -189,10 +193,10 @@ GATE_MESSAGE_TEXT = (
     "1. Tap **Complete your profile** below.\n"
     "2. Enter your Golf+ username exactly as it appears in-game.\n"
     "3. Tell us where you heard about us, your age, and your timezone.\n\n"
-    "The bot checks the name against Golf+ and hands you your roles — "
-    "your handicap decides your tours: 5 or better gets ProTour and "
-    "Accessible, anything else gets Accessible. Everyone verified also "
-    "gets Teams. No password needed, nothing is posted publicly."
+    "The bot checks the name against Golf+ — your handicap decides "
+    "your tours: 5 or better gets ProTour and Accessible, anything "
+    "else gets Accessible. An admin will assign your league roles. "
+    "No password needed, nothing is posted publicly."
 )
 
 
@@ -283,10 +287,10 @@ GGA_CONFIG = {
         "1. Tap **Complete your profile** below.\n"
         "2. Enter your Golf+ username exactly as it appears in-game.\n"
         "3. Tell us where you heard about us, your age, and your timezone.\n\n"
-        "The bot checks the name against Golf+ and hands you your roles — "
-        "your handicap decides your tours: 5 or better gets Pro and "
-        "Accessible, anything else gets Accessible. Everyone verified also "
-        "gets Teams. No password needed, nothing is posted publicly."
+        "The bot checks the name against Golf+ — your handicap decides "
+        "your tours: 5 or better gets Pro and Accessible, anything "
+        "else gets Accessible. An admin will assign your league roles. "
+        "No password needed, nothing is posted publicly."
     ),
     "gate_status_channel_name": GATE_STATUS_CHANNEL_NAME,
     "gate_status_category_name": GATE_STATUS_CATEGORY_NAME,

@@ -1,5 +1,6 @@
-"""Tests for the gate cog (src/cogs/gate.py): verification flow, role
-granting, and the gate profile DB helpers.
+"""Tests for the gate cog (src/cogs/gate.py): verification flow (which
+grants NO roles since 2026-12-22 — admins assign league roles manually),
+and the gate profile DB helpers.
 
 Run with:  .venv/bin/python -m unittest discover -s tests
 """
@@ -138,66 +139,35 @@ class TestStatusMessages(unittest.TestCase):
 
 class TestSuccessMessage(unittest.TestCase):
     def test_full(self):
-        msg = gate.success_message("Alumec", -5.9, ["ProTour"], ["Teams"], [])
+        msg = gate.success_message(
+            "Alumec", -5.9, tours=["protour", "ggaccessible"])
         self.assertIn("Verified as **Alumec**", msg)
         self.assertIn("+5.9", msg)
-        self.assertIn("ProTour", msg)
-        self.assertIn("**Teams**", msg)
+        self.assertIn("your handicap places you in: ProTour, GGAccessible",
+                      msg)
+        # No roles are promised or handed out (Cayden, 2026-12-22).
+        self.assertIn("An admin will assign your league roles.", msg)
+        self.assertNotIn("Your roles:", msg)
+        self.assertNotIn("couldn't hand out", msg)
 
-    def test_failed_roles_noted(self):
-        msg = gate.success_message("Alumec", -5.9, [], ["Teams"], ["ProTour"])
-        self.assertIn("couldn't hand out", msg)
-        self.assertIn("**ProTour**", msg)
+    def test_accessible_only_placement(self):
+        msg = gate.success_message("Alumec", 10.0, tours=["ggaccessible"])
+        self.assertIn("your handicap places you in: GGAccessible", msg)
 
     def test_timezone_note_appended(self):
         note = "⚠️ I couldn't match the timezone you typed"
-        msg = gate.success_message("Alumec", -5.9, ["ProTour"], ["Teams"],
-                                   [], tz_note=note)
+        msg = gate.success_message("Alumec", -5.9, tz_note=note,
+                                   tours=["protour", "ggaccessible"])
         self.assertIn(note, msg)
         self.assertIn("your handicap places you in: ProTour", msg)
 
     def test_gga_labels(self):
-        msg = gate.success_message("Alumec", -5.9, ["Pro"], ["Teams"], [],
+        msg = gate.success_message("Alumec", -5.9,
+                                   tours=["protour", "ggaccessible"],
                                    config=gc.GGA_CONFIG)
-        self.assertIn("your handicap places you in: Pro", msg)
+        self.assertIn("your handicap places you in: Pro, GGAccessible", msg)
         self.assertIn("Welcome to Golf Geeks Association!", msg)
         self.assertNotIn("ProTour", msg)
-
-
-class TestGrantGateRoles(unittest.IsolatedAsyncioTestCase):
-    async def test_creates_missing_and_grants(self):
-        guild = FakeGuild()
-        member = FakeMember(1)
-        granted, already, failed = await gate.grant_gate_roles(
-            guild, member, ["ProTour", "Teams"])
-        self.assertEqual(granted, ["ProTour", "Teams"])
-        self.assertEqual(already, [])
-        self.assertEqual(failed, [])
-        self.assertEqual(guild.created, ["ProTour", "Teams"])
-
-    async def test_already_held(self):
-        role = FakeRole("Teams")
-        guild = FakeGuild([role])
-        member = FakeMember(1, roles=[role])
-        granted, already, failed = await gate.grant_gate_roles(
-            guild, member, ["Teams"])
-        self.assertEqual(granted, [])
-        self.assertEqual(already, ["Teams"])
-        self.assertEqual(failed, [])
-
-    async def test_forbidden_add_is_reported(self):
-        guild = FakeGuild([FakeRole("ProTour")])
-        member = FakeMember(1, forbid_add=True)
-        granted, already, failed = await gate.grant_gate_roles(
-            guild, member, ["ProTour"])
-        self.assertEqual(failed, ["ProTour"])
-
-    async def test_forbidden_create_is_reported(self):
-        guild = FakeGuild(forbid_create=True)
-        member = FakeMember(1)
-        granted, already, failed = await gate.grant_gate_roles(
-            guild, member, ["ProTour"])
-        self.assertEqual(failed, ["ProTour"])
 
 
 class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
@@ -213,7 +183,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         return FakeInteraction(member or FakeMember(636300639814549513),
                                guild or FakeGuild(), self.db_path)
 
-    async def test_happy_path_grants_roles_and_saves_profile(self):
+    async def test_happy_path_saves_profile_and_grants_no_roles(self):
         ix = self._interaction()
 
         async def _verify(session, name):
@@ -230,6 +200,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         self.assertIn("+5.9", content)
         self.assertIn("your handicap places you in: ProTour, GGAccessible",
                       content)
+        self.assertIn("An admin will assign your league roles.", content)
         self.assertTrue(ephemeral)
         profile = await db.get_gate_profile(
             self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
@@ -245,9 +216,10 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         player = await db.get_player(self.db_path, "636300639814549513")
         self.assertEqual(player["golfplus_handle"], "Alumec")
         self.assertEqual(player["timezone"], "America/Denver")
-        self.assertEqual(
-            sorted(r.name for r in ix.user.roles),
-            ["Accessible", "ProTour", "Teams"])
+        # No roles granted and none created (Cayden, 2026-12-22).
+        self.assertEqual(ix.user.roles, [])
+        self.assertEqual(ix.user.added, [])
+        self.assertEqual(ix.guild.created, [])
 
     async def test_high_handicap_gets_accessible_only(self):
         ix = self._interaction()
@@ -262,9 +234,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         profile = await db.get_gate_profile(
             self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
         self.assertEqual(profile["tours"], ["ggaccessible"])
-        self.assertEqual(
-            sorted(r.name for r in ix.user.roles),
-            ["Accessible", "Teams"])
+        self.assertEqual(ix.user.roles, [])
 
     async def test_mint_pulls_full_stats(self):
         # Full Golf+ stats at mint (Cayden, 2026-12-09): HASKE23's
@@ -631,7 +601,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cards.is_partial(card["stats"]))
         self.assertEqual(card["stats"]["pro_handicap_display"], "+5.9")
 
-    async def test_reverify_adds_new_tour_keeps_old_role(self):
+    async def test_reverify_updates_placement_grants_no_roles(self):
         teams = FakeRole("Teams")
         accessible = FakeRole("Accessible")
         guild = FakeGuild([teams, accessible])
@@ -648,14 +618,21 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
                 ix, "Alumec", "A friend", "34", "America/Denver", "")
         profile = await db.get_gate_profile(
             self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
+        # Placement on the profile updates to both tours…
         self.assertEqual(profile["tours"], ["protour", "ggaccessible"])
-        # ProTour was created and granted; Accessible/Teams were already held.
-        self.assertIn("ProTour", [r.name for r in member.roles])
+        # …but no role is granted or created: the member keeps exactly
+        # the roles they already had (Cayden, 2026-12-22).
+        self.assertEqual(sorted(r.name for r in member.roles),
+                         ["Accessible", "Teams"])
+        self.assertEqual(member.added, [])
+        self.assertEqual(guild.created, [])
         content, _ = ix.followup.sent[0]
-        self.assertIn("ProTour", content)
-        self.assertIn("Accessible", content)
+        self.assertIn("your handicap places you in: ProTour, GGAccessible",
+                      content)
 
-    async def test_failed_grant_is_reported_not_fatal(self):
+    async def test_verification_never_touches_roles(self):
+        # Even a member whose add_roles would fail verifies cleanly:
+        # verification makes no role call at all anymore.
         guild = FakeGuild([FakeRole("ProTour"), FakeRole("Teams")])
         member = FakeMember(636300639814549513, forbid_add=True)
         ix = self._interaction(member=member, guild=guild)
@@ -667,8 +644,9 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
                 ix, "Alumec", "A friend", "34", "America/Denver", "")
         content, _ = ix.followup.sent[0]
         self.assertIn("Verified as **Alumec**", content)
-        self.assertIn("couldn't hand out", content)
-        # Profile still saved even though roles failed.
+        self.assertNotIn("couldn't hand out", content)
+        self.assertEqual(member.roles, [])
+        self.assertEqual(member.added, [])
         self.assertIsNotNone(await db.get_gate_profile(
             self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513"))
 
@@ -1154,7 +1132,7 @@ class TestGateGuildScoping(unittest.IsolatedAsyncioTestCase):
 
 
 class TestHandleVerificationGGA(unittest.IsolatedAsyncioTestCase):
-    """The same button flow in GGA hands out GGA's role names."""
+    """The same button flow in GGA: GGA labels, and no roles granted."""
 
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1169,7 +1147,7 @@ class TestHandleVerificationGGA(unittest.IsolatedAsyncioTestCase):
             member or FakeMember(636300639814549513),
             guild or FakeGuild(id=int(gc.GGA_GUILD_ID)), self.db_path)
 
-    async def test_gga_grants_pro_not_protour(self):
+    async def test_gga_verifies_and_grants_no_roles(self):
         ix = self._interaction()
 
         async def _verify(session, name):
@@ -1183,10 +1161,13 @@ class TestHandleVerificationGGA(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Verified as **Alumec**", content)
         self.assertIn("your handicap places you in: Pro, GGAccessible",
                       content)
+        self.assertIn("An admin will assign your league roles.", content)
         self.assertIn("Welcome to Golf Geeks Association!", content)
         self.assertNotIn("ProTour", content)
-        self.assertEqual(sorted(r.name for r in ix.user.roles),
-                         ["Accessible", "Pro", "Teams"])
+        # No GGA roles granted or created (Cayden, 2026-12-22).
+        self.assertEqual(ix.user.roles, [])
+        self.assertEqual(ix.user.added, [])
+        self.assertEqual(ix.guild.created, [])
         profile = await db.get_gate_profile(
             self.db_path, gc.GGA_GUILD_ID, "636300639814549513")
         self.assertIsNotNone(profile)
