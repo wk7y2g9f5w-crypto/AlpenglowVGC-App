@@ -14,7 +14,12 @@ all Send changes) — a channel-level @everyone View deny on exactly the
 the apply re-verifies the live state first (skipping loudly if it has
 changed materially since the inventory), changes ONLY the View bit on
 the @everyone overwrite (every other allow/deny bit is preserved), and
-re-reads the channels afterwards to verify the result.
+re-reads the channels afterwards to verify the result. Each channel's
+write is isolated: a Discord refusal is recorded as FAILED for that
+channel and the rest still run (the first live apply died outright on
+a 400/350003). Targets referenced by the guild's onboarding config —
+which Discord requires to stay readable by @everyone — are detected
+in a pre-check before any writes and skipped as BLOCKED-BY-ONBOARDING.
 
 Usage (from the Render Shell, where DISCORD_TOKEN is an env var), with
 this file in bot/ next to setup_gate.py:
@@ -37,6 +42,7 @@ appear below — a missing channel is NOT proof it is gone. The counts in
 this report are counts of what the bot can see, nothing more.
 """
 import argparse
+import json
 import sys
 
 import setup_gate as sg
@@ -193,6 +199,40 @@ def check_target(chan, parent, role_by_name, everyone_role, expected):
     return ("ready", "")
 
 
+def discord_message(err):
+    """Best-effort human-readable message from a Discord ApiError: the
+    JSON body's 'message' (with its Discord error code when present),
+    falling back to the exception text."""
+    try:
+        parsed = json.loads(err.body or "")
+        if isinstance(parsed, dict) and parsed.get("message"):
+            if parsed.get("code") is not None:
+                return (f"{parsed['message']} "
+                        f"(Discord code {parsed['code']})")
+            return parsed["message"]
+    except (ValueError, TypeError, AttributeError):
+        pass
+    return str(err)
+
+
+def onboarding_channel_ids():
+    """Channel IDs referenced by the guild's onboarding config:
+    default_channel_ids plus every prompt option's channel_ids.
+    Discord requires those channels to stay readable by @everyone
+    (a View deny is refused with 400, code 350003). Returns
+    (ids, None) on success, or (None, error text) if the GET fails —
+    the caller then continues WITHOUT the pre-check."""
+    try:
+        ob = sg.api("GET", f"/guilds/{GUILD_ID}/onboarding")
+    except sg.ApiError as e:
+        return None, discord_message(e)
+    ids = set(ob.get("default_channel_ids") or [])
+    for prompt in ob.get("prompts") or []:
+        for opt in prompt.get("options") or []:
+            ids.update(opt.get("channel_ids") or [])
+    return ids, None
+
+
 def apply_mode():
     print("GGA NEWCOMER LOCKDOWN — APPLY (View hides only; NO Send "
           "changes anywhere)")
@@ -205,8 +245,35 @@ def apply_mode():
     cat_by_id = {c["id"]: c for c in channels if c["type"] == TYPE_CATEGORY}
     chan_by_id = {c["id"]: c for c in channels}
 
+    # Onboarding pre-check (BEFORE any writes): Discord refuses to
+    # hide a channel its onboarding config references (400, code
+    # 350003 — the first live apply died on exactly that). Targets on
+    # the onboarding list are reported up front and skipped without a
+    # PUT. If the GET itself fails, continue WITHOUT the pre-check and
+    # rely on the per-channel error isolation below — do not crash.
+    ob_ids, ob_err = onboarding_channel_ids()
+    if ob_err is not None:
+        print(f"  WARNING onboarding pre-check failed ({ob_err}) — "
+              f"continuing WITHOUT it; per-channel errors will be "
+              f"reported individually")
+        ob_ids = set()
+    ob_blocked = [label for cid, label, _ in APPLY_TARGETS
+                  if cid in ob_ids]
+    if ob_blocked:
+        print(f"  Onboarding references {len(ob_ids)} channel(s); "
+              f"{len(ob_blocked)} apply target(s) are on that list "
+              f"and will be SKIPPED (see BLOCKED lines below)")
+
     outcomes = {}
     for cid, label, expected in APPLY_TARGETS:
+        if cid in ob_ids:
+            print(f"  BLOCKED {label} [{cid}]: BLOCKED-BY-ONBOARDING "
+                  f"— Discord requires onboarding channels to stay "
+                  f"readable by @everyone; an admin must remove this "
+                  f"channel from Server Settings → Onboarding before "
+                  f"it can be hidden. Skipped — no write attempted.")
+            outcomes[cid] = "blocked"
+            continue
         chan = chan_by_id.get(cid)
         parent = cat_by_id.get((chan or {}).get("parent_id") or "")
         status, detail = check_target(chan, parent, role_by_name,
@@ -226,8 +293,15 @@ def apply_mode():
         deny = int(entry.get("deny", "0")) if entry else 0
         allow &= ~VIEW_CHANNEL
         deny |= VIEW_CHANNEL
-        sg.api("PUT", f"/channels/{cid}/permissions/{GUILD_ID}",
-               {"allow": str(allow), "deny": str(deny), "type": 0})
+        try:
+            sg.api("PUT", f"/channels/{cid}/permissions/{GUILD_ID}",
+                   {"allow": str(allow), "deny": str(deny), "type": 0})
+        except sg.ApiError as e:
+            print(f"  FAILED  {label} [{cid}]: Discord refused the "
+                  f"write — {discord_message(e)} — continuing with "
+                  f"the remaining channels")
+            outcomes[cid] = "failed"
+            continue
         note = (" — no league-role View allow, so it is now visible "
                 "to admins only" if not expected else "")
         print(f"  APPLIED {label} [{cid}]: @everyone View denied "
@@ -268,7 +342,7 @@ def apply_mode():
                      if expected else
                      "no league-role View allow (admin-only visible)")
         good = eff_v == "-" and roles_ok
-        ok = ok and good and outcomes.get(cid) != "skip"
+        ok = ok and good
         print(f"  {'OK     ' if good else 'FAIL   '} {label} [{cid}]: "
               f"@everyone effective View = '{eff_v}'; {roles_txt}")
     skipped = [label for cid, label, _ in APPLY_TARGETS
@@ -276,6 +350,20 @@ def apply_mode():
     if skipped:
         print(f"\nSKIPPED (state changed since inventory — resolve "
               f"manually): {', '.join(skipped)}")
+    failed = [label for cid, label, _ in APPLY_TARGETS
+              if outcomes.get(cid) == "failed"]
+    if failed:
+        print(f"\nFAILED (Discord refused the write — see FAILED "
+              f"lines above): {', '.join(failed)}")
+    blocked = [label for cid, label, _ in APPLY_TARGETS
+               if outcomes.get(cid) == "blocked"]
+    if blocked:
+        print(f"\nBLOCKED-BY-ONBOARDING (an admin must remove these "
+              f"from Server Settings → Onboarding, then rerun): "
+              f"{', '.join(blocked)}")
+    # Exit 0 only when ALL 6 targets reached the desired state — any
+    # skip, refusal, or onboarding block keeps the exit non-zero.
+    ok = ok and not (skipped or failed or blocked)
     print("\nApply run complete." if ok else
           "\nApply run finished WITH PROBLEMS — see FAIL/SKIPPED lines "
           "above.")
