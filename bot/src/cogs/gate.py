@@ -15,6 +15,12 @@ REST) and the map lives in src/gate_config.py.
 Re-verifying updates the profile (including the form answers). It never
 grants or removes roles.
 
+/verify-member (admins only, Cayden 2026-12-23) is the by-hand escape
+hatch for a member the Golf+ lookup can never find — a Golf+ profile
+that exists but is missing from Golf+'s username-search index. It saves
+the same profile from admin-supplied username + handicap, minus the
+lookup-dependent steps (see handle_manual_verification).
+
 The live board: /post-gate-status creates #gate-status (admin-only,
 Welcome category) and posts one message the bot keeps updated — new
 signups on top for 3 days, then the alphabetical list. The board refreshes
@@ -130,6 +136,41 @@ def success_message(username: str, handicap: float | None,
     if tz_note:
         lines.append(tz_note)
     lines.append(f"Welcome to {cfg['guild_name']}! ⛳")
+    return "\n".join(lines)
+
+
+def manual_verify_message(member_label: str, username: str,
+                          handicap: float | None, config=None,
+                          tours=None, updated: bool = False,
+                          card_minted: bool = False) -> str:
+    """Admin-facing confirmation for a manual verification. Pure.
+
+    config/tours follow success_message's convention. The card note is
+    honest about the bypass: the card mints with handicap-only stats
+    because the full Golf+ stats/avatar pull needs the lookup this
+    command exists to skip.
+    """
+    cfg = config or gc.ALPENGLOW_CONFIG
+    placed = ", ".join(
+        cfg["tour_label"][t] for t in ("protour", "ggaccessible")
+        if t in (tours or [])
+    ) or "—"
+    lines = [
+        f"✅ Manually verified {member_label} as **{username}** "
+        f"(Golf+ Pro handicap {golfplus.display_handicap(handicap)}) — "
+        f"placement: {placed}.",
+    ]
+    if updated:
+        lines.append("Their existing gate profile was updated.")
+    if card_minted:
+        lines.append(
+            "Card minted with handicap-only stats — the full Golf+ "
+            "stats and avatar pull were skipped (no Golf+ lookup); "
+            "the app fills the stats in on a later card refresh.")
+    else:
+        lines.append(
+            "Card mint didn't run — he can mint his card from the app.")
+    lines.append("League roles are manual — assign them yourself.")
     return "\n".join(lines)
 
 
@@ -530,6 +571,112 @@ async def handle_verification(interaction: discord.Interaction,
         pass
 
 
+async def handle_manual_verification(interaction: discord.Interaction,
+                                     member, username: str,
+                                     handicap: float) -> None:
+    """Admin manual verification (Cayden, 2026-12-23): verify a member
+    by hand when the Golf+ lookup can never succeed for them — e.g.
+    DSG_TBONE, whose Golf+ profile exists but is missing from Golf+'s
+    username-search index, so the gate form rejects him forever.
+
+    Mirrors handle_verification's save path exactly, minus the Golf+
+    lookup: the admin supplies the Golf+ username and the Pro handicap
+    (stored convention — a float, negative for a plus handicap, the
+    same value the fetch would have returned), placement comes from
+    the same gc.tours_for_handicap rule, and no roles are granted.
+
+    Differences the bypass forces:
+    - No Golf+ user id exists. An id already on file (from an earlier
+      normal verification) is kept; otherwise 0 is stored — the column
+      is NOT NULL and has no "unknown" sentinel.
+    - The form answers (heard-from / age / timezone) are the member's
+      own and are never the admin's to invent: a fresh profile leaves
+      them unset, an existing profile keeps its saved answers.
+    - The card mints with handicap-only stats (the same partial
+      fallback an unreachable Golf+ gets in the normal flow). The
+      full-stats fetch and the Golf+ avatar likeness both run off the
+      Golf+ search this command bypasses, so they are skipped and the
+      confirmation says so.
+    - No provenance field exists on gate_profiles, so nothing marks
+      the row as admin-entered (no schema change for this).
+
+    The confirmation is ephemeral to the admin; nothing is posted
+    publicly, matching the gate's privacy norms.
+    """
+    cfg = _guild_config(interaction.guild)
+    if not await _is_gate_admin(interaction, cfg):
+        return
+    clean = clean_handle(username)
+    if clean is None:
+        await interaction.response.send_message(
+            f"❌ That doesn't look like a Golf+ username — "
+            f"keep it to 1–{MAX_HANDLE_LEN} characters.",
+            ephemeral=True,
+        )
+        return
+    handicap = float(handicap)
+    await interaction.response.defer(ephemeral=True)
+    db_path = interaction.client.db_path
+    guild_id = interaction.guild.id
+    existing = await db.get_gate_profile(db_path, guild_id, str(member.id))
+    await db.upsert_player(db_path, str(member.id),
+                           member.display_name[:80])
+    await db.set_golfplus_handle(db_path, str(member.id), clean)
+    # Same placement rule as a fetched verification: 5 or better gets
+    # both tours, anything else Accessible only.
+    picked = gc.tours_for_handicap(handicap)
+    golf_user_id = 0
+    if existing is not None and existing.get("golf_user_id"):
+        golf_user_id = int(existing["golf_user_id"])
+    await db.save_gate_profile(
+        db_path, guild_id, str(member.id), clean, golf_user_id,
+        handicap, picked,
+        heard_from=existing["heard_from"] if existing else None,
+        age=existing["age"] if existing else None,
+        timezone=existing["timezone"] if existing else None)
+    # Trading card, best-effort — a mint failure must never fail the
+    # verification (same rule as the normal flow). Partial stats only:
+    # the full fetch needs the Golf+ user id this bypass doesn't have.
+    card_minted = False
+    try:
+        await db.mint_player_card(
+            db_path, guild_id, str(member.id), clean,
+            stats=cards.partial_stats(handicap))
+        card_minted = True
+    except Exception:
+        log.warning("manual-verify card mint failed for %s", member.id,
+                    exc_info=True)
+    await interaction.followup.send(
+        manual_verify_message(
+            f"<@{member.id}>", clean, handicap, config=cfg, tours=picked,
+            updated=existing is not None, card_minted=card_minted),
+        ephemeral=True,
+    )
+    # Live board: the member appears on #gate-status right away.
+    # Best-effort — a board failure must never break a verification.
+    try:
+        bot = getattr(interaction, "client", None)
+        guild = getattr(interaction, "guild", None)
+        if bot is not None and guild is not None:
+            await refresh_gate_board(bot, guild)
+    except Exception:
+        pass
+    # GGA inviters leaderboard: verification is the moment an invite
+    # credit starts counting, so refresh it too (same as the normal
+    # flow — the credit itself joins on the gate_profiles row saved
+    # above). Best-effort, same as above.
+    try:
+        bot = getattr(interaction, "client", None)
+        guild = getattr(interaction, "guild", None)
+        if (bot is not None and guild is not None
+                and str(guild.id) == gc.GGA_GUILD_ID):
+            from src.cogs import invites as invites_mod
+
+            await invites_mod.refresh_invite_board(bot, guild)
+    except Exception:
+        pass
+
+
 class GateModal(discord.ui.Modal, title="Verify your Golf+ account"):
     """One form: Golf+ username + where they heard about us + age +
     timezone (list + optional typed other).
@@ -725,6 +872,22 @@ class Gate(commands.Cog):
                 f"{tail}"
             )
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+    @app_commands.command(
+        name="verify-member",
+        description="Manually verify a member the Golf+ lookup can't find (admins only)",
+    )
+    @app_commands.describe(
+        member="The member to verify",
+        golfplus_username="Their Golf+ username, exactly as it appears in-game",
+        handicap="Pro handicap as stored by Golf+ — negative for plus (e.g. -2.5 = +2.5)",
+    )
+    async def verify_member(self, interaction: discord.Interaction,
+                            member: discord.Member,
+                            golfplus_username: str,
+                            handicap: float):
+        await handle_manual_verification(
+            interaction, member, golfplus_username, handicap)
 
 
 async def setup(bot: commands.Bot):

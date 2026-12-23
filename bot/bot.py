@@ -74,7 +74,7 @@ class TournamentBot(commands.Bot):
             self.tree.copy_global_to(guild=guild)
             synced = await self.tree.sync(guild=guild)
             print(f"Synced {len(synced)} commands to guild {config.GUILD_ID}")
-            # The gate also lives in GGA — but ONLY the two gate commands,
+            # The gate also lives in GGA — but ONLY the gate commands,
             # plus the invite commands, which are guild-scoped to GGA in
             # src/cogs/invites.py (@app_commands.guilds) so they are
             # already in GGA's mapping and never copied to Alpenglow.
@@ -86,7 +86,8 @@ class TournamentBot(commands.Bot):
                 from src import gate_config as gc
 
                 gga = discord.Object(id=int(gc.GGA_GUILD_ID))
-                for name in ("gate_status", "post-gate-status"):
+                for name in ("gate_status", "post-gate-status",
+                             "verify-member"):
                     cmd = self.tree.get_command(name)
                     if cmd is not None:
                         self.tree.add_command(cmd, guild=gga)

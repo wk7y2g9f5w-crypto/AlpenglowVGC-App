@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import discord
 
 from src import cards, db, gate_config as gc, golfplus
-from src.cogs import gate
+from src.cogs import gate, invites
 
 
 class FakeRole:
@@ -1304,6 +1304,186 @@ class TestGateAdmin(unittest.IsolatedAsyncioTestCase):
         ix = self._interaction(member, guild)
         self.assertFalse(
             await gate._is_gate_admin(ix, gc.ALPENGLOW_CONFIG))
+
+
+class TestHandleManualVerification(unittest.IsolatedAsyncioTestCase):
+    """/verify-member (Cayden, 2026-12-23): an admin verifies a member
+    by hand when the Golf+ lookup can never find them (DSG_TBONE's
+    profile exists but is missing from Golf+'s search index). Same
+    save path as handle_verification, minus the lookup — and minus
+    roles, which are manual now."""
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "test.db")
+        await db.init_db(self.db_path)
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+
+    def _admin_interaction(self, guild=None):
+        admin = FakeMember(999, manage_guild=True)
+        return FakeInteraction(admin, guild or FakeGuild(), self.db_path)
+
+    async def test_admin_verifies_member_protour_placement(self):
+        ix = self._admin_interaction()
+        target = FakeMember(222)
+        await gate.handle_manual_verification(ix, target, "DSG_TBONE", -2.5)
+        # Saved under the TARGET member's id, not the admin's.
+        profile = await db.get_gate_profile(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "222")
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile["golf_username"], "DSG_TBONE")
+        self.assertEqual(profile["pro_handicap"], -2.5)
+        # -2.5 is a plus handicap, 5 or better: both tours.
+        self.assertEqual(profile["tours"], ["protour", "ggaccessible"])
+        # No Golf+ lookup happened, so no Golf+ user id exists yet.
+        self.assertEqual(profile["golf_user_id"], 0)
+        # The admin never invents the member's form answers.
+        self.assertIsNone(profile["heard_from"])
+        self.assertIsNone(profile["age"])
+        self.assertIsNone(profile["timezone"])
+        self.assertIsNone(await db.get_gate_profile(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "999"))
+        player = await db.get_player(self.db_path, "222")
+        self.assertEqual(player["golfplus_handle"], "DSG_TBONE")
+        # Confirmation: ephemeral, names the skip, reminds about roles.
+        self.assertEqual(len(ix.followup.sent), 1)
+        content, ephemeral = ix.followup.sent[0]
+        self.assertTrue(ephemeral)
+        self.assertIn("Manually verified <@222>", content)
+        self.assertIn("**DSG_TBONE**", content)
+        self.assertIn("+2.5", content)
+        self.assertIn("placement: ProTour, GGAccessible", content)
+        self.assertIn("handicap-only stats", content)
+        self.assertIn("League roles are manual — assign them yourself.",
+                      content)
+        self.assertNotIn("existing gate profile was updated", content)
+        # Card minted with partial (handicap-only) stats.
+        card = await db.get_player_card(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "222")
+        self.assertIsNotNone(card)
+        self.assertTrue(cards.is_partial(card["stats"]))
+        # No roles granted to anyone, none created.
+        self.assertEqual(target.roles, [])
+        self.assertEqual(target.added, [])
+        self.assertEqual(ix.guild.created, [])
+
+    async def test_admin_verifies_member_accessible_only(self):
+        ix = self._admin_interaction()
+        target = FakeMember(222)
+        await gate.handle_manual_verification(ix, target, "HighCap", 12.0)
+        profile = await db.get_gate_profile(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "222")
+        self.assertEqual(profile["pro_handicap"], 12.0)
+        self.assertEqual(profile["tours"], ["ggaccessible"])
+        content, _ = ix.followup.sent[0]
+        self.assertIn("placement: GGAccessible", content)
+        self.assertNotIn("ProTour", content)
+
+    async def test_boundary_handicap_five_places_protour(self):
+        ix = self._admin_interaction()
+        target = FakeMember(222)
+        await gate.handle_manual_verification(ix, target, "Edge", 5.0)
+        profile = await db.get_gate_profile(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "222")
+        self.assertEqual(profile["tours"], ["protour", "ggaccessible"])
+
+    async def test_non_admin_refused_and_saves_nothing(self):
+        member = FakeMember(555)  # no Manage Server, no admin role
+        ix = FakeInteraction(member, FakeGuild(), self.db_path)
+        target = FakeMember(222)
+        await gate.handle_manual_verification(ix, target, "DSG_TBONE", -2.5)
+        self.assertEqual(len(ix.response.sent), 1)
+        content, ephemeral = ix.response.sent[0]
+        self.assertTrue(ephemeral)
+        self.assertIn("You need the", content)
+        self.assertEqual(ix.followup.sent, [])
+        self.assertIsNone(await db.get_gate_profile(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "222"))
+        self.assertIsNone(await db.get_player_card(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "222"))
+
+    async def test_bad_username_refused(self):
+        ix = self._admin_interaction()
+        target = FakeMember(222)
+        await gate.handle_manual_verification(ix, target, "   ", -2.5)
+        self.assertEqual(len(ix.response.sent), 1)
+        self.assertIn("doesn't look like a Golf+ username",
+                      ix.response.sent[0][0])
+        self.assertIsNone(await db.get_gate_profile(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "222"))
+
+    async def test_existing_profile_updated_and_answers_kept(self):
+        # A member who verified normally once (real Golf+ id, form
+        # answers on file) is re-verified by hand: placement updates,
+        # but his Golf+ id and his own form answers are not clobbered.
+        await db.save_gate_profile(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "222", "OldName", 12345,
+            10.0, ["ggaccessible"], heard_from="Discord", age=30,
+            timezone="America/Chicago")
+        first = (await db.get_gate_profile(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "222"))[
+                "first_verified_at"]
+        ix = self._admin_interaction()
+        target = FakeMember(222)
+        await gate.handle_manual_verification(ix, target, "DSG_TBONE", -1.0)
+        profile = await db.get_gate_profile(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "222")
+        self.assertEqual(profile["golf_username"], "DSG_TBONE")
+        self.assertEqual(profile["pro_handicap"], -1.0)
+        self.assertEqual(profile["tours"], ["protour", "ggaccessible"])
+        self.assertEqual(profile["golf_user_id"], 12345)
+        self.assertEqual(profile["heard_from"], "Discord")
+        self.assertEqual(profile["age"], 30)
+        self.assertEqual(profile["timezone"], "America/Chicago")
+        self.assertEqual(profile["first_verified_at"], first)
+        content, _ = ix.followup.sent[0]
+        self.assertIn("existing gate profile was updated", content)
+
+    async def test_gga_verify_refreshes_invite_board(self):
+        # Verification is the invite-credit moment: in GGA the manual
+        # flow refreshes the inviters board just like the normal flow.
+        guild = FakeGuild(id=int(gc.GGA_GUILD_ID))
+        ix = self._admin_interaction(guild=guild)
+        target = FakeMember(222)
+        calls = []
+
+        async def _refresh(bot, guild_):
+            calls.append((bot, guild_))
+            return "ok"
+
+        with patch.object(invites, "refresh_invite_board",
+                          side_effect=_refresh):
+            await gate.handle_manual_verification(
+                ix, target, "DSG_TBONE", -2.5)
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][1], guild)
+        profile = await db.get_gate_profile(
+            self.db_path, gc.GGA_GUILD_ID, "222")
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile["tours"], ["protour", "ggaccessible"])
+        content, _ = ix.followup.sent[0]
+        self.assertIn("placement: Pro, GGAccessible", content)
+
+
+class TestManualVerifyMessage(unittest.TestCase):
+    def test_protour_wording(self):
+        msg = gate.manual_verify_message(
+            "<@222>", "DSG_TBONE", -2.5,
+            tours=["protour", "ggaccessible"], card_minted=True)
+        self.assertIn("Manually verified <@222> as **DSG_TBONE**", msg)
+        self.assertIn("+2.5", msg)
+        self.assertIn("placement: ProTour, GGAccessible", msg)
+        self.assertIn("handicap-only stats", msg)
+        self.assertIn("League roles are manual", msg)
+
+    def test_card_not_minted_wording(self):
+        msg = gate.manual_verify_message(
+            "<@222>", "HighCap", 12.0, tours=["ggaccessible"],
+            card_minted=False)
+        self.assertIn("mint his card from the app", msg)
+        self.assertIn("placement: GGAccessible", msg)
 
 
 if __name__ == "__main__":
