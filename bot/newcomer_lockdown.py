@@ -26,6 +26,16 @@ this file in bot/ next to setup_gate.py:
     cd /opt/render/project/src/bot
     python3 newcomer_lockdown.py              # inventory + apply preview
     python3 newcomer_lockdown.py --apply      # applies the 6 View denies
+    python3 newcomer_lockdown.py --revert     # undo the 2 hides that landed
+
+--revert (Cayden's ruling, 2026-12-23: "Just revert it back to what it
+was. We can try later."): of the 6 apply targets, only 2 writes ever
+landed — #teams-standings and #server-hub (the 4 ProTour channels were
+refused by Discord over onboarding and never changed; onboarding itself
+was never modified). --revert restores exactly those two channels'
+@everyone overwrites to their pre-lockdown state and nothing else:
+#teams-standings back to allow=View / deny=Send, and #server-hub back
+to having no @everyone overwrite at all.
 
 Conventions (same as setup_gate.py):
 - Pure REST via setup_gate.api() — custom User-Agent + 429 retry; the
@@ -370,15 +380,152 @@ def apply_mode():
     return 0 if ok else 1
 
 
+# ------------------------------------------------------- revert phase
+# Cayden's ruling (2026-12-23): revert the lockdown to what it was; the
+# rest can be tried later. Only TWO of the 6 apply writes ever landed
+# (the 4 ProTour channels were blocked by onboarding and never
+# changed), so the revert restores exactly these two @everyone
+# overwrites to their pre-lockdown state (from the 2026-12-22 live
+# inventory) and touches nothing else:
+#   #teams-standings — its own @everyone entry was allow View (1024) /
+#     deny Send (2048) ("Eow:V+/S-"); the lockdown PUT replaced it with
+#     a View deny. Revert PUTs the original entry back; the channel's
+#     role overwrites (Teams/TourGuide) are not touched.
+#   #server-hub — it had NO @everyone overwrite at all ("Eow:V./S.");
+#     the lockdown PUT created one. Revert DELETEs that entry.
+REVERT_TARGETS = [
+    ("1576284300385460265", "#teams-standings", "put",
+     VIEW_CHANNEL, SEND_MESSAGES),
+    ("1569501816553738336", "#server-hub", "delete", None, None),
+]
+
+
+def own_everyone_entry(chan):
+    """The channel's OWN @everyone overwrite entry (not the
+    category-effective one) — the entry a channel-level PUT/DELETE
+    operates on. None when the channel has no @everyone entry."""
+    for o in chan.get("permission_overwrites") or []:
+        if o.get("id") == GUILD_ID and int(o.get("type", 0)) == 0:
+            return o
+    return None
+
+
+def describe_entry(entry):
+    if entry is None:
+        return "no @everyone overwrite entry"
+    return (f"@everyone overwrite allow={entry.get('allow', '0')} "
+            f"deny={entry.get('deny', '0')} "
+            f"(V{bit_state(entry, VIEW_CHANNEL)}"
+            f"/S{bit_state(entry, SEND_MESSAGES)})")
+
+
+def revert_target_reached(chan, mode, want_allow, want_deny):
+    """True when the channel's own @everyone entry already matches the
+    pre-lockdown state the revert restores."""
+    entry = own_everyone_entry(chan)
+    if mode == "delete":
+        return entry is None
+    if entry is None:
+        return False
+    return (int(entry.get("allow", "0")) == want_allow
+            and int(entry.get("deny", "0")) == want_deny)
+
+
+def revert_mode():
+    print("GGA NEWCOMER LOCKDOWN — REVERT (restore the 2 @everyone "
+          "overwrites the lockdown changed; nothing else)")
+    print(f"Guild: Golf Geeks Association ({GUILD_ID})")
+    channels = sg.api("GET", f"/guilds/{GUILD_ID}/channels")
+    chan_by_id = {c["id"]: c for c in channels}
+
+    outcomes = {}
+    for cid, label, mode, want_allow, want_deny in REVERT_TARGETS:
+        chan = chan_by_id.get(cid)
+        if chan is None:
+            print(f"  FAILED  {label} [{cid}]: channel is not in the "
+                  f"bot-visible channel list — its state cannot be "
+                  f"verified, NOT touching it")
+            outcomes[cid] = "failed"
+            continue
+        print(f"  CURRENT {label} [{cid}]: "
+              f"{describe_entry(own_everyone_entry(chan))}")
+        if revert_target_reached(chan, mode, want_allow, want_deny):
+            print(f"  ALREADY {label} [{cid}]: already in the "
+                  f"pre-lockdown state — no write")
+            outcomes[cid] = "already"
+            continue
+        try:
+            if mode == "put":
+                sg.api("PUT", f"/channels/{cid}/permissions/{GUILD_ID}",
+                       {"allow": str(want_allow), "deny": str(want_deny),
+                        "type": 0})
+                action = (f"@everyone overwrite restored to "
+                          f"allow={want_allow} deny={want_deny} "
+                          f"(View allow, Send deny)")
+            else:
+                sg.api("DELETE",
+                       f"/channels/{cid}/permissions/{GUILD_ID}")
+                action = "@everyone overwrite deleted (back to none)"
+        except sg.ApiError as e:
+            print(f"  FAILED  {label} [{cid}]: Discord refused the "
+                  f"write — {discord_message(e)} — continuing with "
+                  f"the remaining channels")
+            outcomes[cid] = "failed"
+            continue
+        print(f"  REVERTED {label} [{cid}]: {action}")
+        outcomes[cid] = "reverted"
+
+    # Verify: re-read the channels and confirm the restored state.
+    print("\nVERIFICATION (re-read after writes):")
+    channels = sg.api("GET", f"/guilds/{GUILD_ID}/channels")
+    chan_by_id = {c["id"]: c for c in channels}
+    ok = True
+    for cid, label, mode, want_allow, want_deny in REVERT_TARGETS:
+        chan = chan_by_id.get(cid)
+        if chan is None:
+            print(f"  FAIL    {label} [{cid}]: channel no longer "
+                  f"visible to the bot — cannot verify")
+            ok = False
+            continue
+        entry = own_everyone_entry(chan)
+        if mode == "delete":
+            good = entry is None
+            detail = ("no @everyone overwrite entry"
+                      if good else describe_entry(entry))
+        else:
+            good = (entry is not None
+                    and bool(int(entry.get("allow", "0")) & VIEW_CHANNEL)
+                    and bool(int(entry.get("deny", "0")) & SEND_MESSAGES)
+                    and not int(entry.get("deny", "0")) & VIEW_CHANNEL)
+            detail = describe_entry(entry)
+        ok = ok and good
+        print(f"  {'OK     ' if good else 'FAIL   '} {label} [{cid}]: "
+              f"{detail}")
+    ok = ok and all(v in ("reverted", "already")
+                    for v in outcomes.values())
+    print("\nRevert complete — both channels are back to their "
+          "pre-lockdown state." if ok else
+          "\nRevert finished WITH PROBLEMS — see FAIL lines above.")
+    return 0 if ok else 1
+
+
 # ---------------------------------------------------------------- main
 
 def main():
     ap = argparse.ArgumentParser(
         description="GGA newcomer-lockdown inventory (read-only).")
-    ap.add_argument("--apply", action="store_true",
-                    help="apply the 6 @everyone View denies listed in "
-                         "the preview (Cayden's 2026-12-22 ruling)")
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--apply", action="store_true",
+                       help="apply the 6 @everyone View denies listed "
+                            "in the preview (Cayden's 2026-12-22 ruling)")
+    modes.add_argument("--revert", action="store_true",
+                       help="restore the 2 @everyone overwrites the "
+                            "lockdown actually changed (#teams-standings "
+                            "and #server-hub) to their pre-lockdown state "
+                            "(Cayden's 2026-12-23 ruling)")
     args = ap.parse_args()
+    if args.revert:
+        return revert_mode()
     if args.apply:
         return apply_mode()
 
