@@ -1,27 +1,36 @@
-"""Remove the 4 ProTour channels from GGA's Discord Onboarding config
-(Cayden's approval, 2026-12-22).
+"""Point GGA's onboarding "yes" answer at #start-here, removing the 4
+ProTour channels it used to grant (Cayden's approvals, 2026-12-22/23).
 
 Why: newcomer_lockdown.py --apply hid #teams-standings and #server-hub,
 but Discord refuses to hide a channel its Onboarding config references
 (400, code 350003 — "Onboarding channels must be readable by
-@everyone"). Cayden chose to have the bot remove these 4 channels from
-Onboarding so the lockdown can then hide them:
+@everyone"). The 4 channels below are referenced by exactly one spot:
+prompt[0] 'Have you read #start-here-how-it-works', whose only option
+'yes' grants precisely those 4 channels and no roles (live inspect,
+2026-12-22). Emptying that option's channel_ids is NOT an option —
+Discord rejected it (50035: prompts.0.options.0.channel_ids must be
+between 1 and 100 in length). So, per Cayden's 2026-12-23 ruling, the
+transform REPLACES the option's channel_ids with [#start-here] — the
+Welcome channel newcomers already see — which removes all 4 targets
+while keeping the option valid (it still grants 1 channel):
 
     #protour-hall-of-fame   1494897086649336068
     #protour-trophy-case    1494896882395119748
     #protour-schedule       1494895787124195368
     #protour-settings       1494895082112028784
+    #start-here (swap-in)   1498117879684534272
 
 What this script does:
 - Default run is INSPECT ONLY (read-only GET, zero writes): it prints
   exactly WHERE each of the 4 channels is referenced in the onboarding
   config — default_channel_ids and/or specific prompts/options — and
-  the exact edits a removal would make, including every structural
-  consequence (an option or prompt that would be dropped entirely).
-- --apply PUTs the full onboarding object back with ONLY those channel
-  references removed (enabled flag, prompts, titles, descriptions,
-  option roles and ordering are resent unchanged), then GETs the
-  config again and verifies none of the 4 IDs appear anywhere in it.
+  the exact swap an --apply would make, including its consequence
+  (answering 'yes' would grant #start-here only).
+- --apply PUTs the full onboarding object back with ONLY that one
+  option's channel_ids swapped (enabled flag, prompts, titles,
+  descriptions, option roles and ordering are resent unchanged),
+  then GETs the config again and verifies none of the 4 IDs appear
+  anywhere in it AND the option's channel_ids == [#start-here].
   Only after that verified success does --apply save a local snapshot
   to onboarding_config.json (next to this script) — a failed PUT never
   touches the local file. Nothing else in the repo reads that snapshot;
@@ -36,17 +45,18 @@ What this script does:
 - After a successful --apply, rerun the lockdown to finish the job:
       python3 newcomer_lockdown.py --apply
 
-Removal rules (anything outside them is a REFUSAL — no write):
-- default_channel_ids: the 4 IDs are simply dropped from the list.
-- Prompt options: the 4 IDs are dropped from the option's
-  channel_ids. If that leaves the option with zero channel_ids and
-  the option has no role_ids either (its only purpose was those
-  channels), the whole option is dropped. If dropping options leaves
-  a prompt with no options at all, the prompt is dropped too. Every
-  such drop is printed in the inspect output before any write.
-- If an emptied option still carries role_ids, or a target ID turns
-  up anywhere else in the config (a shape the rules above don't
-  cover), the script refuses and reports the location — no PUT.
+Swap rules (anything outside them is a REFUSAL — no write):
+- The one option that references the targets must have channel_ids
+  EXACTLY equal to the 4 target IDs (the state the 2026-12-22 live
+  inspect verified). Its channel_ids are replaced wholesale with
+  [#start-here]. If the live channel_ids are anything else — state
+  changed since the inspect — the script refuses and reports what
+  it found, no PUT.
+- default_channel_ids: if any of the 4 IDs appear there, they are
+  simply dropped from the list (they did not in the live inspect).
+- If a target ID turns up anywhere else in the config (a shape the
+  rules above don't cover), the script refuses and reports the
+  location — no PUT. Nothing is ever dropped: no option, no prompt.
 
 Conventions (same as setup_gate.py / newcomer_lockdown.py):
 - Pure REST with the same custom User-Agent + 429 retry as
@@ -90,6 +100,13 @@ TARGETS = [
 ]
 TARGET_IDS = {cid for cid, _ in TARGETS}
 TARGET_LABEL = dict(TARGETS)
+
+# Swap-in channel: #start-here, the ⛳ Welcome channel newcomers
+# already see. Hardcoded per Cayden's 2026-12-23 ruling; the ID was
+# verified in the 2026-12-22 lockdown inventory:
+#   ⛳ Welcome | #start-here [1498117879684534272]
+START_HERE_ID = "1498117879684534272"
+START_HERE_LABEL = "#start-here"
 
 ONBOARDING_PATH = f"/guilds/{GUILD_ID}/onboarding"
 
@@ -264,19 +281,20 @@ def _covered_path(path):
 
 
 def transform_onboarding(ob):
-    """Return (new_ob, edits, consequences) with every target channel
-    reference removed per the module-docstring rules. new_ob is a deep
-    copy — everything not removed is identical to the input. `edits`
-    and `consequences` are human-readable lines describing exactly
-    what changed. Raises UncoveredShape (no write allowed) when a
-    target appears somewhere the rules don't cover, or an option
-    emptied of channels still carries role_ids."""
+    """Return (new_ob, edits, consequences) with the target-granting
+    option's channel_ids swapped to [#start-here] per the
+    module-docstring rules. new_ob is a deep copy — everything else
+    is byte-identical to the input. `edits` and `consequences` are
+    human-readable lines describing exactly what changed. Raises
+    UncoveredShape (no write allowed) when a target appears somewhere
+    the rules don't cover, or the referencing option's channel_ids
+    are not exactly the 4 targets (state changed since inspect)."""
     # Refuse on any reference shape the rules don't cover.
     for path in deep_find(ob, TARGET_IDS):
         if not _covered_path(path):
             raise UncoveredShape(
                 f"target channel referenced at {path}, which the "
-                f"removal rules do not cover — refusing, no write")
+                f"swap rules do not cover — refusing, no write")
 
     new = copy.deepcopy(ob)
     edits, consequences = [], []
@@ -292,54 +310,43 @@ def transform_onboarding(ob):
                     f"default_channel_ids: remove "
                     f"{TARGET_LABEL[cid]} [{cid}]")
 
-    prompts_out = []
     for pi, prompt in enumerate(new.get("prompts") or []):
         ptitle = clean(prompt.get("title") or "(untitled prompt)")
         options = prompt.get("options")
         if not isinstance(options, list):
-            prompts_out.append(prompt)  # no options — nothing to change
-            continue
-        options_out = []
+            continue  # no options — nothing can reference the targets
         for oi, opt in enumerate(options):
             otitle = clean(opt.get("title") or "(untitled option)")
             chan_ids = opt.get("channel_ids")
             if not isinstance(chan_ids, list) or \
                     not TARGET_IDS.intersection(chan_ids):
-                options_out.append(opt)
                 continue
-            hit = [c for c in chan_ids if c in TARGET_IDS]
-            kept = [c for c in chan_ids if c not in TARGET_IDS]
-            for cid in hit:
-                edits.append(
-                    f"prompt[{pi}] '{ptitle}' option[{oi}] '{otitle}': "
-                    f"remove {TARGET_LABEL[cid]} [{cid}] from "
-                    f"channel_ids")
-            if kept:
-                opt["channel_ids"] = kept
-                options_out.append(opt)
-                continue
-            # The option's channel list is now empty.
-            if opt.get("role_ids"):
+            # SAFETY GATE: the swap is only valid against the exact
+            # state the 2026-12-22 inspect verified — this option's
+            # channel_ids are precisely the 4 targets, nothing more.
+            if len(chan_ids) != len(TARGET_IDS) or \
+                    set(chan_ids) != TARGET_IDS:
                 raise UncoveredShape(
-                    f"prompt[{pi}] '{ptitle}' option[{oi}] '{otitle}' "
-                    f"would lose all its channel_ids but still carries "
-                    f"role_ids {opt['role_ids']} — the removal rules "
-                    f"don't cover a channel+role option; refusing, "
+                    f"prompt[{pi}] '{ptitle}' option[{oi}] "
+                    f"'{otitle}' channel_ids are {chan_ids}, not "
+                    f"exactly the 4 target channels — state changed "
+                    f"since the 2026-12-22 inspect; refusing, "
                     f"no write")
+            opt["channel_ids"] = [START_HERE_ID]
+            edits.append(
+                f"prompt[{pi}] '{ptitle}' option[{oi}] '{otitle}': "
+                f"channel_ids: [{', '.join(chan_ids)}] → "
+                f"[{START_HERE_ID} {START_HERE_LABEL}]")
             consequences.append(
-                f"DROP OPTION prompt[{pi}] '{ptitle}' option[{oi}] "
-                f"'{otitle}': its only channel(s) were removed and it "
-                f"has no role_ids, so the whole option goes away")
-            # option dropped — not appended to options_out
-        if options and not options_out:
-            consequences.append(
-                f"DROP PROMPT prompt[{pi}] '{ptitle}': all of its "
-                f"options were dropped, so the prompt goes away too")
-            continue  # prompt dropped — not appended to prompts_out
-        prompt["options"] = options_out
-        prompts_out.append(prompt)
-    if "prompts" in new:
-        new["prompts"] = prompts_out
+                f"Answering '{otitle}' on prompt[{pi}] '{ptitle}' "
+                f"would grant {START_HERE_LABEL} only — the 4 "
+                f"ProTour channels are no longer granted by "
+                f"Onboarding, so the lockdown can hide them")
+            if opt.get("role_ids"):
+                consequences.append(
+                    f"prompt[{pi}] '{ptitle}' option[{oi}] "
+                    f"'{otitle}' also keeps its role_ids "
+                    f"{opt['role_ids']} (unchanged)")
 
     # Belt and braces: nothing target-shaped may survive.
     leftovers = deep_find(new, TARGET_IDS)
@@ -348,6 +355,18 @@ def transform_onboarding(ob):
             f"transform left target references at {leftovers} — "
             f"refusing, no write")
     return new, edits, consequences
+
+
+def find_swap_options(ob):
+    """Every (prompt_index, option_index, prompt, option) whose
+    channel_ids == [#start-here] — used to verify the post-PUT state
+    carries the swap exactly once."""
+    hits = []
+    for pi, prompt in enumerate(ob.get("prompts") or []):
+        for oi, opt in enumerate(prompt.get("options") or []):
+            if opt.get("channel_ids") == [START_HERE_ID]:
+                hits.append((pi, oi, prompt, opt))
+    return hits
 
 
 def summarize(ob):
@@ -362,9 +381,8 @@ def summarize(ob):
 def print_affected_prompts(ob):
     """Full JSON of every prompt that references a target channel —
     the prompt's type/required fields and each option's complete
-    contents (role_ids, channel_ids, emoji, title). Whether an
-    emptied option still grants roles decides if an empty
-    channel_ids could be what Discord rejects, so show it raw."""
+    contents (role_ids, channel_ids, emoji, title), shown raw so
+    the exact pre-swap state is on record before any write."""
     shown = False
     for pi, prompt in enumerate(ob.get("prompts") or []):
         hit = any(TARGET_IDS.intersection(opt.get("channel_ids") or [])
@@ -446,33 +464,33 @@ def inspect_mode():
         print("No write would be made. Resolve the shape above "
               "manually (Server Settings → Onboarding), then rerun.")
         return 1
-    print("\nEDITS A REMOVAL WOULD MAKE (--apply):")
+    print("\nEDITS THE SWAP WOULD MAKE (--apply):")
     if edits:
         for line in edits:
             print(f"  - {line}")
     else:
         print("  (none — none of the 4 channels are referenced; "
-              "nothing to remove)")
-    print("\nSTRUCTURAL CONSEQUENCES:")
+              "nothing to swap)")
+    print("\nCONSEQUENCES:")
     if consequences:
         for line in consequences:
             print(f"  ! {line}")
     else:
-        print("  (none — no option or prompt would be dropped; only "
-              "channel IDs come out of lists)")
+        print("  (none)")
     print("\nEverything else in the config — enabled flag, prompt and "
           "option titles/descriptions, option role_ids, ordering — is "
           "resent byte-identical on the PUT.")
     print("Inspect only — nothing was changed. Rerun with --apply to "
-          "remove the references, then run "
+          "apply the swap, then run "
           "`python3 newcomer_lockdown.py --apply` to hide the "
           "channels.")
     return 0
 
 
 def apply_mode():
-    print("GGA ONBOARDING UNBLOCK — APPLY (remove the 4 ProTour "
-          "channels from Onboarding)")
+    print("GGA ONBOARDING UNBLOCK — APPLY (point the 'yes' answer "
+          "at #start-here, removing the 4 ProTour channels from "
+          "Onboarding)")
     print(f"Guild: Golf Geeks Association ({GUILD_ID})")
     ob = fetch_onboarding()
     if ob is None:
@@ -487,7 +505,7 @@ def apply_mode():
         print("No write was made.")
         return 1
     if not edits:
-        print("\nNothing to remove — none of the 4 channels are "
+        print("\nNothing to swap — none of the 4 channels are "
               "referenced in the onboarding config. No write made.")
         return 0
     print("\nEDITS BEING APPLIED:")
@@ -521,8 +539,19 @@ def apply_mode():
         print(f"\nVERIFY FAILED: target channel IDs still appear at "
               f"{leftovers}")
         return 1
+    swaps = find_swap_options(after)
+    if len(swaps) != 1:
+        print(f"\nVERIFY FAILED: expected exactly 1 option with "
+              f"channel_ids == [{START_HERE_ID}] after the PUT, "
+              f"found {len(swaps)}")
+        return 1
+    spi, soi, _sprompt, sopt = swaps[0]
+    print(f"Swap confirmed: prompt[{spi}] option[{soi}] "
+          f"'{clean(sopt.get('title') or '(untitled option)')}' "
+          f"channel_ids == [{START_HERE_ID}] ({START_HERE_LABEL})")
     print("\nVERIFIED: none of the 4 channel IDs appear anywhere in "
-          "the onboarding config.")
+          "the onboarding config, and the swapped option grants "
+          f"{START_HERE_LABEL} only.")
     save_local_config(after, "verified post-PUT config")
     print("Next step: run `python3 newcomer_lockdown.py --apply` to "
           "hide the 4 channels from @everyone.")
@@ -546,11 +575,13 @@ def restore_local_mode():
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Remove the 4 ProTour channels from GGA's "
-                    "Discord Onboarding config (inspect by default).")
+        description="Point GGA's onboarding 'yes' answer at "
+                    "#start-here, removing the 4 ProTour channels "
+                    "from Discord Onboarding (inspect by default).")
     ap.add_argument("--apply", action="store_true",
-                    help="PUT the config with the 4 channels' "
-                         "references removed, then verify")
+                    help="PUT the config with the option's "
+                         "channel_ids swapped to [#start-here], "
+                         "then verify")
     ap.add_argument("--restore-local", action="store_true",
                     help="rewrite the local onboarding_config.json "
                          "snapshot from the live Discord GET "
