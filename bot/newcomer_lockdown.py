@@ -5,17 +5,22 @@ category (start-here, server-rules, gga-profile-setup) and should not be
 able to type in ANY channel. Verified members keep access through their
 league roles (GGA gate roles: Pro, Accessible, Teams).
 
-This phase is INVENTORY ONLY. The default run performs read-only Discord
-REST GETs, prints the current permission state in a compact form, and
-prints a PROPOSED change list. It makes ZERO writes. --apply exists only
-as a stub and refuses to run: applying the lockdown is a later phase,
-after Cayden has seen this inventory.
+The default run is a dry run: read-only Discord REST GETs, the current
+permission state in a compact form, and an APPLY PREVIEW. It makes ZERO
+writes. --apply performs the lockdown Cayden approved on 2026-12-22
+after seeing the live inventory: VIEW hides only (he explicitly skipped
+all Send changes) — a channel-level @everyone View deny on exactly the
+6 channels in APPLY_TARGETS below, and nothing else. For each target
+the apply re-verifies the live state first (skipping loudly if it has
+changed materially since the inventory), changes ONLY the View bit on
+the @everyone overwrite (every other allow/deny bit is preserved), and
+re-reads the channels afterwards to verify the result.
 
 Usage (from the Render Shell, where DISCORD_TOKEN is an env var), with
 this file in bot/ next to setup_gate.py:
     cd /opt/render/project/src/bot
-    python3 newcomer_lockdown.py              # inventory + proposed plan
-    python3 newcomer_lockdown.py --apply      # refuses (not enabled yet)
+    python3 newcomer_lockdown.py              # inventory + apply preview
+    python3 newcomer_lockdown.py --apply      # applies the 6 View denies
 
 Conventions (same as setup_gate.py):
 - Pure REST via setup_gate.api() — custom User-Agent + 429 retry; the
@@ -144,19 +149,150 @@ def league_view_status(chan, parent, role_by_name):
     return allowed, missing
 
 
+# ------------------------------------------------------- apply phase
+# Cayden's ruling (2026-12-22): apply VIEW hides only — no Send changes
+# anywhere. The live inventory found exactly these 6 channels where
+# @everyone can still effectively view outside the Welcome category.
+# Each entry: (channel id, label, role names whose explicit View allow
+# must still be present at apply time — from the inventory).
+APPLY_TARGETS = [
+    ("1494897086649336068", "#protour-hall-of-fame", ("Pro", "TourGuide")),
+    ("1494896882395119748", "#protour-trophy-case", ("Pro", "TourGuide")),
+    ("1494895787124195368", "#protour-schedule", ("Pro", "TourGuide")),
+    ("1494895082112028784", "#protour-settings", ("Pro", "TourGuide")),
+    ("1576284300385460265", "#teams-standings", ("Teams", "TourGuide")),
+    # No category and no league-role View allow: denying @everyone View
+    # leaves this channel visible to admins only (noted in the output).
+    ("1569501816553738336", "#server-hub", ()),
+]
+
+
+def check_target(chan, parent, role_by_name, everyone_role, expected):
+    """Re-verify one apply target against LIVE state. Returns
+    (status, detail): 'ready' (safe to apply), 'already' (@everyone
+    View already effectively denied — idempotent no-op), or 'skip'
+    (state changed materially since the inventory — do NOT apply)."""
+    if chan is None:
+        return ("skip", "channel is not in the bot-visible channel list "
+                        "— its state cannot be verified, NOT touching it")
+    cat_ow = (parent or {}).get("permission_overwrites")
+    chan_ow = chan.get("permission_overwrites")
+    everyone_entry = sg.effective_entry(chan_ow, cat_ow, GUILD_ID)
+    if effective_everyone_state(everyone_entry, everyone_role,
+                                VIEW_CHANNEL) == "-":
+        return ("already", "@everyone View is already effectively denied")
+    for name in expected:
+        role = role_by_name.get(name)
+        entry = None
+        if role:
+            entry = sg.effective_entry(chan_ow, cat_ow, role["id"])
+        if not sg.view_allowed(entry):
+            return ("skip", f"expected View allow for role '{name}' is "
+                            f"no longer present — state changed since "
+                            f"the inventory, NOT applying blind")
+    return ("ready", "")
+
+
+def apply_mode():
+    print("GGA NEWCOMER LOCKDOWN — APPLY (View hides only; NO Send "
+          "changes anywhere)")
+    print(f"Guild: Golf Geeks Association ({GUILD_ID})")
+    roles = sg.api("GET", f"/guilds/{GUILD_ID}/roles")
+    channels = sg.api("GET", f"/guilds/{GUILD_ID}/channels")
+    role_by_id = {r["id"]: r for r in roles}
+    role_by_name = {r["name"]: r for r in roles}
+    everyone_role = role_by_id.get(GUILD_ID, {"permissions": "0"})
+    cat_by_id = {c["id"]: c for c in channels if c["type"] == TYPE_CATEGORY}
+    chan_by_id = {c["id"]: c for c in channels}
+
+    outcomes = {}
+    for cid, label, expected in APPLY_TARGETS:
+        chan = chan_by_id.get(cid)
+        parent = cat_by_id.get((chan or {}).get("parent_id") or "")
+        status, detail = check_target(chan, parent, role_by_name,
+                                      everyone_role, expected)
+        if status != "ready":
+            print(f"  {status.upper():7} {label} [{cid}]: {detail}")
+            outcomes[cid] = status
+            continue
+        # Build the new @everyone overwrite from the EFFECTIVE entry so
+        # every other allow/deny bit already in force (e.g. the Send
+        # denies on #teams-standings / #protour-trophy-case) survives;
+        # change ONLY the View bit: clear the allow, set the deny.
+        cat_ow = (parent or {}).get("permission_overwrites")
+        entry = sg.effective_entry(chan.get("permission_overwrites"),
+                                   cat_ow, GUILD_ID)
+        allow = int(entry.get("allow", "0")) if entry else 0
+        deny = int(entry.get("deny", "0")) if entry else 0
+        allow &= ~VIEW_CHANNEL
+        deny |= VIEW_CHANNEL
+        sg.api("PUT", f"/channels/{cid}/permissions/{GUILD_ID}",
+               {"allow": str(allow), "deny": str(deny), "type": 0})
+        note = (" — no league-role View allow, so it is now visible "
+                "to admins only" if not expected else "")
+        print(f"  APPLIED {label} [{cid}]: @everyone View denied "
+              f"(allow={allow} deny={deny}; all other bits preserved)"
+              f"{note}")
+        outcomes[cid] = "applied"
+
+    # Verify: re-read the channels and confirm the end state.
+    print("\nVERIFICATION (re-read after writes):")
+    channels = sg.api("GET", f"/guilds/{GUILD_ID}/channels")
+    cat_by_id = {c["id"]: c for c in channels if c["type"] == TYPE_CATEGORY}
+    chan_by_id = {c["id"]: c for c in channels}
+    ok = True
+    for cid, label, expected in APPLY_TARGETS:
+        chan = chan_by_id.get(cid)
+        if chan is None:
+            print(f"  FAIL    {label} [{cid}]: channel no longer visible "
+                  f"to the bot — cannot verify")
+            ok = False
+            continue
+        parent = cat_by_id.get(chan.get("parent_id") or "")
+        cat_ow = (parent or {}).get("permission_overwrites")
+        chan_ow = chan.get("permission_overwrites")
+        everyone_entry = sg.effective_entry(chan_ow, cat_ow, GUILD_ID)
+        eff_v = effective_everyone_state(everyone_entry, everyone_role,
+                                         VIEW_CHANNEL)
+        role_bits = []
+        roles_ok = True
+        for name in expected:
+            role = role_by_name.get(name)
+            entry = None
+            if role:
+                entry = sg.effective_entry(chan_ow, cat_ow, role["id"])
+            good = sg.view_allowed(entry)
+            roles_ok = roles_ok and good
+            role_bits.append(f"{name}:{'OK' if good else 'MISSING'}")
+        roles_txt = (f"role View allows intact ({', '.join(role_bits)})"
+                     if expected else
+                     "no league-role View allow (admin-only visible)")
+        good = eff_v == "-" and roles_ok
+        ok = ok and good and outcomes.get(cid) != "skip"
+        print(f"  {'OK     ' if good else 'FAIL   '} {label} [{cid}]: "
+              f"@everyone effective View = '{eff_v}'; {roles_txt}")
+    skipped = [label for cid, label, _ in APPLY_TARGETS
+               if outcomes.get(cid) == "skip"]
+    if skipped:
+        print(f"\nSKIPPED (state changed since inventory — resolve "
+              f"manually): {', '.join(skipped)}")
+    print("\nApply run complete." if ok else
+          "\nApply run finished WITH PROBLEMS — see FAIL/SKIPPED lines "
+          "above.")
+    return 0 if ok else 1
+
+
 # ---------------------------------------------------------------- main
 
 def main():
     ap = argparse.ArgumentParser(
         description="GGA newcomer-lockdown inventory (read-only).")
     ap.add_argument("--apply", action="store_true",
-                    help="NOT ENABLED in this phase — refuses to run")
+                    help="apply the 6 @everyone View denies listed in "
+                         "the preview (Cayden's 2026-12-22 ruling)")
     args = ap.parse_args()
     if args.apply:
-        print("APPLY MODE IS NOT ENABLED YET. This phase is inventory "
-              "only: run without --apply, show Cayden the proposed "
-              "change list, and apply in a later phase.", file=sys.stderr)
-        return 2
+        return apply_mode()
 
     guild = sg.api("GET", f"/guilds/{GUILD_ID}")
     roles = sg.api("GET", f"/guilds/{GUILD_ID}/roles")
@@ -180,7 +316,7 @@ def main():
          and "welcome" in c["name"].lower()),
         next((c for c in categories if "welcome" in c["name"].lower()), None))
 
-    print(f"GGA NEWCOMER LOCKDOWN — INVENTORY ONLY (no writes)")
+    print(f"GGA NEWCOMER LOCKDOWN — INVENTORY + APPLY PREVIEW (no writes)")
     print(f"Guild: {clean(guild.get('name', '?'))} ({GUILD_ID})")
     print(f"Bot can see: {len(categories)} categories, {len(regular)} "
           f"channels, {len(roles)} roles.")
@@ -197,8 +333,6 @@ def main():
         print(f"  {clean(r['name'])}{tag} [{r['id']}] base "
               f"V{base_state(r, VIEW_CHANNEL)}/S{base_state(r, SEND_MESSAGES)}")
 
-    view_deny_proposals = []   # (kind, label, id, reason)
-    send_deny_proposals = []   # (kind, label, id, reason)
     role_allow_critical = []   # (label, detail)
     segmentation_notes = []    # (label, missing roles)
 
@@ -221,14 +355,7 @@ def main():
               f"{'WELCOME' if in_welcome else 'non-Welcome'} | "
               f"Eow:{ow} Eeff:V{eff_v}/S{eff_s} | "
               f"roles[{role_overwrite_summary(cat.get('permission_overwrites'), role_by_id)}]")
-        if not in_welcome and eff_v != "-":
-            view_deny_proposals.append(
-                ("category", clean(cat["name"]), cat["id"],
-                 f"@everyone effective View is '{eff_v}'"))
-        if eff_s != "-":
-            send_deny_proposals.append(
-                ("category", clean(cat["name"]), cat["id"],
-                 "@everyone can effectively send via this category"))
+
 
     for chan in regular:
         parent = cat_by_id.get(chan.get("parent_id") or "")
@@ -275,38 +402,16 @@ def main():
               f"roles[{role_overwrite_summary(chan.get('permission_overwrites'), role_by_id)}]"
               + (f" | FLAGS: {', '.join(flags)}" if flags else ""))
 
-        # Proposed @everyone View deny (non-Welcome channels only).
-        if not in_welcome and eff_v != "-":
-            if parent is None:
-                view_deny_proposals.append(
-                    ("channel", f"#{clean(chan['name'])}", chan["id"],
-                     "no category — needs its own View deny"))
-            elif not synced:
-                view_deny_proposals.append(
-                    ("channel", f"#{clean(chan['name'])}", chan["id"],
-                     "custom overwrites — a category deny alone would "
-                     "not cover this channel"))
-            # synced channels are covered by their category's proposal.
-        # Proposed @everyone Send deny (any channel @everyone can
-        # effectively send in today, Welcome included).
-        if chan["type"] in TEXT_CAPABLE_TYPES and eff_s != "-":
-            if in_welcome or parent is None or not synced:
-                send_deny_proposals.append(
-                    ("channel", f"#{clean(chan['name'])}", chan["id"],
-                     "@everyone can effectively send here"))
-            # synced non-Welcome channels are covered by their
-            # category's send-deny proposal above.
-
-    def print_proposals(title, items):
-        print(f"\n{title} ({len(items)}):")
-        if not items:
-            print("  (none)")
-        for kind, label, oid, reason in items:
-            print(f"  - {kind} {label} [{oid}]: {reason}")
-
-    print("\n================ PROPOSED CHANGES (NO WRITES) ================")
-    print_proposals("Set @everyone View = deny", view_deny_proposals)
-    print_proposals("Set @everyone Send = deny", send_deny_proposals)
+    print("\n================ APPLY PREVIEW (NO WRITES) ================")
+    print("Cayden's ruling (2026-12-22): View hides only — NO Send "
+          "changes. Running with --apply sets @everyone View = deny on "
+          "exactly these channels (channel-level overwrite; only the "
+          "View bit changes, every other allow/deny bit preserved):")
+    for cid, label, expected in APPLY_TARGETS:
+        roles_txt = (f"keeps View allows: {', '.join(expected)}"
+                     if expected else
+                     "no league-role View allow — admin-only after")
+        print(f"  - {label} [{cid}] ({roles_txt})")
 
     print(f"\nROLE-ALLOW FLAGS — resolve BEFORE any View deny "
           f"({len(role_allow_critical)}):")
@@ -322,8 +427,8 @@ def main():
             print(f"  - {label}: league roles without an explicit View "
                   f"allow: {', '.join(missing)}")
 
-    print("\nInventory only — nothing was changed. Show this to Cayden; "
-          "the lockdown is applied in a later phase.")
+    print("\nDry run — nothing was changed. Rerun with --apply to "
+          "apply exactly the 6 View denies in the preview above.")
     return 0
 
 
