@@ -1,11 +1,13 @@
-"""Golf+ new-course watch parser (repaired 2026-12-17).
+"""Golf+ new-course watch parser (repaired 2026-12-17, 2026-12-24).
 
 Golf+ moved the course array out of the Courses page chunk into a
-separate courses.<hash>.js chunk it imports, so the daily check
-parsed zero courses. The entry format itself did not change (a
-course:e.<ID> field was added before name, keywords/description
-after pars). These tests pin both layouts plus the refusal to use a
-partial parse.
+separate chunk it imports — courses.<hash>.js, then
+shownGuides.<hash>.js — so the daily check parsed zero courses. The
+shownGuides chunk also carries a slug -> {version, pars} map whose
+extra pars arrays are not course entries. The entry format itself
+did not change (a course:e.<ID> field was added before name,
+keywords/description after pars). These tests pin the layouts plus
+the refusal to use a partial parse.
 """
 import os
 import sys
@@ -39,6 +41,19 @@ PAGE_CHUNK = (
     'import{t as y}from"./courses.BisyWb8P.js";'
     "var N=({pars:e})=>e.length;"
 )
+# shownGuides layout (2026-12-24): course array plus a guide
+# slug -> {version, pars} map with extra pars arrays.
+SHOWN_GUIDES_CHUNK = (
+    f"var t=[{ALPINE},{TOP_OF_THE_ROCK}].map(e=>e),"
+    "n={alpine:{version:`2f97a2546f`,"
+    "pars:[4,3,4,5,3,4,4,4,4,5,4,3,4,3,4,5,4,4]}};"
+    "export{t,n};"
+)
+PAGE_CHUNK_SHOWN_GUIDES = (
+    'import{a as p}from"./course-pictures.G-cyfjxL.js";'
+    'import{n as d,t as f}from"./shownGuides.Dj6lNsrB.js";'
+    "var N=({pars:e})=>e.length;"
+)
 
 
 class ParseCoursesTest(unittest.TestCase):
@@ -51,6 +66,10 @@ class ParseCoursesTest(unittest.TestCase):
 
     def test_page_chunk_without_data_is_empty(self):
         self.assertEqual(watch.parse_courses(PAGE_CHUNK), {})
+
+    def test_shown_guides_extra_pars_map_ignored(self):
+        out = watch.parse_courses(SHOWN_GUIDES_CHUNK)
+        self.assertEqual(sorted(out), ["Alpine", "Top of the Rock"])
 
     def test_partial_parse_refused(self):
         # One entry in a changed format beside a good one must fail
@@ -75,12 +94,18 @@ class GolfplusCoursesChainTest(unittest.TestCase):
                 page_chunk,
             "https://golfplusvr.com/code/courses.BisyWb8P.js":
                 DATA_CHUNK,
+            "https://golfplusvr.com/code/shownGuides.Dj6lNsrB.js":
+                SHOWN_GUIDES_CHUNK,
         }
         with mock.patch.object(watch, "fetch", pages.__getitem__):
             return watch.golfplus_courses()
 
     def test_follows_courses_data_import(self):
         out = self.run_chain(PAGE_CHUNK)
+        self.assertEqual(sorted(out), ["Alpine", "Top of the Rock"])
+
+    def test_follows_shown_guides_import(self):
+        out = self.run_chain(PAGE_CHUNK_SHOWN_GUIDES)
         self.assertEqual(sorted(out), ["Alpine", "Top of the Rock"])
 
     def test_inline_data_still_works(self):

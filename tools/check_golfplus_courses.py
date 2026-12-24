@@ -10,9 +10,10 @@ dynamically):
   1. GET https://golfplusvr.com/ -> main bundle /code/index.<hash>.js
   2. GET main bundle -> Courses chunk Courses.<hash>.js
   3. GET Courses chunk -> parse the course array (name, pars). Since
-     2026-12-17 the array lives in a separate courses.<hash>.js chunk
-     the Courses chunk imports, so follow that import when the chunk
-     itself carries no course data.
+     2026-12-17 the array lives in a separate chunk the Courses chunk
+     imports (courses.<hash>.js, then shownGuides.<hash>.js from
+     2026-12-24), so follow that import when the chunk itself carries
+     no course data.
 
 Actions:
   - New 18-hole course in Golf+ but not in Alpenglow: add it to
@@ -91,9 +92,13 @@ def fetch(url: str) -> str:
 def parse_courses(text: str) -> dict[str, list[int]]:
     """Course entries in a JS chunk; {} when the chunk carries no data.
 
-    Refuses a partial parse: if the chunk holds pars arrays the entry
-    regex did not match, the data format changed and silently using
-    the subset that matched could miss a new course or a pars change.
+    Refuses a partial parse: if the chunk holds course entries the
+    entry regex did not match, the data format changed and silently
+    using the subset that matched could miss a new course or a pars
+    change. Entries are counted by their name/category opening, not
+    by pars arrays: since 2026-12-24 the data chunk (shownGuides)
+    also carries a slug -> {version, pars} map for courses with
+    guides, whose extra pars arrays are not course entries.
     """
     out: dict[str, list[int]] = {}
     for mm in COURSE_RE.finditer(text):
@@ -101,12 +106,14 @@ def parse_courses(text: str) -> dict[str, list[int]]:
         plist = [int(x) for x in pars.split(",")]
         if sum(plist) != int(par):
             raise RuntimeError(f"Golf+ data inconsistent for {name}: par field {par} != sum {sum(plist)}")
+        if name in out:
+            raise RuntimeError(f"Golf+ data has duplicate course entry: {name}")
         out[name] = plist
-    arrays = text.count("pars:[")
-    if arrays != len(out):
+    entries = len(re.findall(r"name:`[^`]+`,category:`", text))
+    if entries != len(out):
         raise RuntimeError(
-            f"Golf+ course data format changed: {arrays} pars arrays "
-            f"but only {len(out)} entries parsed")
+            f"Golf+ course data format changed: {entries} course "
+            f"entries but only {len(out)} parsed")
     return out
 
 
@@ -123,16 +130,18 @@ def golfplus_courses() -> dict[str, list[int]]:
     chunk = fetch(f"https://golfplusvr.com/code/Courses.{m.group(1)}.js")
     out = parse_courses(chunk)
     if not out:
-        # The course array moved to its own chunk (seen 2026-12-17):
-        # the Courses chunk imports ./courses.<hash>.js. The leading
-        # ./ keeps this off course-pictures.<hash>.js.
-        m = re.search(r'"\./courses\.([A-Za-z0-9_-]+)\.js"', chunk)
+        # The course array moved to its own chunk the Courses chunk
+        # imports: ./courses.<hash>.js (seen 2026-12-17), then
+        # ./shownGuides.<hash>.js (seen 2026-12-24). The leading ./
+        # and exact names keep this off course-pictures.<hash>.js.
+        m = re.search(
+            r'"\./(courses|shownGuides)\.([A-Za-z0-9_-]+)\.js"', chunk)
         if not m:
             raise RuntimeError(
                 "no courses parsed from Golf+ Courses chunk and no "
-                "courses data chunk import found in it")
-        out = parse_courses(
-            fetch(f"https://golfplusvr.com/code/courses.{m.group(1)}.js"))
+                "course data chunk import found in it")
+        out = parse_courses(fetch(
+            f"https://golfplusvr.com/code/{m.group(1)}.{m.group(2)}.js"))
     if not out:
         raise RuntimeError("no courses parsed from Golf+ course data")
     return out
