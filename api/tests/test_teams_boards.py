@@ -283,6 +283,54 @@ class TeamsBoardsApiTestCase(ApiTestCase):
         self.assertEqual(ephraim["penalty"], 8)
         self.assertEqual(bills_group["subtotal_to_par"], 4)
 
+    def test_week4_c_pot_no_show_penalties(self):
+        # Cayden 2026-12-25: the no-show scale by pot is A +3 /
+        # B +5 / C +7. In Week 4 (Tobacco Road), Almost Neo (Bills)
+        # and WaterBoy (Rams) — both C pot — were each their team's
+        # sole unposted R2 player, so +7 lands on each team's
+        # singles score and counts as the third entered score.
+        # They play each other in Week 4 (Rams-Bills).
+        self._mk_week(1, "Ozarks National", "2026-11-30")
+        self._mk_week(2, "Cliffs", "2026-12-05")
+        self._mk_week(3, "Te Arai North", "2026-12-12")
+        tid, teams = self._mk_week(4, "Tobacco Road", "2026-12-19")
+        # Bills: R1 -11; Deetz -6 and Ephraim E posted, Almost Neo
+        # out -> R2 = -6 + 0 + 7 = +1, total -10.
+        self._seed_team(tid, teams, "Bills", -11, [None, -6, 0])
+        # Rams: R1 -8; Baron -5 and BillyB +1 posted, WaterBoy
+        # out -> R2 = -5 + 1 + 7 = +3, total -5.
+        self._seed_team(tid, teams, "Rams", -8, [-5, None, 1])
+        body = self._boards(tid)
+        self.assertEqual(body["week"], 4)
+        matchup = next(
+            m for m in body["scoreboard"]["matchups"]
+            if {m["home"]["team"], m["away"]["team"]} == {"Rams", "Bills"})
+        self.assertEqual(matchup["status"], "FINAL")
+        lines = {matchup[s]["team"]: matchup[s] for s in ("home", "away")}
+        bills, rams = lines["Bills"], lines["Rams"]
+        self.assertEqual(bills["penalty"], 7)
+        self.assertEqual(bills["posted"], {"entered": 3, "size": 3})
+        self.assertEqual(bills["r2_to_par"], 1)
+        self.assertEqual(bills["total_to_par"], -10)
+        self.assertEqual(rams["penalty"], 7)
+        self.assertEqual(rams["posted"], {"entered": 3, "size": 3})
+        self.assertEqual(rams["r2_to_par"], 3)
+        self.assertEqual(rams["total_to_par"], -5)
+        # Singles: each no-show's row shows the +7 as his score.
+        groups = {g["team"]: g for g in body["singles"]["groups"]}
+        neo = next(p for p in groups["Bills"]["players"]
+                   if p["display_name"] == "Almost Neo")
+        self.assertEqual(neo["to_par"], 7)
+        self.assertEqual(neo["thru"], "F")
+        self.assertEqual(neo["penalty"], 7)
+        self.assertEqual(groups["Bills"]["subtotal_to_par"], 1)
+        waterboy = next(p for p in groups["Rams"]["players"]
+                        if p["display_name"] == "WaterBoy")
+        self.assertEqual(waterboy["to_par"], 7)
+        self.assertEqual(waterboy["thru"], "F")
+        self.assertEqual(waterboy["penalty"], 7)
+        self.assertEqual(groups["Rams"]["subtotal_to_par"], 3)
+
     def test_penalty_waits_while_two_are_out(self):
         self._mk_week(1, "Ozarks National", "2026-11-30")
         tid, teams = self.weeks[1]

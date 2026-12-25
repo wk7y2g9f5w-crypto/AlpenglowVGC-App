@@ -121,8 +121,14 @@ DEFAULT_MATCHUPS: dict[int, list[tuple[str, str]]] = {
 # entered score (the posted count reads full) and fires only while
 # he is his team's ONLY unposted player — before that he just hasn't
 # played yet. If he posts later, his real score replaces it.
+# Cayden's scale by pot (settled 2026-12-25): A +3 / B +5 / C +7.
+# Week 1's Ephraim Israel +8 was a one-off correction above the
+# B-pot standard, not the scale. Week 4: Almost Neo (Bills) and
+# WaterBoy (Rams), both C pot, were each their team's sole
+# unposted R2 player, so +7 each (Cayden 2026-12-25).
 DEFAULT_PENALTIES: dict[int, dict[str, dict[str, int]]] = {
     1: {"Bills": {"Ephraim Israel": 8}},
+    4: {"Bills": {"Almost Neo": 7}, "Rams": {"WaterBoy": 7}},
 }
 
 # Week 1 final team totals (to par), seeded for record purposes
