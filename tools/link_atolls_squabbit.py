@@ -9,11 +9,22 @@ Cayden confirmed on 2026-12-29 that the GGAccessible slot for
 link for it (Squabbit: "S2 T7 Atolls", R1 Mon 2026-12-21, R2 Thu
 2026-12-24, strokeplay, scores posted -- 63 player rows when he
 sent it). In Alpenglow the tournament still sits misnamed
-"Tobacco Road" (production id 44, season 7), so it is found by
-guild + league + exact dates + its CURRENT name token, never a
-blind ID, and its id, season, rounds and status are checked
-before anything changes. This script attaches the source ONLY:
-the tournament is not renamed and its course is not changed.
+"Tobacco Road" (production id 44, season 7). The first production
+run matched ZERO tournaments with setup.find_tournament's exact
+guild + league + dates + name-LIKE predicates, even though the
+tournament exists with those values as relayed from the Render
+shell -- one of the stored values differs invisibly from the
+relayed ones (a date digit, a non-breaking/double space in the
+name, or a suffixed date all reproduce the miss locally, and
+relayed shell output has garbled a digit before). So this script
+finds it with its own tolerant matcher -- guild + league, the
+name compared with whitespace collapsed and case folded, dates
+compared by their YYYY-MM-DD part, and a name-only fallback when
+the dated tier is empty -- never a blind ID, and the EXPECTED_ID
+guard plus the season, rounds, format, mode and status checks
+still pin the exact row before anything changes. This script
+attaches the source ONLY: the tournament is not renamed and its
+course is not changed.
 
 Production was checked on 2026-12-29 before this script was
 written: no Squabbit source, no imported scores, no app cards.
@@ -60,10 +71,48 @@ EXPECTED_FORMAT = "stroke"
 EXPECTED_MODE = "standard"
 
 
+def _norm_name(value):
+    """Collapse every whitespace run (incl. non-breaking spaces)
+    to one space and case-fold, so invisible spacing differences
+    in a stored name cannot hide the tournament."""
+    return " ".join((value or "").split()).casefold()
+
+
+def _date_part(value):
+    """The YYYY-MM-DD part of a stored date, ignoring any suffix."""
+    return (value or "").strip()[:10]
+
+
+async def _find_atolls():
+    """Find the misnamed tournament tolerantly (see module docstring).
+
+    Tier 1: normalized name token + date parts. Tier 2 (only when
+    tier 1 is empty): normalized name token alone. Either tier
+    must yield exactly one row; the caller's EXPECTED_ID guard
+    then pins it. Raises the same RuntimeError shape as
+    setup.find_tournament otherwise.
+    """
+    rows = await db._fetchall(
+        setup.DB_PATH,
+        "SELECT * FROM tournaments WHERE guild_id = ? AND league = ?",
+        (setup.GUILD_ID, SPEC["league"]))
+    token = _norm_name(SPEC["token"])
+    named = [r for r in rows if token in _norm_name(r["name"])]
+    dated = [r for r in named
+             if _date_part(r["start_date"]) == SPEC["start"]
+             and _date_part(r["end_date"]) == SPEC["end"]]
+    matches = dated or named
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"{SPEC['key']}: expected one tournament, found "
+            f"{[(r['id'], r['name']) for r in matches]}")
+    return matches[0]
+
+
 async def link(fetch=None):
     """Attach the source enabled, sync once, return short lines."""
     await db.init_db(setup.DB_PATH)
-    tournament = await setup.find_tournament(SPEC)
+    tournament = await _find_atolls()
     tid = tournament["id"]
     seasons = await fazio._season_ids(tid)
     rounds = {r["round_number"]
