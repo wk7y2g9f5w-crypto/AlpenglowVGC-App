@@ -1,23 +1,30 @@
-"""Check / formally complete the GGAccessible Tobacco Road event.
+"""Check / formally complete the GGAccessible Atolls event (id 44).
 
 Run in the Render shell BY PATH after deploy:
 
     # read-only check (default -- changes nothing):
-    python3 /opt/render/project/src/tools/complete_tobacco_road_gga.py
+    python3 /opt/render/project/src/tools/complete_atolls_gga.py
 
     # complete it:
-    python3 /opt/render/project/src/tools/complete_tobacco_road_gga.py --apply
+    python3 /opt/render/project/src/tools/complete_atolls_gga.py --apply
 
-Cayden approved the completion on 2026-12-29 ("Yes -- complete
-GGAccessible Tobacco Road now"), after the close-out sweep flagged
-that the event (id 44, GGAccessible, 2026-12-21 to 2026-12-26,
-season 7) had ended still open. Unlike the Masters / Week 4 events,
-NO Squabbit link is on record for this one, so the sweep could not
-verify its scores from the public page -- which is why this script
-has a read-only CHECK mode: run it first and read the report (any
-Squabbit source production actually has attached, imported-score
+Cayden approved the completion on 2026-12-29, after the close-out
+sweep flagged that the event (id 44, GGAccessible, "Season 2
+Tour 7: Atolls", 2026-12-21 to 2026-12-26, season 7) had ended
+still open.
+
+Name history, so nobody has to re-derive it: this script was first
+written as complete_tobacco_road_gga.py against garbled shell-relay
+output that reported tournament 44 as named "Tobacco Road". A
+repr-level production diagnostic later established the ground
+truth -- id 44 IS the Atolls event (name "Season 2 Tour 7:
+Atolls", course "Atolls") -- so the guard now requires "Atolls"
+and the file was renamed to match. The Atolls Squabbit source has
+since been attached and synced (43 imported scores), so the
+read-only CHECK mode can verify the real picture before --apply:
+run it first and read the report (Squabbit source, imported-score
 counts, app scorecards by status, and how many players hold a
-complete finish) before running --apply.
+complete finish).
 
 --apply performs the completion through the REAL completion path:
 it imports the API module and calls the exact
@@ -32,7 +39,7 @@ Hard guards for --apply -- the script aborts without changing
 anything unless:
   * the resolved DB file exists and holds tournament 44,
   * it is the ggaccessible tournament whose name contains
-    "Tobacco Road", with dates exactly 2026-12-21..2026-12-26,
+    "Atolls", with dates exactly 2026-12-21..2026-12-26,
   * its status is 'registration_open' or 'in_progress',
   * season 7 is among its ACTIVE linked seasons,
   * no season_points / placeholder_season_points rows exist yet
@@ -79,7 +86,7 @@ lr = api.lr
 TOURNAMENT_ID = 44
 EXPECTED_SEASON_ID = 7
 EXPECTED_LEAGUE = "ggaccessible"
-EXPECTED_NAME_TOKEN = "Tobacco Road"
+EXPECTED_NAME_TOKEN = "Atolls"
 EXPECTED_START = "2026-12-21"
 EXPECTED_END = "2026-12-26"
 OPEN_STATUSES = ("registration_open", "in_progress")
@@ -215,7 +222,7 @@ async def run_apply() -> int:
         print(f"ABORT tournament_not_found id={TOURNAMENT_ID}"
               f" changed=false")
         return 1
-    head = (f"TOBACCO_ROAD_GGA id={t['id']} name={t['name']}"
+    head = (f"ATOLLS_GGA id={t['id']} name={t['name']}"
             f" league={t['league']} status={t['status']}"
             f" dates={t.get('start_date')}..{t.get('end_date')}"
             f" purse={t.get('purse')}")
@@ -325,7 +332,7 @@ def main():
         sys.exit(asyncio.run(run_check()))
     if args == ["--apply"]:
         sys.exit(asyncio.run(run_apply()))
-    print("usage: complete_tobacco_road_gga.py [--apply]")
+    print("usage: complete_atolls_gga.py [--apply]")
     sys.exit(2)
 
 
