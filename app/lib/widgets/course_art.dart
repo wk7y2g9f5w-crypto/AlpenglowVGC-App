@@ -48,6 +48,7 @@ const _courseArt = {
   'royal-dornoch': 'Royal Dornoch',
   'te-arai-north': 'Te Arai North',
   'top-of-the-rock': 'Top of the Rock',
+  'atolls': 'Atolls',
   'alpine': 'Alpine',
   'bethpage-black': 'Bethpage Black',
   'grass-clippings': 'Grass Clippings',

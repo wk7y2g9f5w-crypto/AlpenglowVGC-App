@@ -68,6 +68,10 @@ COURSES = [
     # 9-HOLE ONLY — see NINE_HOLE_ONLY below; it must never host an
     # 18-hole round or tournament.
     "Top of the Rock",
+    # Added 2026-12-29 (Cayden): the GGAccessible Season 2 schedule
+    # plays Atolls (Tour 7), so the course joins the catalog with
+    # Golf+'s own pars. A regular 18-hole course.
+    "Atolls",
 ]
 
 
@@ -278,6 +282,15 @@ COURSE_PARS = {
     # Top of the Rock (Big Cedar Lodge short course): 9 holes, all
     # par 3, total par 27. This entry intentionally has 9 pars, not 18.
     "Top of the Rock": [3, 3, 3, 3, 3, 3, 3, 3, 3],
+
+    # Added 2026-12-29 (Cayden).
+    # Source: Golf+ website Courses data (golfplusvr.com) — Golf+ pars,
+    # re-pulled and verified with the course-watch fetch machinery.
+    # Atolls (Golf+ tropical island original): 18 holes, total par 71.
+    # NOTE: these are Golf+'s pars; the finished Tour 7 tournament's
+    # stored pars in production differ (Tobacco Road's card) and were
+    # deliberately left as-is by Cayden's 2026-12-29 ruling.
+    "Atolls": [4, 3, 4, 5, 4, 3, 5, 4, 4, 4, 3, 4, 5, 4, 3, 4, 4, 4],
 }
 
 

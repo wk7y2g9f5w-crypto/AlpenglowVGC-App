@@ -155,5 +155,31 @@ class TestTopOfTheRockNineHoleOnly(unittest.TestCase):
             "Pebble Beach Golf Links"][:9])
 
 
+class TestAtolls(unittest.TestCase):
+    """Atolls (Cayden 2026-12-29): Golf+'s tropical island original,
+    added as a regular 18-hole course for the GGAccessible Season 2
+    schedule. Its pars are Golf+'s own, total par 71 — NOT the
+    Tobacco Road card stored on the finished Tour 7 tournament,
+    which Cayden ruled to leave as-is."""
+
+    NAME = "Atolls"
+    PARS = [4, 3, 4, 5, 4, 3, 5, 4, 4, 4, 3, 4, 5, 4, 3, 4, 4, 4]
+
+    def test_in_catalog_with_golfplus_pars(self):
+        self.assertIn(self.NAME, COURSES)
+        self.assertEqual(golfplus_courses.COURSE_PARS[self.NAME], self.PARS)
+        self.assertEqual(sum(self.PARS), 71)
+
+    def test_full_and_front_nine_lookups(self):
+        self.assertEqual(course_pars(self.NAME, 18), self.PARS)
+        self.assertEqual(course_pars("atolls", 18), self.PARS)
+        self.assertEqual(course_pars(self.NAME, 9), self.PARS[:9])
+
+    def test_not_nine_hole_only(self):
+        self.assertFalse(is_nine_hole_only(self.NAME))
+        self.assertNotIn(self.NAME, golfplus_courses.NINE_HOLE_ONLY)
+        self.assertEqual(course_holes(self.NAME), 18)
+
+
 if __name__ == "__main__":
     unittest.main()

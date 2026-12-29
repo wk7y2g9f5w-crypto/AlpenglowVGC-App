@@ -57,6 +57,7 @@ EXPECTED_SETUPS = 108  # 3 tees x 3 pins x 3 winds x 4 greens
 # (not Castle Pines), and putting/par-3 extras.
 SITE_TO_ALPENGLOW = {
     "Alpine": "Alpine",
+    "Atolls": "Atolls",
     "Bay Hill": "Bay Hill Club & Lodge",
     "Bellerive": "Bellerive Country Club",
     "Bethpage Black": "Bethpage Black",
