@@ -1586,6 +1586,42 @@ class TestGateStatusCommand(unittest.IsolatedAsyncioTestCase):
         self.assertIn("**Alumec**", content)
         self.assertIn("**bushido0714**", content)
 
+    async def test_list_is_newest_first(self):
+        # Three profiles whose verification times are NOT in save
+        # order — the listing must follow verified_at, newest first
+        # (Cayden, 2026-12-29), not insertion/DB order.
+        await self._save_profiles(self.PROFILES[:3])
+        stamps = {
+            str(self.PROFILES[0][0]): "2026-12-01T12:00:00+00:00",  # oldest
+            str(self.PROFILES[1][0]): "2026-12-20T12:00:00+00:00",  # newest
+            str(self.PROFILES[2][0]): "2026-12-10T12:00:00+00:00",  # middle
+        }
+        con = sqlite3.connect(self.db_path)
+        for did, ts in stamps.items():
+            con.execute(
+                "UPDATE gate_profiles SET verified_at = ?"
+                " WHERE discord_id = ?", (ts, did))
+        con.commit()
+        con.close()
+        # The DB helper itself still returns ASC — only the command
+        # reorders.
+        db_rows = await db.list_gate_profiles(
+            self.db_path, gc.GGA_GUILD_ID)
+        self.assertEqual(
+            [r["golf_username"] for r in db_rows],
+            [self.PROFILES[0][1], self.PROFILES[2][1],
+             self.PROFILES[1][1]])
+        ix = self._admin_interaction()
+        await self._run(ix)
+        joined = "\n".join(content for content, _ in ix.followup.sent)
+        bullet_names = [
+            ln.split("**")[1] for ln in joined.splitlines()
+            if ln.startswith("• ")]
+        self.assertEqual(
+            bullet_names,
+            [self.PROFILES[1][1], self.PROFILES[2][1],
+             self.PROFILES[0][1]])
+
     async def test_nobody_verified_responds_normally(self):
         ix = self._admin_interaction()
         await self._run(ix)

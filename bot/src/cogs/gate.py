@@ -874,6 +874,12 @@ class Gate(commands.Cog):
             await interaction.response.send_message(
                 "Nobody has verified through the gate yet.", ephemeral=True)
             return
+        # Newest first (Cayden, 2026-12-29), like the board's new
+        # signups. list_gate_profiles stays verified_at ASC — the
+        # board render relies on that — so sort only here.
+        profiles = sorted(
+            profiles, key=lambda p: p.get("verified_at") or "",
+            reverse=True)
         lines = [f"**Verified members ({len(profiles)}):**"]
         for p in profiles:
             tours = ", ".join(
