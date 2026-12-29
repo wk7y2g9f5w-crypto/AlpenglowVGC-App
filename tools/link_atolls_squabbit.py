@@ -5,26 +5,25 @@ Run in the Render shell BY PATH after deploy:
     python3 /opt/render/project/src/tools/link_atolls_squabbit.py
 
 Cayden confirmed on 2026-12-29 that the GGAccessible slot for
-2026-12-21..2026-12-26 should have been Atolls, and supplied this
-link for it (Squabbit: "S2 T7 Atolls", R1 Mon 2026-12-21, R2 Thu
-2026-12-24, strokeplay, scores posted -- 63 player rows when he
-sent it). In Alpenglow the tournament still sits misnamed
-"Tobacco Road" (production id 44, season 7). The first production
-run matched ZERO tournaments with setup.find_tournament's exact
-guild + league + dates + name-LIKE predicates, even though the
-tournament exists with those values as relayed from the Render
-shell -- one of the stored values differs invisibly from the
-relayed ones (a date digit, a non-breaking/double space in the
-name, or a suffixed date all reproduce the miss locally, and
-relayed shell output has garbled a digit before). So this script
-finds it with its own tolerant matcher -- guild + league, the
-name compared with whitespace collapsed and case folded, dates
-compared by their YYYY-MM-DD part, and a name-only fallback when
-the dated tier is empty -- never a blind ID, and the EXPECTED_ID
-guard plus the season, rounds, format, mode and status checks
-still pin the exact row before anything changes. This script
-attaches the source ONLY: the tournament is not renamed and its
-course is not changed.
+2026-12-21..2026-12-26 is Atolls, and supplied this link for it
+(Squabbit: "S2 T7 Atolls", R1 Mon 2026-12-21, R2 Thu 2026-12-24,
+strokeplay, scores posted -- 63 player rows when he sent it). In
+Alpenglow the tournament is production id 44, season 7, named
+'Season 2 Tour 7: Atolls'. (An earlier premise that it was
+misnamed "Tobacco Road" was WRONG: that name came from garbled
+browser-relayed Render-shell output. A repr() diagnostic run
+directly against production confirmed the real name, league and
+dates are exactly as expected.) The first production run matched
+ZERO tournaments because the finder's name token was that garbled
+"Tobacco Road", which the real name does not contain. This
+script keeps its own tolerant matcher anyway -- guild + league,
+the name compared with whitespace collapsed and case folded,
+dates compared by their YYYY-MM-DD part, and a name-only
+fallback when the dated tier is empty -- never a blind ID, and
+the EXPECTED_ID guard plus the season, rounds, format, mode and
+status checks still pin the exact row before anything changes.
+This script attaches the source ONLY: the tournament is not
+renamed and its course is not changed.
 
 Production was checked on 2026-12-29 before this script was
 written: no Squabbit source, no imported scores, no app cards.
@@ -58,11 +57,11 @@ import setup_squabbit_placeholders as setup  # noqa: E402
 from src import db, squabbit  # noqa: E402
 
 URL = "https://app.squabbitgolf.com/w/tournament/fcS8NRsSuU4"
-# The token matches the tournament's current (mis)name in the app;
-# the find is pinned further by league + exact dates + the id
-# guard below, so the Teams "Tobacco Road" can never match.
+# The token matches the tournament's real name in the app
+# ('Season 2 Tour 7: Atolls'); the find is pinned further by
+# league + exact dates + the id guard below.
 SPEC = {"key": "ggaccessible_atolls", "league": "ggaccessible",
-        "token": "Tobacco Road", "start": "2026-12-21",
+        "token": "Atolls", "start": "2026-12-21",
         "end": "2026-12-26"}
 EXPECTED_ID = 44
 EXPECTED_SEASON = 7
@@ -84,7 +83,7 @@ def _date_part(value):
 
 
 async def _find_atolls():
-    """Find the misnamed tournament tolerantly (see module docstring).
+    """Find the Atolls tournament tolerantly (see module docstring).
 
     Tier 1: normalized name token + date parts. Tier 2 (only when
     tier 1 is empty): normalized name token alone. Either tier
