@@ -477,6 +477,127 @@ class TestPendingCounts(InviteCase):
                       invites.render_invite_leaderboard([]))
 
 
+class TestListPending(InviteCase):
+    """ /list-pending (Cayden, 2026-12-29): the individual members
+    behind the leaderboard's pending counts — attributed with a known
+    inviter, no gate profile yet. Newest first, chunked when long."""
+
+    def _admin_ix(self, guild, bot):
+        admin = FakeMember(1, guild, "Cayden", manage_guild=True)
+        return FakeInteraction(admin, guild, bot)
+
+    async def _join(self, member_id, inviter_id=111, inviter_name="Alice",
+                    joined_at=None):
+        await db.record_invite_join(
+            self.db_path, GGA, member_id, inviter_id=inviter_id,
+            inviter_name=inviter_name, invite_code="x")
+        if joined_at is not None:
+            await db._execute(
+                self.db_path,
+                "UPDATE invite_attributions SET joined_at = ?"
+                " WHERE guild_id = ? AND member_id = ?",
+                (joined_at, str(GGA), str(member_id)))
+
+    async def test_lists_only_pending_with_inviter_and_date(self):
+        guild = FakeGuild()
+        cog, bot = self.cog(guild)
+        await self._join(301, joined_at="2026-12-20T15:04:05+00:00")
+        await self._join(302)          # verifies below -> not pending
+        await self.verify(302)
+        await self._join(303, inviter_id=None)   # unknown join
+        await self._join(304)          # credit removed by an admin
+        await db.remove_invite_credit(self.db_path, GGA, 304)
+
+        rows = await db.list_pending_invites(self.db_path, GGA)
+        self.assertEqual([(r["member_id"], r["inviter_id"],
+                           r["inviter_name"]) for r in rows],
+                         [("301", "111", "Alice")])
+        # The helper's total matches the leaderboard's pending count.
+        board = await db.invite_leaderboard(self.db_path, GGA)
+        self.assertEqual(sum(r["pending_count"] for r in board), 1)
+
+        ix = self._admin_ix(guild, bot)
+        await invites.Invites.list_pending.callback(cog, ix)
+        self.assertTrue(ix.response.deferred)
+        self.assertEqual(len(ix.followup.sent), 1)
+        text, ephemeral = ix.followup.sent[0]
+        self.assertTrue(ephemeral)
+        self.assertIn("**Pending invites (1):**", text)
+        self.assertIn("<@301>", text)
+        self.assertIn("invited by <@111>", text)
+        self.assertIn("Dec 20, 2026", text)
+        self.assertNotIn("<@302>", text)
+        self.assertNotIn("<@303>", text)
+        self.assertNotIn("<@304>", text)
+
+    async def test_newest_first(self):
+        guild = FakeGuild()
+        cog, bot = self.cog(guild)
+        await self._join(301, joined_at="2026-12-01T10:00:00+00:00")
+        await self._join(302, joined_at="2026-12-20T10:00:00+00:00")
+        await self._join(303, joined_at="2026-12-10T10:00:00+00:00")
+        rows = await db.list_pending_invites(self.db_path, GGA)
+        self.assertEqual([r["member_id"] for r in rows],
+                         ["302", "303", "301"])
+        ix = self._admin_ix(guild, bot)
+        await invites.Invites.list_pending.callback(cog, ix)
+        text = ix.followup.sent[0][0]
+        self.assertLess(text.index("<@302>"), text.index("<@303>"))
+        self.assertLess(text.index("<@303>"), text.index("<@301>"))
+
+    async def test_empty_state(self):
+        guild = FakeGuild()
+        cog, bot = self.cog(guild)
+        ix = self._admin_ix(guild, bot)
+        await invites.Invites.list_pending.callback(cog, ix)
+        self.assertIn("No pending invites", ix.response.sent[0][0])
+        self.assertTrue(ix.response.sent[0][1])  # ephemeral
+        self.assertFalse(ix.response.deferred)
+        self.assertEqual(ix.followup.sent, [])
+        # Everyone invited has verified -> still the empty state.
+        await self._join(301)
+        await self.verify(301)
+        ix = self._admin_ix(guild, bot)
+        await invites.Invites.list_pending.callback(cog, ix)
+        self.assertIn("No pending invites", ix.response.sent[0][0])
+
+    async def test_non_admin_refused(self):
+        guild = FakeGuild()
+        cog, bot = self.cog(guild)
+        await self._join(301)
+        ix = FakeInteraction(FakeMember(9, guild, "Rando"), guild, bot)
+        await invites.Invites.list_pending.callback(cog, ix)
+        self.assertIn("⛔", ix.response.sent[0][0])
+        self.assertFalse(ix.response.deferred)
+        self.assertEqual(ix.followup.sent, [])
+
+    async def test_long_list_is_chunked(self):
+        guild = FakeGuild()
+        cog, bot = self.cog(guild)
+        base = 1000000000000000000
+        for i in range(40):
+            await self._join(base + i, inviter_id=base + 900,
+                             inviter_name="Alice")
+        ix = self._admin_ix(guild, bot)
+        await invites.Invites.list_pending.callback(cog, ix)
+        self.assertTrue(ix.response.deferred)
+        self.assertGreaterEqual(len(ix.followup.sent), 2)
+        seen = []
+        for text, ephemeral in ix.followup.sent:
+            self.assertTrue(ephemeral)
+            self.assertLessEqual(len(text), 2000)
+            for line in text.split("\n"):
+                # No line is ever split across chunks.
+                self.assertTrue(
+                    line.startswith("**Pending invites")
+                    or line.startswith("• <@"), line)
+                if line.startswith("• "):
+                    seen.append(line)
+        self.assertEqual(len(seen), 40)
+        for i in range(40):
+            self.assertIn(f"<@{base + i}>", "\n".join(seen))
+
+
 class TestBoardAndCommands(InviteCase):
     async def _board(self, guild, bot):
         channel = FakeChannel(10)
@@ -644,7 +765,7 @@ class TestCommandSurface(unittest.IsolatedAsyncioTestCase):
                 guild=discord.Object(id=GGA))}
             self.assertEqual(set(gga), {"post-invite-leaderboard",
                                         "invite-credit", "invite-uncredit",
-                                        "invite-status"})
+                                        "invite-status", "list-pending"})
             self.assertEqual(bot.tree.get_commands(), [])  # never global
             bot.tree.copy_global_to(
                 guild=discord.Object(id=int(gc.ALPENGLOW_GUILD_ID)))

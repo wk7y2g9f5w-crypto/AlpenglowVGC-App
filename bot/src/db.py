@@ -2972,6 +2972,32 @@ async def invite_leaderboard(db_path, guild_id) -> list[dict]:
         (str(guild_id),))
 
 
+async def list_pending_invites(db_path, guild_id) -> list[dict]:
+    """The individual members behind the leaderboard's pending count.
+
+    Pending means exactly what invite_leaderboard counts as pending:
+    an attribution with a known inviter whose member has NO
+    gate_profiles row in the same guild — they were invited but have
+    not verified through the gate yet. Inviterless attributions
+    (unknown joins, admin removals) never appear. Newest join first;
+    member_id breaks same-timestamp ties deterministically.
+    """
+    return await _fetchall(
+        db_path,
+        "SELECT a.member_id AS member_id,"
+        " a.inviter_id AS inviter_id,"
+        " a.inviter_name AS inviter_name,"
+        " a.joined_at AS joined_at"
+        " FROM invite_attributions a"
+        " LEFT JOIN gate_profiles invited"
+        "   ON invited.guild_id = a.guild_id"
+        "  AND invited.discord_id = a.member_id"
+        " WHERE a.guild_id = ? AND a.inviter_id IS NOT NULL"
+        "  AND invited.discord_id IS NULL"
+        " ORDER BY a.joined_at DESC, a.member_id ASC",
+        (str(guild_id),))
+
+
 async def get_invite_board(db_path, guild_id) -> dict | None:
     return await _fetchone(
         db_path, "SELECT * FROM invite_board WHERE guild_id = ?",

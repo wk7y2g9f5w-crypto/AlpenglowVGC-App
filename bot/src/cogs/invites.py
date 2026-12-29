@@ -43,7 +43,7 @@ from discord.ext import commands, tasks
 
 from src import db
 from src import gate_config as gc
-from src.cogs.gate import _is_gate_admin
+from src.cogs.gate import _chunk_lines, _is_gate_admin
 
 log = logging.getLogger(__name__)
 
@@ -175,6 +175,32 @@ def render_invite_leaderboard(rows) -> str:
                  + (f" · top {BOARD_TOP} shown" if len(rows) > BOARD_TOP
                     else ""))
     return "\n".join(lines)
+
+
+def _short_date(raw) -> str:
+    """'2026-12-29T21:41:01+00:00' -> 'Dec 29, 2026'. An unparseable
+    stored value falls back to its first 10 chars rather than dying."""
+    try:
+        when = datetime.fromisoformat(str(raw))
+    except (ValueError, TypeError):
+        return str(raw)[:10]
+    return when.strftime("%b %d, %Y")
+
+
+def render_pending_invites(rows) -> list[str]:
+    """Lines for /list-pending (Cayden, 2026-12-29): one line per
+    pending member — the member, who invited them, and when they
+    joined. Newest first is list_pending_invites' ordering, kept.
+    Mentions are wanted here, unlike the public board: the list is
+    ephemeral and admin-only, and a mention is how an admin finds
+    the member."""
+    lines = [f"**Pending invites ({len(rows)}):**"]
+    for row in rows:
+        lines.append(
+            f"• <@{row['member_id']}> — invited by "
+            f"<@{row['inviter_id']}> · joined "
+            f"{_short_date(row['joined_at'])}")
+    return lines
 
 
 async def refresh_invite_board(bot, guild) -> str:
@@ -545,6 +571,28 @@ class Invites(commands.Cog):
             lines.append(await self._heard_from_note(guild, member.id))
         await interaction.response.send_message(
             "\n".join(lines), ephemeral=True)
+
+    @app_commands.command(
+        name="list-pending",
+        description="List invited members not yet gate-verified (admins only)",
+    )
+    @app_commands.guilds(discord.Object(id=GGA_GUILD_ID))
+    async def list_pending(self, interaction: discord.Interaction):
+        if not await self._admin(interaction):
+            return
+        rows = await db.list_pending_invites(
+            self.bot.db_path, interaction.guild.id)
+        if not rows:
+            await interaction.response.send_message(
+                "No pending invites — everyone with a tracked inviter "
+                "has verified through the gate. 🎉", ephemeral=True)
+            return
+        # A long pending list outgrows Discord's 2000-char message
+        # limit the same way /gate_status did (fixed 2026-12-29) —
+        # defer, then send in line-boundary chunks via followups.
+        await interaction.response.defer(ephemeral=True)
+        for chunk in _chunk_lines(render_pending_invites(rows)):
+            await interaction.followup.send(chunk, ephemeral=True)
 
 
 async def setup(bot: commands.Bot):
