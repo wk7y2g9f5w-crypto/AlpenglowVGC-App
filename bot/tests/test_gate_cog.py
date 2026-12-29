@@ -1486,5 +1486,127 @@ class TestManualVerifyMessage(unittest.TestCase):
         self.assertIn("placement: GGAccessible", msg)
 
 
+class TestGateStatusCommand(unittest.IsolatedAsyncioTestCase):
+    """/gate_status: the ephemeral who-verified list. Regression cover
+    for 2026-12-29 — in GGA (21 profiles, every line carrying
+    heard_from/age/timezone) the single message ran 2416 chars, over
+    Discord's 2000-char limit, so the response was rejected and the
+    command showed "The application did not respond". The handler now
+    defers and sends the list in <=1900-char line-boundary chunks."""
+
+    # (discord_id, golf_username, handicap) — GGA-shaped: the gate
+    # there always collects heard_from, age and timezone.
+    PROFILES = [
+        (636300639814549513, "Alumec", -5.9),
+        (919616973271355422, "bushido0714", -3.2),
+        (100234857392847104, "Gtimes2", 4.1),
+        (100394857291038475, "Azmonsoon", 8.7),
+        (100485739201938475, "Haske23", -6.4),
+        (100573920184756392, "G00dkn1ght", -7.1),
+        (100665748392010293, "BARON_VonChippy", 2.3),
+        (100756483920184736, "GazPotts65", 5.0),
+        (100847392018475638, "BDOG420.2022", 11.2),
+        (100938475610293847, "BigDawgMike", 14.6),
+        (101029384756102938, "Stoogetime", 9.8),
+        (101120293847561029, "Super.Dew", 18.3),
+        (101211029384756102, "theTank1027", 6.5),
+        (101302938475610293, "Rappinrabai89", 3.9),
+        (101393847561029384, "Ephraim Israel", 12.4),
+        (101484756102938475, "Deetz", -1.8),
+        (101575610293847561, "TruRob", -4.6),
+        (101666102938475610, "Risky Dmart", 0.7),
+        (101757293847561029, "Jackdog", 7.9),
+        (101848475610293847, "MayorNX", 16.1),
+        (101939561029384756, "WaterBoy17", 21.5),
+    ]
+    HEARD = ["A friend", "Discord server invite", "YouTube", "A friend",
+             "Golf+ clubhouse", "Reddit", "A friend", "Discord"]
+    TZ = ["America/Denver", "America/Chicago", "America/New_York",
+          "America/Los_Angeles", "America/Phoenix"]
+
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "test.db")
+        await db.init_db(self.db_path)
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+
+    async def _save_profiles(self, rows):
+        for i, (did, name, hcap) in enumerate(rows):
+            tours = (["protour", "ggaccessible"] if hcap <= 5
+                     else ["ggaccessible"])
+            await db.save_gate_profile(
+                self.db_path, gc.GGA_GUILD_ID, str(did), name, 1000 + i,
+                hcap, tours, heard_from=self.HEARD[i % len(self.HEARD)],
+                age=24 + (i % 30), timezone=self.TZ[i % len(self.TZ)])
+
+    def _admin_interaction(self):
+        admin = FakeMember(999, manage_guild=True)
+        guild = FakeGuild(id=int(gc.GGA_GUILD_ID))
+        return FakeInteraction(admin, guild, self.db_path)
+
+    async def _run(self, ix):
+        cog = gate.Gate(ix.client)
+        await gate.Gate.gate_status.callback(cog, ix)
+
+    async def test_long_list_is_chunked_under_the_limit(self):
+        await self._save_profiles(self.PROFILES)
+        ix = self._admin_interaction()
+        await self._run(ix)
+        # Deferred first; nothing sent as the initial response.
+        self.assertTrue(ix.response.deferred)
+        self.assertEqual(ix.response.sent, [])
+        chunks = ix.followup.sent
+        self.assertGreaterEqual(len(chunks), 2)
+        for content, ephemeral in chunks:
+            self.assertTrue(ephemeral)
+            self.assertLessEqual(len(content), 2000)
+        self.assertTrue(chunks[0][0].startswith("**Verified members (21):**"))
+        # Every profile appears exactly once across the chunks, and no
+        # profile line was split (each chunk is whole lines).
+        joined = "\n".join(content for content, _ in chunks)
+        for _, name, _ in self.PROFILES:
+            self.assertEqual(joined.count(f"**{name}**"), 1, name)
+        bullet_lines = [ln for content, _ in chunks
+                        for ln in content.splitlines()
+                        if ln.startswith("• ")]
+        self.assertEqual(len(bullet_lines), len(self.PROFILES))
+
+    async def test_short_list_is_a_single_message(self):
+        await self._save_profiles(self.PROFILES[:2])
+        ix = self._admin_interaction()
+        await self._run(ix)
+        self.assertTrue(ix.response.deferred)
+        self.assertEqual(ix.response.sent, [])
+        self.assertEqual(len(ix.followup.sent), 1)
+        content, ephemeral = ix.followup.sent[0]
+        self.assertTrue(ephemeral)
+        self.assertTrue(content.startswith("**Verified members (2):**"))
+        self.assertIn("**Alumec**", content)
+        self.assertIn("**bushido0714**", content)
+
+    async def test_nobody_verified_responds_normally(self):
+        ix = self._admin_interaction()
+        await self._run(ix)
+        self.assertFalse(ix.response.deferred)
+        self.assertEqual(ix.followup.sent, [])
+        self.assertEqual(len(ix.response.sent), 1)
+        content, ephemeral = ix.response.sent[0]
+        self.assertTrue(ephemeral)
+        self.assertIn("Nobody has verified through the gate yet.", content)
+
+    async def test_non_admin_gets_the_refusal_not_a_defer(self):
+        await self._save_profiles(self.PROFILES[:2])
+        member = FakeMember(555)  # no Manage Server, no admin role
+        ix = FakeInteraction(member, FakeGuild(id=int(gc.GGA_GUILD_ID)),
+                             self.db_path)
+        await self._run(ix)
+        self.assertFalse(ix.response.deferred)
+        self.assertEqual(ix.followup.sent, [])
+        self.assertEqual(len(ix.response.sent), 1)
+        self.assertIn("You need the", ix.response.sent[0][0])
+
+
 if __name__ == "__main__":
     unittest.main()

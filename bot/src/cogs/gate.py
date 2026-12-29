@@ -775,6 +775,26 @@ class GateButton(discord.ui.Button):
                 pass
 
 
+def _chunk_lines(lines, limit=1900):
+    """Join lines into messages of at most `limit` chars, breaking only
+    on line boundaries (a profile line is never split). A single line
+    longer than the limit goes out on its own — it can't be helped
+    without mangling it, and profile lines never get near that."""
+    chunks = []
+    current = []
+    size = 0
+    for line in lines:
+        extra = len(line) + (1 if current else 0)
+        if current and size + extra > limit:
+            chunks.append("\n".join(current))
+            current, size, extra = [], 0, len(line)
+        current.append(line)
+        size += extra
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
+
+
 class GateButtonView(discord.ui.View):
     """Persistent button view, re-attached on every startup (cog_load)."""
 
@@ -871,7 +891,14 @@ class Gate(commands.Cog):
                 f"(Pro {golfplus.display_handicap(p['pro_handicap'])}) — {tours}"
                 f"{tail}"
             )
-        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+        # The full list outgrows Discord's 2000-char message limit once
+        # a guild has ~18 profiles (GGA hit this 2026-12-29: 21 profiles
+        # = 2416 chars, the response POST was rejected and the command
+        # showed "The application did not respond"). Defer, then send
+        # the list in line-boundary chunks via followups.
+        await interaction.response.defer(ephemeral=True)
+        for chunk in _chunk_lines(lines):
+            await interaction.followup.send(chunk, ephemeral=True)
 
     @app_commands.command(
         name="verify-member",
