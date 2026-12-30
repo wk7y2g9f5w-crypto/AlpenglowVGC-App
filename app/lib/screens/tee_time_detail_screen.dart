@@ -1053,13 +1053,13 @@ class _TeeTimeDetailScreenState extends State<TeeTimeDetailScreen> {
                       icon: const Icon(Icons.play_arrow),
                       label: const Text('Start Round (admin)'),
                     ),
-                  if (canEnterScores && tt.isStarted)
+                  if (canEnterScores && (tt.isStarted || data.isCrew))
                     ElevatedButton.icon(
                       onPressed: () => _enterScores(tt),
                       icon: const Icon(Icons.scoreboard),
                       label: const Text('Enter scores'),
                     ),
-                  if (!inIt && data.isAdmin && tt.isStarted)
+                  if (!inIt && data.isAdmin)
                     OutlinedButton.icon(
                       onPressed: () => _adminEditScores(tt),
                       icon: const Icon(Icons.edit),

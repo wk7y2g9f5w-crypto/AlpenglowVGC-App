@@ -708,7 +708,10 @@ async def _save_scorecard(bot: commands.Bot, interaction: discord.Interaction,
         )
         return
     # Defense in depth: the tee-time gate is also enforced on /submit_score.
-    if not sl.tee_time_passed(tt.get("starts_at") or ""):
+    # Crew bypass (Cayden 2026-12-30): crew can enter scores at any time.
+    if not sl.tee_time_passed(tt.get("starts_at") or "") and not await is_crew(
+        interaction
+    ):
         await interaction.followup.send(await _locked_message(tt), ephemeral=True)
         return
     rnd = await db.get_round(db_path, t["id"], round_number)
@@ -718,8 +721,11 @@ async def _save_scorecard(bot: commands.Bot, interaction: discord.Interaction,
             ephemeral=True,
         )
         return
-    # Rounds can't be played before their window opens.
-    if not sl.round_has_started(rnd.get("start_date")):
+    # Rounds can't be played before their window opens — crew bypass
+    # (Cayden 2026-12-30): crew can enter scores at any time.
+    if not sl.round_has_started(rnd.get("start_date")) and not await is_crew(
+        interaction
+    ):
         await interaction.followup.send(
             f"❌ Round {round_number} hasn't started yet — it opens "
             f"{sl.format_date(rnd.get('start_date'))}.",
@@ -1040,8 +1046,11 @@ class Scoring(commands.Cog):
                     ephemeral=True,
                 )
                 return
-        # Score entry unlocks only after the tee time has passed.
-        if not sl.tee_time_passed(tt.get("starts_at") or ""):
+        # Score entry unlocks only after the tee time has passed — crew
+        # bypass (Cayden 2026-12-30): crew can open entry at any time.
+        if not sl.tee_time_passed(
+            tt.get("starts_at") or ""
+        ) and not await is_crew(interaction):
             await interaction.response.send_message(
                 await _locked_message(tt), ephemeral=True
             )

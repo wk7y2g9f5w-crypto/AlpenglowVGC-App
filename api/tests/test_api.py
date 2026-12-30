@@ -640,7 +640,11 @@ class ApiTestCase(unittest.TestCase):
 
     def test_scorecard_early_409(self):
         self.with_tz("123")
-        tt_id = self._create("123", date="2026-12-25", time="09:30").json()["id"]
+        # Far-future tee time: Gate 4 must block a non-crew submit. (The
+        # original 2026-12-25 date lapsed into the past, which is why this
+        # test used to fail on the Gate 4b code instead — date repaired
+        # 2026-12-30; the Gate 4 premise is unchanged.)
+        tt_id = self._create("123", date="2999-12-25", time="09:30").json()["id"]
         body = {"player_discord_id": "123", "scores": [4] * 18}
         r = self.client.put(f"/api/tee-times/{tt_id}/scorecard",
                             headers=self.h("123"), json=body)
@@ -1391,19 +1395,63 @@ class ApiTestCase(unittest.TestCase):
     def test_scorecard_round_not_started_409(self):
         self.with_tz("123")
         self.with_tz("456")
-        # Round 2 opens far in the future.
+        # Round 1's window is open; round 2 opens far in the future.
         rounds = [
             {"tee_position": "middle",
-             "start_date": "2026-09-20", "end_date": "2026-09-30"},
+             "start_date": "2026-09-20", "end_date": "2999-01-02"},
             {"tee_position": "middle",
-             "start_date": "2999-01-01", "end_date": "2999-01-02"},
+             "start_date": "2999-06-01", "end_date": "2999-06-02"},
         ]
         self._crew(True)
         r = self.client.post("/api/tournaments", headers=self.h("123"),
                              json=self._create_body(
                                  rounds=rounds,
                                  start_date="2026-09-20",
-                                 end_date="2999-01-02"))
+                                 end_date="2999-06-02"))
+        self.assertEqual(r.status_code, 201, r.text)
+        tid = r.json()["id"]
+        run(db.set_tournament_status(self.db_path, tid, "in_progress"))
+        tt_id = run(db.create_tee_time(
+            self.db_path, tid, "past flight",
+            "2026-01-02T15:30:00+00:00", 4, "123", None))
+        run(db.join_tee_time(self.db_path, tt_id, "123"))
+        run(db.start_tournament_tee_time(self.db_path, tt_id, "123"))
+        # Crew was only needed to create the tournament. The submitter is
+        # NON-crew here: since Cayden 2026-12-30 crew bypass Gate 3c, so a
+        # crew submitter would sail through (see the crew test below).
+        self._crew(False)
+        body = {"player_discord_id": "123", "scores": [4] * 18,
+                "round_number": 2}
+        r = self.client.put(f"/api/tee-times/{tt_id}/scorecard",
+                            headers=self.h("123"), json=body)
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.json()["code"], "round_not_started")
+        # Round 1 is open — submits fine.
+        body["round_number"] = 1
+        r = self.client.put(f"/api/tee-times/{tt_id}/scorecard",
+                            headers=self.h("123"), json=body)
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_scorecard_crew_bypasses_early_entry_gates(self):
+        # Cayden 2026-12-30: crew can enter scores at any time — before
+        # the round's start date (Gate 3c), before the tee time (Gate 4),
+        # and without Start Round pressed (Gate 4b). Non-crew keep the
+        # 409s (covered by the neighbouring tests).
+        self.with_tz("123")
+        self.with_tz("456")
+        # (a) Gate 3c: round 2 opens far in the future.
+        rounds = [
+            {"tee_position": "middle",
+             "start_date": "2026-09-20", "end_date": "2999-01-02"},
+            {"tee_position": "middle",
+             "start_date": "2999-06-01", "end_date": "2999-06-02"},
+        ]
+        self._crew(True)
+        r = self.client.post("/api/tournaments", headers=self.h("123"),
+                             json=self._create_body(
+                                 rounds=rounds,
+                                 start_date="2026-09-20",
+                                 end_date="2999-06-02"))
         self.assertEqual(r.status_code, 201, r.text)
         tid = r.json()["id"]
         run(db.set_tournament_status(self.db_path, tid, "in_progress"))
@@ -1416,12 +1464,38 @@ class ApiTestCase(unittest.TestCase):
                 "round_number": 2}
         r = self.client.put(f"/api/tee-times/{tt_id}/scorecard",
                             headers=self.h("123"), json=body)
+        self.assertEqual(r.status_code, 200, r.text)
+        # (b) Gate 4: tee time scheduled far in the future (but started,
+        # so only the tee-time clock is in the way).
+        tt_future = run(db.create_tee_time(
+            self.db_path, self.t_open, "future flight",
+            "2999-01-02T15:30:00+00:00", 4, "123", None))
+        run(db.join_tee_time(self.db_path, tt_future, "123"))
+        run(db.start_tournament_tee_time(self.db_path, tt_future, "123"))
+        body = {"player_discord_id": "123", "scores": [4] * 18}
+        self._crew(False)
+        r = self.client.put(f"/api/tee-times/{tt_future}/scorecard",
+                            headers=self.h("123"), json=body)
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.json()["code"], "tee_time_not_passed")
+        self._crew(True)
+        r = self.client.put(f"/api/tee-times/{tt_future}/scorecard",
+                            headers=self.h("123"), json=body)
+        self.assertEqual(r.status_code, 200, r.text)
+        # (c) Gate 4b: past tee time, Start Round never pressed.
+        tt_unstarted = run(db.create_tee_time(
+            self.db_path, self.t_open, "unstarted flight",
+            "2026-01-02T15:30:00+00:00", 4, "456", None))
+        run(db.join_tee_time(self.db_path, tt_unstarted, "456"))
+        body = {"player_discord_id": "456", "scores": [4] * 18}
+        self._crew(False)
+        r = self.client.put(f"/api/tee-times/{tt_unstarted}/scorecard",
+                            headers=self.h("456"), json=body)
         self.assertEqual(r.status_code, 409, r.text)
         self.assertEqual(r.json()["code"], "round_not_started")
-        # Round 1 is open — submits fine.
-        body["round_number"] = 1
-        r = self.client.put(f"/api/tee-times/{tt_id}/scorecard",
-                            headers=self.h("123"), json=body)
+        self._crew(True)
+        r = self.client.put(f"/api/tee-times/{tt_unstarted}/scorecard",
+                            headers=self.h("456"), json=body)
         self.assertEqual(r.status_code, 200, r.text)
 
     def test_scorecard_round_ended_cutoff(self):

@@ -5492,22 +5492,32 @@ async def put_scorecard(
                 "message": "Every hole needs a score before the card can be submitted.",
             },
         )
+    # Crew status is fetched lazily, once, and shared by every gate below
+    # with a crew bypass (3c/3d/3f/4/4b/5). None = not fetched yet.
+    is_crew: bool | None = None
     # Gate 3c: the round's window must have opened — nobody plays a round
-    # that hasn't started yet.
+    # that hasn't started yet. Crew bypass (Cayden 2026-12-30): crew can
+    # enter scores at any time, including before the window opens.
     if not sl.round_has_started(rnd.get("start_date")):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "code": "round_not_started",
-                "message": (
-                    f"Round {body.round_number} hasn't started yet — it opens "
-                    f"{sl.format_date(rnd.get('start_date'))}."
-                ),
-            },
-        )
+        is_crew = await fetch_crew_status(user["discord_id"])
+        if is_crew is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not verify crew status with Discord — try again shortly.",
+            )
+        if not is_crew:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "round_not_started",
+                    "message": (
+                        f"Round {body.round_number} hasn't started yet — it opens "
+                        f"{sl.format_date(rnd.get('start_date'))}."
+                    ),
+                },
+            )
     # Gate 3d: hard cutoff at the round's end date — crew can still submit
     # after the window closes (e.g. entering a missed card).
-    is_crew: bool | None = None
     if sl.round_has_ended(rnd.get("end_date")):
         is_crew = await fetch_crew_status(user["discord_id"])
         if is_crew is None:
@@ -5599,25 +5609,45 @@ async def put_scorecard(
                         ),
                     },
                 )
-    # Gate 4: the tee time must have started (bot's tee-time gate).
+    # Gate 4: the tee time must have started (bot's tee-time gate). Crew
+    # bypass (Cayden 2026-12-30): crew can enter scores ahead of the
+    # scheduled tee time.
     if not sl.tee_time_passed(tt.get("starts_at") or ""):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={"code": "tee_time_not_passed"},
-        )
+        if is_crew is None:
+            is_crew = await fetch_crew_status(user["discord_id"])
+            if is_crew is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Could not verify crew status with Discord — try again shortly.",
+                )
+        if not is_crew:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "tee_time_not_passed"},
+            )
     # Gate 4b: Start Round must have been pressed (any player in the
-    # tee time). Scorecard entry unlocks only after the round starts.
+    # tee time). Scorecard entry unlocks only after the round starts —
+    # crew bypass (Cayden 2026-12-30): crew can file a card without
+    # Start Round having been pressed.
     if not tt.get("started_at"):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "code": "round_not_started",
-                "message": (
-                    "Press Start Round to begin — score entry unlocks "
-                    "once the round is started."
-                ),
-            },
-        )
+        if is_crew is None:
+            is_crew = await fetch_crew_status(user["discord_id"])
+            if is_crew is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Could not verify crew status with Discord — try again shortly.",
+                )
+        if not is_crew:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "round_not_started",
+                    "message": (
+                        "Press Start Round to begin — score entry unlocks "
+                        "once the round is started."
+                    ),
+                },
+            )
     # Gate 5: a COMPLETED card can only be changed by crew (admins, mods,
     # tournament directors). Finalizing your own in-progress card, or a
     # first submission, stays open to tee-time members.

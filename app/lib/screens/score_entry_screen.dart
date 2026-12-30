@@ -314,13 +314,14 @@ class _ScoreEntryScreenState extends State<ScoreEntryScreen> {
     return 'Round $rn';
   }
 
-  /// A round can be picked when its window has opened. After the window
-  /// closes, only crew can still enter cards for it.
+  /// A round can be picked when its window has opened. Crew can enter
+  /// cards at any time (Cayden 2026-12-30) — before the window opens
+  /// and after it closes alike.
   bool _roundSelectable(int rn) {
     final rounds = widget.tournament.rounds;
     if (rounds.length >= rn) {
       final r = rounds[rn - 1];
-      if (!r.hasStarted) return false;
+      if (!r.hasStarted && !_isCrew) return false;
       if (r.hasEnded && !_isCrew) return false;
     }
     return true;
