@@ -7885,6 +7885,37 @@ async def save_partial_scorecard(db_path, tournament_id, player_id, team_id,
         await con.close()
 
 
+async def update_scorecard_holes(db_path, card_id, scores) -> dict | None:
+    """Admin correction of a card's hole scores, in place (Cayden
+    2026-12-30): replaces holes_json/total and merges hole times the
+    way upsert_scorecard does, but preserves everything else about the
+    card — status, submitter, verifier, witness state, submitted_at —
+    so a corrected card keeps its place in the submission order and
+    its verification standing. Every leaderboard number derives from
+    holes/total at read time, so the board follows the correction on
+    its next read. Returns the updated card row, or None when the
+    card is gone."""
+    card = await get_scorecard(db_path, card_id)
+    if card is None:
+        return None
+    try:
+        old_scores = json.loads(card["holes_json"])
+    except (ValueError, TypeError):
+        old_scores = []
+    old_times = (json.loads(card["hole_times_json"])
+                 if card.get("hole_times_json") else None)
+    now = utcnow_iso()
+    new_times = _merge_hole_times(old_scores, old_times, scores, now)
+    total = sum(s for s in scores if s is not None)
+    await _execute(
+        db_path,
+        "UPDATE scorecards SET holes_json = ?, total = ?,"
+        " hole_times_json = ? WHERE id = ?",
+        (json.dumps(scores), total, json.dumps(new_times), card_id),
+    )
+    return await get_scorecard(db_path, card_id)
+
+
 async def has_completed_round_card(db_path, tournament_id, player_discord_id,
                                    round_number) -> bool:
     """True when the player has a submitted card for the round.

@@ -707,6 +707,38 @@ class ApiClient {
     return (body as Map<String, dynamic>? ?? {});
   }
 
+  /// Admin correction of one app card behind a leaderboard score
+  /// (Cayden 2026-12-30): the same selectors as the read, the card's
+  /// index within the sheet (a Teams singles sheet shows several),
+  /// the new hole scores, and the scores the sheet showed when the
+  /// editor opened — the server refuses a stale edit rather than
+  /// landing it on a changed card. Returns the fresh sheet payload.
+  /// Admin-only server-side; a non-admin caller gets a 403.
+  Future<Map<String, dynamic>> updateLeaderboardCard(
+    String tournamentId,
+    int roundNumber, {
+    String? discordId,
+    int? placeholderId,
+    int? teamId,
+    required int cardIndex,
+    required List<int?> scores,
+    List<int?>? expectedScores,
+  }) async {
+    final body = await _put(
+      '/api/tournaments/$tournamentId/rounds/$roundNumber'
+      '/leaderboard-card',
+      {
+        'discord_id': ?discordId,
+        if (placeholderId != null) 'placeholder_id': placeholderId,
+        if (teamId != null) 'team_id': teamId,
+        'card_index': cardIndex,
+        'scores': scores,
+        if (expectedScores != null) 'expected_scores': expectedScores,
+      },
+    );
+    return (body as Map<String, dynamic>? ?? {});
+  }
+
   /// Tournament players list: every account with a Golf+ username, each
   /// flagged registered or not for the tournament (registered first).
   Future<List<TournamentPlayer>> getTournamentPlayers(

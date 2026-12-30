@@ -4,6 +4,7 @@
 // mode at a 360px phone with names that do not fit, plus the sheets
 // behind the taps.
 import 'package:alpenglow_vgc/models/models.dart';
+import 'package:alpenglow_vgc/screens/admin_scorecard_edit_screen.dart';
 import 'package:alpenglow_vgc/services/api_client.dart';
 import 'package:alpenglow_vgc/widgets/avatar_head.dart';
 import 'package:alpenglow_vgc/widgets/leaderboard_rounds.dart';
@@ -19,6 +20,14 @@ class _FakeApi extends ApiClient {
   String? fetchedDiscord;
   int? fetchedPlaceholder;
   int? fetchedTeam;
+  int fetchCount = 0;
+
+  // Set to have a save swap in a fresh sheet payload, like the
+  // server's post-edit response + refetch would show.
+  Map<String, dynamic>? afterEdit;
+  int? editedCardIndex;
+  List<int?>? editedScores;
+  List<int?>? editedExpected;
 
   @override
   Future<Map<String, PlayerCardAvatar>> getCardAvatars(
@@ -33,11 +42,30 @@ class _FakeApi extends ApiClient {
     int? placeholderId,
     int? teamId,
   }) async {
+    fetchCount++;
     fetchedTournament = tournamentId;
     fetchedRound = roundNumber;
     fetchedDiscord = discordId;
     fetchedPlaceholder = placeholderId;
     fetchedTeam = teamId;
+    return cardResponse;
+  }
+
+  @override
+  Future<Map<String, dynamic>> updateLeaderboardCard(
+    String tournamentId,
+    int roundNumber, {
+    String? discordId,
+    int? placeholderId,
+    int? teamId,
+    required int cardIndex,
+    required List<int?> scores,
+    List<int?>? expectedScores,
+  }) async {
+    editedCardIndex = cardIndex;
+    editedScores = scores;
+    editedExpected = expectedScores;
+    if (afterEdit != null) cardResponse = afterEdit!;
     return cardResponse;
   }
 }
@@ -697,6 +725,123 @@ void main() {
     );
     expect(find.text('AlphaAce · Round 1'), findsOneWidget);
     expect(find.textContaining('Enter'), findsNothing); // never score entry
+    expect(tester.takeException(), isNull);
+  });
+
+  // Cayden, 2026-12-30: admins can correct a card from the sheet.
+  Future<_FakeApi> pumpTappableSheet(
+    WidgetTester tester,
+    Map<String, dynamic> sheet,
+  ) async {
+    tester.view.physicalSize = const Size(360, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    PlayerAvatarCache.clear();
+    final api = _FakeApi()..cardResponse = sheet;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TournamentLeaderboardTable(
+              api: api,
+              data: LeaderboardData(
+                numRounds: 3,
+                entries: [
+                  _player(
+                    '10',
+                    'AlphaAce',
+                    [_cell(1, -2), _cell(2, null), _cell(3, null)],
+                    toPar: -2,
+                    total: 70,
+                  ),
+                ],
+                dnf: const [],
+              ),
+              onRoundTap: (entry, n) => showLeaderboardScorecard(
+                context,
+                api: api,
+                tournamentId: '39',
+                entry: entry,
+                roundNumber: n,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('round-cell-10-1')));
+    await tester.pumpAndSettle();
+    expect(find.text('AlphaAce · Round 1'), findsOneWidget);
+    return api;
+  }
+
+  testWidgets('non-admin sheet offers no editor', (tester) async {
+    await pumpTappableSheet(tester, _sheet(cards: [_appCard()]));
+    expect(find.text('Edit scores'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('admin on a live tournament edits directly and saves', (
+    tester,
+  ) async {
+    final api = await pumpTappableSheet(tester, {
+      ..._sheet(cards: [_appCard()]),
+      'can_edit': true,
+      'tournament_finished': false,
+    });
+    api.afterEdit = {
+      ..._sheet(
+        cards: [
+          _appCard(scores: [5, 4, 4, 5, 4, 4, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3]),
+        ],
+      ),
+      'can_edit': true,
+      'tournament_finished': false,
+    };
+    await tester.tap(find.widgetWithText(TextButton, 'Edit scores'));
+    await tester.pumpAndSettle();
+    // No confirmation on a live tournament — straight to the editor.
+    expect(find.text('This tournament is finished'), findsNothing);
+    expect(find.byType(AdminScorecardEditScreen), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+    await tester.pumpAndSettle();
+    expect(api.editedCardIndex, 0);
+    expect(api.editedExpected, _appCard()['scores']);
+    expect(find.byType(AdminScorecardEditScreen), findsNothing);
+    // The sheet refetched and shows the corrected card.
+    expect(api.fetchCount, 2);
+    expect(find.text('AlphaAce · Round 1'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('admin on a finished tournament confirms before editing', (
+    tester,
+  ) async {
+    await pumpTappableSheet(tester, {
+      ..._sheet(cards: [_appCard()]),
+      'can_edit': true,
+      'tournament_finished': true,
+    });
+    await tester.tap(find.widgetWithText(TextButton, 'Edit scores'));
+    await tester.pumpAndSettle();
+    expect(find.text('This tournament is finished'), findsOneWidget);
+    expect(
+      find.textContaining('Season points and purse stay as awarded'),
+      findsOneWidget,
+    );
+    expect(find.byType(AdminScorecardEditScreen), findsNothing);
+    // Cancel backs out — still on the sheet, no editor.
+    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.text('This tournament is finished'), findsNothing);
+    expect(find.byType(AdminScorecardEditScreen), findsNothing);
+    // Confirming opens the editor.
+    await tester.tap(find.widgetWithText(TextButton, 'Edit scores'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Edit scores'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AdminScorecardEditScreen), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

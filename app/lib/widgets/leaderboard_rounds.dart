@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../models/models.dart';
+import '../screens/admin_scorecard_edit_screen.dart';
 import '../services/api_client.dart';
 import 'common.dart';
 import 'player_name.dart';
@@ -12,8 +13,10 @@ import 'score_badge.dart';
 /// Every board shows R1/R2/R3… + TOT, official to-par, an unplayed
 /// round dashed. Tapping a round score lazily fetches that round's
 /// card (holes never ride the leaderboard poll) and opens it
-/// read-only — a tap here never routes into score entry, and the
-/// existing admin correction paths are untouched. GGAccessible's
+/// read-only — a tap here never routes into score entry. Since
+/// 2026-12-30 an admin's sheet additionally offers an editor on the
+/// app cards behind the scores (the server gates it; a finished
+/// tournament confirms first). GGAccessible's
 /// Dec 13 comparison survives as the small "Our net" under TOT,
 /// because two fixed score columns plus round columns do not fit a
 /// phone. Five rounds (the most a tournament can hold) scroll
@@ -480,7 +483,10 @@ class TournamentLeaderboardTable extends StatelessWidget {
   }
 }
 
-/// Fetch and open the read-only card behind a tapped round score.
+/// Fetch and open the card behind a tapped round score. Read-only
+/// for everyone; admins additionally get the card editor (Cayden,
+/// 2026-12-30) — the server drives that through the payload's
+/// can_edit flag, never a client-side guess.
 Future<void> showLeaderboardScorecard(
   BuildContext context, {
   required ApiClient api,
@@ -488,54 +494,179 @@ Future<void> showLeaderboardScorecard(
   required LeaderboardEntry entry,
   required int roundNumber,
 }) {
-  final future = api.getLeaderboardCard(
-    tournamentId,
-    roundNumber,
-    discordId: entry.teamId == null ? entry.discordId : null,
-    placeholderId: entry.teamId == null && entry.discordId == null
-        ? entry.placeholderId
-        : null,
-    teamId: entry.teamId,
-  );
   return showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
     showDragHandle: true,
-    builder: (context) => SafeArea(
+    builder: (context) => _LeaderboardCardSheet(
+      api: api,
+      tournamentId: tournamentId,
+      roundNumber: roundNumber,
+      discordId: entry.teamId == null ? entry.discordId : null,
+      placeholderId: entry.teamId == null && entry.discordId == null
+          ? entry.placeholderId
+          : null,
+      teamId: entry.teamId,
+    ),
+  );
+}
+
+/// The sheet's loader: fetches the card lazily on open, redraws it
+/// after an admin edit saves, and runs the edit flow — a finished
+/// tournament asks for confirmation before the editor opens.
+class _LeaderboardCardSheet extends StatefulWidget {
+  final ApiClient api;
+  final String tournamentId;
+  final int roundNumber;
+  final String? discordId;
+  final int? placeholderId;
+  final int? teamId;
+
+  const _LeaderboardCardSheet({
+    required this.api,
+    required this.tournamentId,
+    required this.roundNumber,
+    this.discordId,
+    this.placeholderId,
+    this.teamId,
+  });
+
+  @override
+  State<_LeaderboardCardSheet> createState() =>
+      _LeaderboardCardSheetState();
+}
+
+class _LeaderboardCardSheetState extends State<_LeaderboardCardSheet> {
+  Map<String, dynamic>? _data;
+  Object? _error;
+  bool _loading = true;
+  int _seq = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final seq = ++_seq;
+    try {
+      final data = await widget.api.getLeaderboardCard(
+        widget.tournamentId,
+        widget.roundNumber,
+        discordId: widget.discordId,
+        placeholderId: widget.placeholderId,
+        teamId: widget.teamId,
+      );
+      if (!mounted || seq != _seq) return;
+      setState(() {
+        _data = data;
+        _error = null;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted || seq != _seq) return;
+      setState(() {
+        _error = e;
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _editCard(int index, Map<String, dynamic> cardMap) async {
+    final data = _data;
+    if (data == null) return;
+    if (data['tournament_finished'] == true) {
+      final go = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('This tournament is finished'),
+          content: const Text(
+            'Editing changes its recorded results. Season points '
+            'and purse stay as awarded.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Edit scores'),
+            ),
+          ],
+        ),
+      );
+      if (go != true || !mounted) return;
+    }
+    final name = golferDisplayName(
+      (cardMap['display_name'] ?? '?').toString(),
+      cardMap['golfplus_handle']?.toString(),
+    );
+    final saved = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => AdminScorecardEditScreen(
+          api: widget.api,
+          tournamentId: widget.tournamentId,
+          roundNumber: widget.roundNumber,
+          discordId: widget.discordId,
+          placeholderId: widget.placeholderId,
+          teamId: widget.teamId,
+          cardIndex: index,
+          pars: ((data['pars'] as List?) ?? [])
+              .map((p) => _asInt(p))
+              .toList(),
+          initialScores: ((cardMap['scores'] as List?) ?? [])
+              .map((s) => _asInt(s))
+              .toList(),
+          cardStatus: cardMap['status']?.toString(),
+          title: '$name · Round ${widget.roundNumber}',
+        ),
+      ),
+    );
+    if (saved == true && mounted) {
+      setState(() => _loading = true);
+      await _load();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
       child: ConstrainedBox(
         constraints: BoxConstraints(
           maxHeight: MediaQuery.sizeOf(context).height * 0.88,
         ),
-        child: FutureBuilder<Map<String, dynamic>>(
-          future: future,
-          builder: (context, snap) {
-            if (snap.connectionState != ConnectionState.done) {
-              return const Padding(
-                padding: EdgeInsets.all(40),
-                child: Center(child: CircularProgressIndicator()),
-              );
-            }
-            if (snap.hasError || snap.data == null || snap.data!.isEmpty) {
-              final gone =
-                  snap.error is ApiException &&
-                  (snap.error as ApiException).statusCode == 404;
-              return Padding(
-                padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
-                child: Text(
-                  gone
-                      ? 'That score is no longer posted.'
-                      : 'Could not load that card. Try again in a moment.',
-                ),
-              );
-            }
-            return SingleChildScrollView(
-              child: LeaderboardScorecardSheet(card: snap.data!),
-            );
-          },
-        ),
+        child: _body(),
       ),
-    ),
-  );
+    );
+  }
+
+  Widget _body() {
+    if (_loading) {
+      return const Padding(
+        padding: EdgeInsets.all(40),
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+    final data = _data;
+    if (_error != null || data == null || data.isEmpty) {
+      final gone =
+          _error is ApiException &&
+          (_error as ApiException).statusCode == 404;
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
+        child: Text(
+          gone
+              ? 'That score is no longer posted.'
+              : 'Could not load that card. Try again in a moment.',
+        ),
+      );
+    }
+    return SingleChildScrollView(
+      child: LeaderboardScorecardSheet(card: data, onEditCard: _editCard),
+    );
+  }
 }
 
 /// The read-only scorecard sheet itself: course and setup, the
@@ -546,7 +677,17 @@ Future<void> showLeaderboardScorecard(
 class LeaderboardScorecardSheet extends StatelessWidget {
   final Map<String, dynamic> card;
 
-  const LeaderboardScorecardSheet({super.key, required this.card});
+  /// Admin edit hook (Cayden, 2026-12-30): when set — and the
+  /// payload's can_edit flag says the viewer is an admin — each app
+  /// card offers Edit scores. Null keeps the sheet purely read-only.
+  final Future<void> Function(int index, Map<String, dynamic> card)?
+      onEditCard;
+
+  const LeaderboardScorecardSheet({
+    super.key,
+    required this.card,
+    this.onEditCard,
+  });
 
   static const _formatLabels = {
     'scramble': 'Scramble',
@@ -627,6 +768,7 @@ class LeaderboardScorecardSheet extends StatelessWidget {
               cards[i],
               pars,
               showName: cards.length > 1 || _nameOf(cards[i]) != subjectName,
+              index: i,
             ),
           ],
         ],
@@ -668,13 +810,30 @@ class LeaderboardScorecardSheet extends StatelessWidget {
     Map<String, dynamic> c,
     List<int?> pars, {
     required bool showName,
+    int index = 0,
   }) {
     final kind = c['kind']?.toString();
     final status = _statusLabel(c);
+    final editable =
+        kind == 'app' && card['can_edit'] == true && onEditCard != null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (editable)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: () => onEditCard!(index, c),
+              icon: const Icon(Icons.edit, size: 16),
+              label: const Text('Edit scores'),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                minimumSize: const Size(0, 32),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+            ),
+          ),
         if (showName || status.isNotEmpty || c['label'] != null)
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,

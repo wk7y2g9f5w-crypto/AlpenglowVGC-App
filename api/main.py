@@ -7617,7 +7617,8 @@ async def leaderboard(tournament_id: int, user: CurrentUser) -> dict:
 
 
 # --------------------------------------------------------------------------
-# Leaderboard scorecard (read-only, Cayden 2026-12-14)
+# Leaderboard scorecard (read-only, Cayden 2026-12-14; admin editing
+# of app cards added 2026-12-30 through the same resolver)
 #
 # Tapping a round score on a tournament leaderboard opens that round's
 # card. One composite endpoint, resolved through the very same ranking
@@ -7745,30 +7746,25 @@ async def _latest_solo_card(tournament_id: int, pid: str,
     return latest
 
 
-@app.get("/api/tournaments/{tournament_id}/rounds/{round_number}"
-         "/leaderboard-card")
-async def leaderboard_card(tournament_id: int, round_number: int,
-                           user: CurrentUser,
-                           discord_id: str | None = None,
-                           placeholder_id: int | None = None,
-                           team_id: int | None = None) -> dict:
-    """Read-only scorecard behind one leaderboard round score.
+async def _resolve_leaderboard_card(
+        t: dict, round_number: int,
+        discord_id: str | None, placeholder_id: int | None,
+        team_id: int | None,
+        is_admin: bool) -> tuple[dict, list[dict | None]]:
+    """Resolve one leaderboard tap to (sheet payload, raw cards).
 
-    Exactly one selector: ``discord_id`` / ``placeholder_id`` for a
-    stroke board, ``team_id`` for a team board. 404 whenever the
+    The payload is the public sheet the GET returns; ``raw cards`` is
+    a parallel list holding the scorecard row behind each public card
+    — None for Squabbit and missing cards, which have no holes. The
+    admin edit endpoint (Cayden 2026-12-30) corrects exactly the rows
+    resolved here, so what an admin sees on the sheet is what the
+    edit lands on, never a drifted second lookup. 404 whenever the
     leaderboard shows no counted score for that round — unplayed,
     hidden pending Teams card, app-only gross in GGAccessible, live
     handicap partial, match play — so this can never surface a card
     the board itself keeps back. DNF players keep the rounds they
     played.
     """
-    if sum(x is not None for x in (discord_id, placeholder_id, team_id)) != 1:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={"code": "one_selector_required",
-                    "message": "Pick exactly one player, placeholder, "
-                               "or team."})
-    t = await _tournament_or_404(tournament_id)
     await _ensure_handicap_locks(t)
     rounds = await db.list_rounds(DB_PATH, t["id"])
     rnd = next((r for r in rounds
@@ -7783,6 +7779,12 @@ async def leaderboard_card(tournament_id: int, round_number: int,
         "scoring_mode": await db.tournament_scoring_mode(DB_PATH, t["id"]),
         "course": rnd.get("course") or t["course"],
         "holes": t["holes"],
+        # Admin editing (Cayden 2026-12-30): the sheet offers an
+        # editor only when the viewer is an admin, and an old
+        # tournament (completed, or past its end date Pacific) makes
+        # the app confirm before the editor opens.
+        "can_edit": bool(is_admin),
+        "tournament_finished": sl.tournament_position(t) == "PAST",
         "pars": pars,
         "setup": {
             "tee_position": rnd["tee_position"],
@@ -7826,9 +7828,11 @@ async def leaderboard_card(tournament_id: int, round_number: int,
                 cards = [_public_app_card(
                     card, pars, name, handle, placeholder,
                     label="Player's app card")]
+                raws = [card]
             else:
                 cards = [_public_squabbit_card(cell, name, handle,
                                                placeholder)]
+                raws = [None]
         else:
             card = (await _latest_solo_card(t["id"], pid, round_number)
                     if pid else None)
@@ -7846,13 +7850,14 @@ async def leaderboard_card(tournament_id: int, round_number: int,
                 }
             cards = [_public_app_card(card, pars, name, handle, placeholder,
                                       handicap=handicap)]
-        return {**base,
-                "subject": {"kind": "placeholder" if placeholder
-                            else "player",
-                            "display_name": name,
-                            "golfplus_handle": handle,
-                            "is_placeholder": placeholder},
-                "official": _public_official(cell), "cards": cards}
+            raws = [card]
+        return ({**base,
+                 "subject": {"kind": "placeholder" if placeholder
+                             else "player",
+                             "display_name": name,
+                             "golfplus_handle": handle,
+                             "is_placeholder": placeholder},
+                 "official": _public_official(cell), "cards": cards}, raws)
     if fmt in ("best_ball", "alt_shot", "scramble", "mixed"):
         rows, _ = await lr._team_rows(DB_PATH, t, include_in_progress=True)
         if team_id is None and (discord_id is not None
@@ -7902,6 +7907,7 @@ async def leaderboard_card(tournament_id: int, round_number: int,
                         found_member, found_member["display_name"],
                         member_handle,
                         bool(found_member.get("is_placeholder")))]
+                    raws = [None]
                 else:
                     card = (await db.get_latest_player_card(
                         DB_PATH, t["id"], found_member.get("discord_id"),
@@ -7914,7 +7920,8 @@ async def leaderboard_card(tournament_id: int, round_number: int,
                         card, member_pars, found_member["display_name"],
                         member_handle,
                         bool(found_member.get("is_placeholder")))]
-                return {
+                    raws = [card]
+                return ({
                     **base,
                     "format": "strokeplay",
                     "subject": {
@@ -7928,7 +7935,7 @@ async def leaderboard_card(tournament_id: int, round_number: int,
                     },
                     "official": _public_official(found_member),
                     "cards": cards,
-                }
+                }, raws)
             team_id = found_row["team_id"]
         if team_id is None:
             raise _card_not_found()
@@ -7942,39 +7949,45 @@ async def leaderboard_card(tournament_id: int, round_number: int,
         team_name = row["name"]
 
         async def _member_card(pid, name, placeholder, member_cell):
-            """One roster slot's card, or a dashed missing one. A slot
-            the board counted nothing for (not posted, or a Teams
-            card still awaiting verification) is missing here too —
-            its holes and score stay hidden."""
+            """One roster slot's card, or a dashed missing one, as a
+            (public, raw) pair — raw is the scorecard row behind an
+            app card, None for Squabbit/missing. A slot the board
+            counted nothing for (not posted, or a Teams card still
+            awaiting verification) is missing here too — its holes
+            and score stay hidden."""
             player = await db.get_player(DB_PATH, pid) if pid else None
             handle = (player.get("golfplus_handle") if player
                       else name if placeholder else None)
             if member_cell is None or member_cell.get("total") is None:
-                return _public_card_shell("missing", name, handle,
-                                          placeholder)
+                return (_public_card_shell("missing", name, handle,
+                                           placeholder), None)
             if member_cell["status"] == "squabbit":
-                return _public_squabbit_card(member_cell, name, handle,
-                                             placeholder)
+                return (_public_squabbit_card(member_cell, name, handle,
+                                              placeholder), None)
             card = (await db.get_latest_player_card(
                         DB_PATH, t["id"], pid, round_number)
                     if pid else None)
             if card is None or card["status"] != member_cell["status"]:
-                return _public_card_shell("missing", name, handle,
-                                          placeholder)
-            return _public_app_card(card, pars, name, handle, placeholder)
+                return (_public_card_shell("missing", name, handle,
+                                           placeholder), None)
+            return (_public_app_card(card, pars, name, handle,
+                                     placeholder), card)
 
         if rfmt == "strokeplay":
             # GGA Teams singles: all three players together, a
             # missing one dashed, in the board's own roster order.
-            cards = [await _member_card(m.get("discord_id"),
+            pairs = [await _member_card(m.get("discord_id"),
                                         m["display_name"],
                                         bool(m.get("is_placeholder")), m)
                      for m in cell.get("member_scores", [])]
+            cards = [p for p, _ in pairs]
+            raws = [r for _, r in pairs]
         elif rfmt == "best_ball":
             # The counted member cards behind the per-hole best:
             # verified, or live with holes entered. Pending stays
             # hidden, exactly as _team_rows counts it.
             cards = []
+            raws = []
             for m in await db.get_team_members(DB_PATH, team_id):
                 card = await db.get_latest_player_card(
                     DB_PATH, t["id"], m["discord_id"], round_number)
@@ -7982,16 +7995,20 @@ async def leaderboard_card(tournament_id: int, round_number: int,
                     card["status"] == "verified"
                     or (card["status"] == "in_progress"
                         and lr._holes_played(card) > 0))
-                cards.append(await _member_card(
+                public, raw = await _member_card(
                     m["discord_id"], m["display_name"], False,
                     {"total": card["total"], "status": card["status"]}
-                    if counted else None))
+                    if counted else None)
+                cards.append(public)
+                raws.append(raw)
             for ph in await db.get_team_placeholders(DB_PATH, team_id):
                 cards.append(_public_card_shell(
                     "missing", ph["placeholder_name"],
                     ph["placeholder_name"], True))
+                raws.append(None)
         elif cell["status"] == "squabbit":
             cards = [_public_squabbit_card(cell, team_name)]
+            raws = [None]
         else:
             # Scramble / alt-shot: the one shared team card.
             card = await db.get_latest_team_card(
@@ -7999,13 +8016,144 @@ async def leaderboard_card(tournament_id: int, round_number: int,
             if card is None or card["status"] != cell["status"]:
                 raise _card_not_found()
             cards = [_public_app_card(card, pars, team_name)]
-        return {**base,
-                "subject": {"kind": "team", "display_name": team_name,
-                            "golfplus_handle": None,
-                            "is_placeholder": False},
-                "official": _public_official(cell), "cards": cards}
+            raws = [card]
+        return ({**base,
+                 "subject": {"kind": "team", "display_name": team_name,
+                             "golfplus_handle": None,
+                             "is_placeholder": False},
+                 "official": _public_official(cell), "cards": cards}, raws)
     # Match play has no round scores to tap.
     raise _card_not_found()
+
+
+def _check_card_selector(discord_id, placeholder_id, team_id) -> None:
+    if sum(x is not None
+           for x in (discord_id, placeholder_id, team_id)) != 1:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "one_selector_required",
+                    "message": "Pick exactly one player, placeholder, "
+                               "or team."})
+
+
+@app.get("/api/tournaments/{tournament_id}/rounds/{round_number}"
+         "/leaderboard-card")
+async def leaderboard_card(tournament_id: int, round_number: int,
+                           user: CurrentUser,
+                           discord_id: str | None = None,
+                           placeholder_id: int | None = None,
+                           team_id: int | None = None) -> dict:
+    """Read-only scorecard behind one leaderboard round score.
+
+    Exactly one selector: ``discord_id`` / ``placeholder_id`` for a
+    stroke board, ``team_id`` for a team board. The payload carries
+    ``can_edit`` (the viewer is an admin) and ``tournament_finished``
+    so the sheet can offer the admin editor — with a confirmation
+    first on an old tournament — without a second round trip.
+    """
+    _check_card_selector(discord_id, placeholder_id, team_id)
+    t = await _tournament_or_404(tournament_id)
+    is_admin = await fetch_admin_status(user["discord_id"]) is True
+    payload, _ = await _resolve_leaderboard_card(
+        t, round_number, discord_id, placeholder_id, team_id, is_admin)
+    return payload
+
+
+class LeaderboardCardEdit(BaseModel):
+    """Admin correction of one card on a leaderboard sheet: the same
+    selectors as the GET, the index of the card within the sheet (a
+    Teams singles sheet shows several), the new hole scores, and the
+    scores the sheet showed when the editor opened — a mismatch means
+    the card moved underneath the admin, and the edit is refused
+    rather than applied to the wrong card."""
+
+    discord_id: str | None = None
+    placeholder_id: int | None = None
+    team_id: int | None = None
+    card_index: int = Field(default=0, ge=0)
+    scores: list[int | None]
+    expected_scores: list[int | None] | None = None
+
+    @field_validator("scores", "expected_scores")
+    @classmethod
+    def _scores_in_range(cls, v):
+        if v is None:
+            return v
+        for s in v:
+            if s is None:
+                continue
+            if not isinstance(s, int) or isinstance(s, bool) \
+                    or not 1 <= s <= 15:
+                raise ValueError(
+                    f"Score {s} is out of range — holes are scored 1-15.")
+        return v
+
+
+@app.put("/api/tournaments/{tournament_id}/rounds/{round_number}"
+         "/leaderboard-card")
+async def edit_leaderboard_card(tournament_id: int, round_number: int,
+                                body: LeaderboardCardEdit,
+                                user: AdminUser) -> dict:
+    """Admin-only correction of one app card behind a leaderboard
+    score (Cayden 2026-12-30). The card is resolved through the very
+    same path as the read-only sheet, so the edit lands on the card
+    the board counts. Only holes/total change — the card keeps its
+    status and place, and every derived number (totals, to-par, net)
+    is recomputed from the holes at read time. On a completed
+    tournament that means the tournament leaderboard moves but
+    season points and purse payouts, locked in at completion, do
+    not. Squabbit scores have no holes and no edit path here — the
+    Squabbit admin tools own those."""
+    _check_card_selector(body.discord_id, body.placeholder_id,
+                         body.team_id)
+    t = await _tournament_or_404(tournament_id)
+    payload, raws = await _resolve_leaderboard_card(
+        t, round_number, body.discord_id, body.placeholder_id,
+        body.team_id, True)
+    cards = payload["cards"]
+    if body.card_index >= len(cards):
+        raise _card_not_found()
+    public = cards[body.card_index]
+    raw = raws[body.card_index]
+    if public["kind"] == "squabbit":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "squabbit_no_holes",
+                    "message": "Squabbit scores have no hole-by-hole "
+                               "card in the app — correct them from "
+                               "the Squabbit admin tools."})
+    if raw is None:
+        raise _card_not_found()
+    if len(body.scores) != t["holes"]:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Expected {t['holes']} hole scores but got "
+                   f"{len(body.scores)}.")
+    if raw["status"] in ("pending", "verified") \
+            and any(s is None for s in body.scores):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "scorecard_incomplete",
+                    "message": "A posted card stays complete — every "
+                               "hole needs a score."})
+    if body.expected_scores is not None:
+        try:
+            current = json.loads(raw["holes_json"])
+        except (ValueError, TypeError):
+            current = []
+        current = [s if isinstance(s, int) else None for s in current]
+        if list(body.expected_scores) != current:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "card_changed",
+                        "message": "That card changed since you "
+                                   "opened it — reopen it to see the "
+                                   "latest scores."})
+    await db.update_scorecard_holes(DB_PATH, raw["id"], body.scores)
+    payload, _ = await _resolve_leaderboard_card(
+        t, round_number, body.discord_id, body.placeholder_id,
+        body.team_id, True)
+    return payload
 
 
 # --------------------------------------------------------------------------
