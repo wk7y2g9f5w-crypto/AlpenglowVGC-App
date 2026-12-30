@@ -237,6 +237,26 @@ def _board_row(profile: dict, config=None) -> str:
     )
 
 
+def _append_board_rows(lines, profiles, cfg, more: str) -> None:
+    """Append board rows until _BOARD_LIMIT, then one overflow line.
+
+    `more` is a format string taking {n} for the profiles left off.
+    Space for that line is reserved while rows are added, so the
+    finished board never crosses the limit — the new-signups section
+    needs this too, not just the old-members list: a burst of signups
+    inside the new window would otherwise push the whole board past
+    Discord's 2000-char cap and every refresh would fail.
+    """
+    for i, p in enumerate(profiles):
+        row = _board_row(p, cfg)
+        remaining = len(profiles) - i - 1
+        tail = len(more.format(n=remaining)) + 1 if remaining else 0
+        if sum(len(x) + 1 for x in lines) + len(row) + tail > _BOARD_LIMIT:
+            lines.append(more.format(n=len(profiles) - i))
+            return
+        lines.append(row)
+
+
 def render_gate_status(profiles, now: datetime, config=None) -> str:
     """Board text for the live #gate-status message. Pure function.
 
@@ -254,16 +274,19 @@ def render_gate_status(profiles, now: datetime, config=None) -> str:
         lines.append("")
         lines.append(
             f"🆕 **New signups (last {cfg['gate_status_new_days']} days)**")
-        lines.extend(_board_row(p, cfg) for p in new)
+        _append_board_rows(lines, new, cfg, "…and {n} more new signups")
     if old:
-        lines.append("")
-        lines.append("**All members**")
-        for i, p in enumerate(old):
-            row = _board_row(p, cfg)
-            if sum(len(x) + 1 for x in lines) + len(row) > _BOARD_LIMIT:
-                lines.append(f"…and {len(old) - i} more verified members")
-                break
-            lines.append(row)
+        # Only open the section if its header plus an overflow line
+        # still fit; a board already full of new signups keeps the
+        # total in its title and /gate_status lists everyone.
+        header = ["", "**All members**"]
+        overflow = f"…and {len(old)} more verified members"
+        if (sum(len(x) + 1 for x in lines)
+                + sum(len(x) + 1 for x in header)
+                + len(overflow) <= _BOARD_LIMIT):
+            lines.extend(header)
+            _append_board_rows(
+                lines, old, cfg, "…and {n} more verified members")
     return "\n".join(lines)
 
 

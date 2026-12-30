@@ -829,6 +829,25 @@ class TestGateBoardRender(unittest.TestCase):
         self.assertLessEqual(len(text), 2000)
         self.assertIn("more verified members", text)
 
+    def test_new_signups_burst_stays_under_message_limit(self):
+        # A signup burst inside the 3-day new window must cap the
+        # new section too — uncapped, ~35 new rows alone cross
+        # Discord's 2000-char cap and every board refresh fails.
+        profiles = [_profile(f"Player{i:03d}", 0, self.now)
+                    for i in range(60)]
+        text = gate.render_gate_status(profiles, self.now)
+        self.assertLessEqual(len(text), 2000)
+        self.assertIn("more new signups", text)
+
+    def test_mixed_burst_and_old_stays_under_message_limit(self):
+        profiles = ([_profile(f"New{i:03d}", 0, self.now)
+                     for i in range(60)]
+                    + [_profile(f"Old{i:03d}", 10, self.now)
+                       for i in range(60)])
+        text = gate.render_gate_status(profiles, self.now)
+        self.assertLessEqual(len(text), 2000)
+        self.assertIn("verified members (120)", text)
+
 
 class FakeBoardRole:
     def __init__(self, name):
