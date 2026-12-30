@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
 
 import '../models/models.dart';
 import '../services/api_client.dart';
@@ -13,6 +14,19 @@ import '../widgets/trading_card.dart';
 import 'pack_open_screen.dart';
 import 'player_card_options_screen.dart';
 import 'round_history_screen.dart';
+import 'tee_time_detail_screen.dart';
+import 'tournament_detail_screen.dart';
+
+/// Chooser label for one of the viewer's own tee times in Profile's
+/// "My events": "Tee time — Round 2 · Fri Jan 2, 4:30 PM". A tee
+/// time with no start on file is just its round.
+String myEventTeeTimeLabel(MyTeeTime tt) {
+  final start = tt.startsAtLocal;
+  final when = start == null
+      ? ''
+      : ' · ${DateFormat('EEE MMM d, h:mm a').format(start)}';
+  return 'Tee time — Round ${tt.roundNumber}$when';
+}
 
 /// Profile: timezone picker, Golf+ handle, my stats, my registrations.
 class ProfileScreen extends StatefulWidget {
@@ -148,6 +162,73 @@ class _ProfileScreenState extends State<ProfileScreen> {
       _tzCtrl.text = d.me.timezone ?? '';
       _handleCtrl.text = d.me.golfplusHandle ?? '';
     });
+  }
+
+  /// "My events" tap-through (Cayden 2026-12-30): no tee time of
+  /// mine in the event → straight to the tournament. I do have one
+  /// (or several) → a chooser asks where to go: the tournament, or
+  /// that specific tee time.
+  Future<void> _openMyEvent(Tournament t, PlayerMe me) async {
+    if (t.myTeeTimes.isEmpty) {
+      _pushTournament(t);
+      return;
+    }
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.emoji_events_outlined),
+              title: const Text('Go to tournament'),
+              subtitle: Text(t.name),
+              onTap: () => Navigator.of(sheetContext).pop('tournament'),
+            ),
+            for (final tt in t.myTeeTimes)
+              ListTile(
+                leading: const Icon(Icons.golf_course),
+                title: Text(myEventTeeTimeLabel(tt)),
+                onTap: () => Navigator.of(sheetContext).pop(tt.id),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || choice == null) return;
+    if (choice == 'tournament') {
+      _pushTournament(t);
+    } else {
+      final tt = t.myTeeTimes.firstWhere((e) => e.id == choice);
+      _pushTeeTime(t, tt, me);
+    }
+  }
+
+  void _pushTournament(Tournament t) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => TournamentDetailScreen(
+          auth: widget.auth,
+          settings: widget.settings,
+          tournament: t,
+        ),
+      ),
+    );
+  }
+
+  void _pushTeeTime(Tournament t, MyTeeTime tt, PlayerMe me) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => TeeTimeDetailScreen(
+          auth: widget.auth,
+          settings: widget.settings,
+          tournament: t,
+          teeTimeId: tt.id,
+          myDiscordId: me.discordId,
+        ),
+      ),
+    );
   }
 
   /// Load the trading card. GET never auto-mints, so when there is no
@@ -614,13 +695,27 @@ class _ProfileScreenState extends State<ProfileScreen> {
               if (data.registrations.isEmpty)
                 const Text('No events yet.',
                     style: TextStyle(color: Colors.grey)),
-              ...data.registrations.map((t) => ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(t.name),
-                    subtitle: Text(
-                        '${t.course ?? ''} · ${formatDateRange(t.startDate, t.endDate)}'),
-                    trailing: TournamentPositionBadge(position: t.position),
-                  )),
+              ...data.registrations.map((t) {
+                // Same lock as the Home tournament list: a NOT OPEN
+                // event has no tap handler at all for non-admins —
+                // no navigation, no message (Cayden 2026-12-30).
+                final openable = t.canOpen(isAdmin: data.me.isAdmin);
+                return ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(t.name),
+                  subtitle: Text(
+                      '${t.course ?? ''} · ${formatDateRange(t.startDate, t.endDate)}'),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      TournamentPositionBadge(position: t.position),
+                      if (openable) const Icon(Icons.chevron_right),
+                    ],
+                  ),
+                  onTap:
+                      openable ? () => _openMyEvent(t, data.me) : null,
+                );
+              }),
               const SizedBox(height: 24),
               const Text('Round history',
                   style:

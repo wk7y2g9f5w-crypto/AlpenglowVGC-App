@@ -945,7 +945,8 @@ def _card_json(card: dict, pars_csv: str | None) -> dict:
 def _tournament_json(t: dict, registered: bool,
                      rounds: list[dict] | None = None,
                      my_completed_rounds: list[int] | None = None,
-                     seasons: list[dict] | None = None) -> dict:
+                     seasons: list[dict] | None = None,
+                     my_tee_times: list[dict] | None = None) -> dict:
     pars_csv = t.get("pars")
     pars = None
     if pars_csv:
@@ -985,6 +986,11 @@ def _tournament_json(t: dict, registered: bool,
         # own or team card). The app hides them in the tee-time round
         # picker — a finished round can't be booked again.
         "my_completed_rounds": my_completed_rounds or [],
+        # The requesting user's own live tee times in this event
+        # (id / round / start only), so Profile's "My events" can
+        # offer jumping straight to one (Cayden 2026-12-30). Never
+        # anyone else's tee times.
+        "my_tee_times": my_tee_times or [],
         "num_rounds": len(rounds) or 1,
         "rounds": [
             {
@@ -1778,9 +1784,16 @@ async def list_tournaments(user: CurrentUser,
             DB_PATH, t["id"], user["discord_id"])
         seasons = await db.get_seasons_for_tournament(
             DB_PATH, t["id"], status=None)
+        my_tee_times = [
+            {"id": tt["id"], "round_number": tt["round_number"],
+             "starts_at": tt["starts_at"]}
+            for tt in await db.list_player_tee_times(
+                DB_PATH, t["id"], user["discord_id"])
+        ]
         out.append(_tournament_json(t, registered, rounds,
                                     my_completed_rounds=completed,
-                                    seasons=seasons))
+                                    seasons=seasons,
+                                    my_tee_times=my_tee_times))
     return out
 
 

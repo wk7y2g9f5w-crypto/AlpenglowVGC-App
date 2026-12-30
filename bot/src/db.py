@@ -7040,6 +7040,27 @@ async def get_player_tee_time(db_path, tournament_id, discord_id) -> dict | None
     )
 
 
+async def list_player_tee_times(db_path, tournament_id, discord_id) -> list[dict]:
+    """Every live (non-archived) tee time the player is on in one
+    tournament, earliest first — id, round number and start only.
+
+    Powers the Profile "My events" tap-through (Cayden 2026-12-30):
+    the app offers jumping straight to one of your own tee times.
+    Only the requesting player's own tee times are ever returned;
+    archived ones are excluded because they open in the admin
+    Archive, not the tee-time detail screen.
+    """
+    return await _fetchall(
+        db_path,
+        "SELECT tt.id, tt.round_number, tt.starts_at FROM tee_times tt"
+        " JOIN tee_time_players tp ON tp.tee_time_id = tt.id"
+        " WHERE tt.tournament_id = ? AND tp.player_discord_id = ?"
+        " AND tt.archived_at IS NULL"
+        " ORDER BY tt.starts_at ASC, tt.id ASC",
+        (tournament_id, discord_id),
+    )
+
+
 async def get_reminder_due(db_path, now_iso: str, horizon_iso: str) -> list[dict]:
     """Tee times starting after now but within the horizon.
 

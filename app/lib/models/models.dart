@@ -255,6 +255,11 @@ class Tournament {
   /// picker hides them — a finished round can't be booked again.
   final List<int> myCompletedRounds;
 
+  /// The signed-in user's own live tee times in this tournament,
+  /// from the API. Profile's "My events" offers jumping straight to
+  /// one when it isn't empty (Cayden 2026-12-30).
+  final List<MyTeeTime> myTeeTimes;
+
   /// Season(s) this tournament counts toward (by design exactly one,
   /// or none). Empty = its standings go nowhere.
   final List<Season> seasons;
@@ -280,6 +285,7 @@ class Tournament {
     this.numRounds = 1,
     this.rounds = const [],
     this.myCompletedRounds = const [],
+    this.myTeeTimes = const [],
     this.seasons = const [],
   });
 
@@ -309,6 +315,9 @@ class Tournament {
             .toList(growable: false),
         myCompletedRounds: ((j['my_completed_rounds'] as List?) ?? [])
             .map((e) => (e as num).toInt())
+            .toList(growable: false),
+        myTeeTimes: ((j['my_tee_times'] as List?) ?? [])
+            .map((e) => MyTeeTime.fromJson(e as Map<String, dynamic>))
             .toList(growable: false),
         seasons: ((j['seasons'] as List?) ?? [])
             .whereType<Map<String, dynamic>>()
@@ -618,6 +627,43 @@ class TeeTimeWitness {
       );
 
   String get handleName => golferDisplayName(displayName, golfplusHandle);
+}
+
+/// One of the signed-in user's own tee times in a tournament, as
+/// carried on the tournament payload (`my_tee_times`): just enough
+/// for Profile's "My events" chooser to label it and open it.
+class MyTeeTime {
+  final String id;
+  final int roundNumber;
+
+  /// Stored start instant (UTC); null when the tee time has no
+  /// start on file yet.
+  final DateTime? startsAtUtc;
+
+  const MyTeeTime({
+    required this.id,
+    this.roundNumber = 1,
+    this.startsAtUtc,
+  });
+
+  factory MyTeeTime.fromJson(Map<String, dynamic> j) {
+    DateTime? starts;
+    final raw = j['starts_at'];
+    if (raw != null) {
+      try {
+        starts = DateTime.parse(raw.toString()).toUtc();
+      } catch (_) {
+        starts = null;
+      }
+    }
+    return MyTeeTime(
+      id: j['id'].toString(),
+      roundNumber: (j['round_number'] as num?)?.toInt() ?? 1,
+      startsAtUtc: starts,
+    );
+  }
+
+  DateTime? get startsAtLocal => startsAtUtc?.toLocal();
 }
 
 class TeeTime {
