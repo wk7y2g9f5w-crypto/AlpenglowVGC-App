@@ -1,9 +1,12 @@
-// Profile "My events" tap-through (Cayden, 2026-12-30): tapping an
-// event opens it. With no tee time of mine in the event it goes
+// Profile "My events" (Cayden, 2026-12-30): only LIVE events are
+// listed outright; OPEN / NOT OPEN events sit in a collapsed
+// "Upcoming events" dropdown and PAST / completed events in a
+// collapsed "Past events" dropdown, each header showing its count.
+// Tapping an event opens it: with no tee time of mine it goes
 // straight to the tournament; with one or more, a chooser sheet
-// offers the tournament and each of my tee times. A NOT OPEN event
-// stays locked for non-admins exactly like the Home list — the tap
-// does nothing at all.
+// offers the tournament and each of my tee times — inside the
+// dropdowns too. A NOT OPEN event stays locked for non-admins
+// exactly like the Home list — the tap does nothing at all.
 //
 // Note: TradingCardWidget runs a 16ms auto-spin timer, so tests
 // pump with explicit durations instead of pumpAndSettle (which
@@ -55,11 +58,19 @@ String _day(DateTime d) =>
     '${d.month.toString().padLeft(2, '0')}-'
     '${d.day.toString().padLeft(2, '0')}';
 
+/// Today by the app's own Pacific clock, so event positions
+/// (LIVE / OPEN / NOT OPEN / PAST) are exact at any local hour.
+DateTime _pToday() {
+  final p = pacificTodayKey().split('-').map(int.parse).toList();
+  return DateTime(p[0], p[1], p[2]);
+}
+
 Tournament _event(
   String id,
   String name, {
   required DateTime start,
   required DateTime end,
+  String status = 'in_progress',
   List<MyTeeTime> myTeeTimes = const [],
 }) =>
     Tournament(
@@ -69,7 +80,7 @@ Tournament _event(
       league: 'protour',
       holes: 18,
       course: name,
-      status: 'in_progress',
+      status: status,
       startDate: _day(start),
       endDate: _day(end),
       registered: true,
@@ -119,9 +130,9 @@ class _FakeApiClient extends ApiClient {
 }
 
 void main() {
-  final now = DateTime.now();
-  final liveStart = now.subtract(const Duration(days: 2));
-  final liveEnd = now.add(const Duration(days: 5));
+  final today = _pToday();
+  final liveStart = today.subtract(const Duration(days: 2));
+  final liveEnd = today.add(const Duration(days: 5));
 
   final ttRound2 = MyTeeTime(
       id: '7',
@@ -132,17 +143,32 @@ void main() {
       roundNumber: 1,
       startsAtUtc: DateTime.utc(2026, 12, 30, 16, 0));
 
-  _FakeApiClient fakeApi() => _FakeApiClient()
-    ..events = [
-      _event('59', 'Alpine', start: liveStart, end: liveEnd),
-      _event('27', 'Spyglass Hill',
-          start: liveStart, end: liveEnd, myTeeTimes: [ttRound2]),
-      _event('45', 'River Highlands',
-          start: liveStart, end: liveEnd, myTeeTimes: [ttRound1, ttRound2]),
-      _event('60', 'Fazio Canyon',
-          start: now.add(const Duration(days: 10)),
-          end: now.add(const Duration(days: 15))),
-    ];
+  // LIVE — listed outright.
+  final alpine = _event('59', 'Alpine', start: liveStart, end: liveEnd);
+  final spyglass = _event('27', 'Spyglass Hill',
+      start: liveStart, end: liveEnd, myTeeTimes: [ttRound2]);
+  final river = _event('45', 'River Highlands',
+      start: liveStart, end: liveEnd, myTeeTimes: [ttRound1, ttRound2]);
+  // Upcoming — NOT OPEN (far out) and OPEN (starts tomorrow).
+  final fazio = _event('60', 'Fazio Canyon',
+      start: today.add(const Duration(days: 10)),
+      end: today.add(const Duration(days: 15)));
+  final bellerive = _event('61', 'Bellerive Signature',
+      start: today.add(const Duration(days: 1)),
+      end: today.add(const Duration(days: 4)),
+      myTeeTimes: [ttRound1]);
+  // Past — ended without completing, and formally completed.
+  final tobacco = _event('58', 'Tobacco Road',
+      start: today.subtract(const Duration(days: 10)),
+      end: today.subtract(const Duration(days: 3)));
+  final sawgrass = _event('39', 'Sawgrass',
+      start: today.subtract(const Duration(days: 20)),
+      end: today.subtract(const Duration(days: 15)),
+      status: 'completed');
+
+  _FakeApiClient fakeApi({List<Tournament>? events}) => _FakeApiClient()
+    ..events = events ??
+        [alpine, spyglass, river, fazio, bellerive, tobacco, sawgrass];
 
   Future<void> pumpProfile(WidgetTester tester, _FakeApiClient api) async {
     tester.view.physicalSize = const Size(390, 844);
@@ -174,6 +200,12 @@ void main() {
     await tester.pump(const Duration(milliseconds: 350));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
+  }
+
+  Future<void> expandDropdown(WidgetTester tester, String header) async {
+    await scrollTo(tester, header);
+    await tester.tap(find.text(header));
+    await settleShort(tester);
   }
 
   testWidgets('no tee time: tap goes straight to the tournament',
@@ -248,10 +280,81 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('grouping: LIVE outright, upcoming and past behind '
+      'counted dropdowns', (tester) async {
+    final api = fakeApi();
+    await pumpProfile(tester, api);
+    await scrollTo(tester, 'My events');
+
+    // LIVE events are just there.
+    expect(find.text('Alpine'), findsOneWidget);
+    expect(find.text('Spyglass Hill'), findsOneWidget);
+    expect(find.text('River Highlands'), findsOneWidget);
+
+    // Both dropdowns exist with their counts, contents hidden.
+    expect(find.text('Upcoming events (2)'), findsOneWidget);
+    expect(find.text('Past events (2)'), findsOneWidget);
+    expect(find.text('Fazio Canyon'), findsNothing);
+    expect(find.text('Bellerive Signature'), findsNothing);
+    expect(find.text('Tobacco Road'), findsNothing);
+    expect(find.text('Sawgrass'), findsNothing);
+
+    // Expanding Upcoming reveals its events; Past stays hidden.
+    await expandDropdown(tester, 'Upcoming events (2)');
+    expect(find.text('Fazio Canyon'), findsOneWidget);
+    expect(find.text('Bellerive Signature'), findsOneWidget);
+    expect(find.text('Tobacco Road'), findsNothing);
+    expect(find.text('Sawgrass'), findsNothing);
+
+    // Expanding Past reveals its events too.
+    await expandDropdown(tester, 'Past events (2)');
+    expect(find.text('Tobacco Road'), findsOneWidget);
+    expect(find.text('Sawgrass'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('tee-time chooser works inside the Upcoming dropdown',
+      (tester) async {
+    final api = fakeApi();
+    await pumpProfile(tester, api);
+    await expandDropdown(tester, 'Upcoming events (2)');
+    await scrollTo(tester, 'Bellerive Signature');
+
+    await tester.tap(find.text('Bellerive Signature'));
+    await settleShort(tester);
+
+    expect(find.text('Go to tournament'), findsOneWidget);
+    expect(find.text(myEventTeeTimeLabel(ttRound1)), findsOneWidget);
+
+    await tester.tap(find.text(myEventTeeTimeLabel(ttRound1)));
+    await settleShort(tester);
+    expect(find.byType(TeeTimeDetailScreen), findsOneWidget);
+    final screen = tester.widget<TeeTimeDetailScreen>(
+        find.byType(TeeTimeDetailScreen));
+    expect(screen.teeTimeId, ttRound1.id);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('past event inside its dropdown opens the tournament',
+      (tester) async {
+    final api = fakeApi();
+    await pumpProfile(tester, api);
+    await expandDropdown(tester, 'Past events (2)');
+    await scrollTo(tester, 'Tobacco Road');
+
+    await tester.tap(find.text('Tobacco Road'));
+    await settleShort(tester);
+
+    expect(find.text('Go to tournament'), findsNothing);
+    expect(find.byType(TournamentDetailScreen), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('NOT OPEN event stays locked for a non-admin: tap '
       'does nothing', (tester) async {
     final api = fakeApi();
     await pumpProfile(tester, api);
+    await expandDropdown(tester, 'Upcoming events (2)');
     await scrollTo(tester, 'Fazio Canyon');
 
     await tester.tap(find.text('Fazio Canyon'));
@@ -260,6 +363,30 @@ void main() {
     expect(find.byType(ProfileScreen), findsOneWidget);
     expect(find.byType(TournamentDetailScreen), findsNothing);
     expect(find.text('Go to tournament'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('empty groups render no dropdown', (tester) async {
+    final api = fakeApi(events: [alpine, spyglass, river]);
+    await pumpProfile(tester, api);
+    await scrollTo(tester, 'My events');
+
+    expect(find.text('Alpine'), findsOneWidget);
+    expect(find.textContaining('Upcoming events'), findsNothing);
+    expect(find.textContaining('Past events'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('no LIVE events: dropdowns still show', (tester) async {
+    final api = fakeApi(events: [fazio, tobacco]);
+    await pumpProfile(tester, api);
+    await scrollTo(tester, 'My events');
+
+    expect(find.text('No events yet.'), findsNothing);
+    expect(find.text('Upcoming events (1)'), findsOneWidget);
+    expect(find.text('Past events (1)'), findsOneWidget);
+    expect(find.text('Fazio Canyon'), findsNothing);
+    expect(find.text('Tobacco Road'), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
 }

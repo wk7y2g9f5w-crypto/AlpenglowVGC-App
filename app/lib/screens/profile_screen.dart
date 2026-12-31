@@ -231,6 +231,69 @@ class _ProfileScreenState extends State<ProfileScreen> {
     );
   }
 
+  /// "My events" grouping (Cayden 2026-12-30): LIVE events are
+  /// listed outright; OPEN / NOT OPEN events collapse into an
+  /// "Upcoming events" dropdown and PAST events (position already
+  /// folds completed into past) into a "Past events" dropdown,
+  /// both closed by default and styled like the Home list's
+  /// completed-tournaments tile. Each group keeps the order the
+  /// events already arrive in; an empty group shows no dropdown.
+  List<Widget> _myEventsList(_ProfileData data) {
+    final live = <Tournament>[];
+    final upcoming = <Tournament>[];
+    final past = <Tournament>[];
+    for (final t in data.registrations) {
+      switch (t.position) {
+        case TournamentPosition.live:
+          live.add(t);
+        case TournamentPosition.open:
+        case TournamentPosition.notOpen:
+          upcoming.add(t);
+        case TournamentPosition.past:
+          past.add(t);
+      }
+    }
+    Widget dropdown(String label, IconData icon, List<Tournament> events) =>
+        ExpansionTile(
+          tilePadding: EdgeInsets.zero,
+          childrenPadding: EdgeInsets.zero,
+          leading: Icon(icon),
+          title: Text(
+            '$label (${events.length})',
+            style: const TextStyle(fontWeight: FontWeight.bold),
+          ),
+          children: events.map((t) => _myEventTile(t, data.me)).toList(),
+        );
+    return [
+      ...live.map((t) => _myEventTile(t, data.me)),
+      if (upcoming.isNotEmpty)
+        dropdown('Upcoming events', Icons.upcoming_outlined, upcoming),
+      if (past.isNotEmpty)
+        dropdown('Past events', Icons.emoji_events_outlined, past),
+    ];
+  }
+
+  Widget _myEventTile(Tournament t, PlayerMe me) {
+    // Same lock as the Home tournament list: a NOT OPEN event has
+    // no tap handler at all for non-admins — no navigation, no
+    // message (Cayden 2026-12-30).
+    final openable = t.canOpen(isAdmin: me.isAdmin);
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      title: Text(t.name),
+      subtitle:
+          Text('${t.course ?? ''} · ${formatDateRange(t.startDate, t.endDate)}'),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TournamentPositionBadge(position: t.position),
+          if (openable) const Icon(Icons.chevron_right),
+        ],
+      ),
+      onTap: openable ? () => _openMyEvent(t, me) : null,
+    );
+  }
+
   /// Load the trading card. GET never auto-mints, so when there is no
   /// card yet we mint once (idempotent) so a verified player sees
   /// theirs immediately. Any failure degrades to an empty state —
@@ -694,28 +757,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
               const SizedBox(height: 8),
               if (data.registrations.isEmpty)
                 const Text('No events yet.',
-                    style: TextStyle(color: Colors.grey)),
-              ...data.registrations.map((t) {
-                // Same lock as the Home tournament list: a NOT OPEN
-                // event has no tap handler at all for non-admins —
-                // no navigation, no message (Cayden 2026-12-30).
-                final openable = t.canOpen(isAdmin: data.me.isAdmin);
-                return ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(t.name),
-                  subtitle: Text(
-                      '${t.course ?? ''} · ${formatDateRange(t.startDate, t.endDate)}'),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      TournamentPositionBadge(position: t.position),
-                      if (openable) const Icon(Icons.chevron_right),
-                    ],
-                  ),
-                  onTap:
-                      openable ? () => _openMyEvent(t, data.me) : null,
-                );
-              }),
+                    style: TextStyle(color: Colors.grey))
+              else
+                ..._myEventsList(data),
               const SizedBox(height: 24),
               const Text('Round history',
                   style:
