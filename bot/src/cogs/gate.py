@@ -1,8 +1,10 @@
 """New-member gate for AlpenglowVGC (Cayden, 2026-12-02; form v2 2026-12-03).
 
 A persistent button in #gga-profile-setup opens one form: Golf+ username,
-where they heard about us, age, and timezone (list + optional typed
-other). The bot verifies the name exactly against Golf+ (src/golfplus),
+first name, where they heard about us, age, and one typed timezone box
+(form v3, Cayden 2027-01-01 — the timezone list + typed-other pair
+merged into the single box, freeing the fifth field for the first name).
+The bot verifies the name exactly against Golf+ (src/golfplus),
 saves the profile (Golf+ username + Pro handicap + tours + form answers).
 The handicap still places them on paper — 5 or better places ProTour and
 Accessible, anything else Accessible — and that placement is recorded in
@@ -230,8 +232,14 @@ def _board_row(profile: dict, config=None) -> str:
     if first is not None:
         local = first.astimezone(_BOARD_TZ)
         when = f" — {local.strftime('%b')} {local.day}"
+    # First name rides along in parens when the member gave one (form
+    # v3); profiles saved before it existed just show the Golf+ name.
+    first_name = (profile.get("first_name") or "").strip()
+    name = f"**{profile['golf_username']}**"
+    if first_name:
+        name += f" ({first_name})"
     return (
-        f"• **{profile['golf_username']}** "
+        f"• {name} "
         f"(Pro {golfplus.display_handicap(profile.get('pro_handicap'))})"
         f" — {tours}{when}"
     )
@@ -450,8 +458,8 @@ async def _store_golfplus_likeness(db_path, guild_id, discord_id: str,
 
 
 async def handle_verification(interaction: discord.Interaction,
-                              username: str, heard_from: str, age: str,
-                              tz_choice: str | None,
+                              username: str, first_name: str,
+                              heard_from: str, age: str,
                               tz_text: str) -> None:
     """Verify one member's Golf+ username and save their gate profile.
 
@@ -461,10 +469,13 @@ async def handle_verification(interaction: discord.Interaction,
 
     Called by the gate modal; kept separate from the modal so tests can
     drive it with fake interactions. The form fields are validated first
-    (cheap, before the Golf+ call): heard-from and age are required, and
-    exactly one of the timezone list / typed box must give a zone. A
-    typed zone the bot can't work out never blocks verification — the
-    member still gets verified and the welcome message says so.
+    (cheap, before the Golf+ call): first name, heard-from and age are
+    required, and the typed timezone must resolve through
+    gc.resolve_timezone. Form v3 (Cayden, 2027-01-01) merged the
+    timezone dropdown + typed-other pair into the one typed box, so the
+    box is the only timezone source: an empty or unresolvable entry is
+    refused up front and nothing is saved (in v2 a typed miss only
+    warned, because the dropdown was the guaranteed fallback).
 
     The guild's config is resolved first (raises ValueError for a guild
     the gate doesn't serve) — tour labels and the welcome text
@@ -476,6 +487,13 @@ async def handle_verification(interaction: discord.Interaction,
         await interaction.response.send_message(
             f"❌ That doesn't look like a Golf+ username — "
             f"keep it to 1–{MAX_HANDLE_LEN} characters.",
+            ephemeral=True,
+        )
+        return
+    first = (first_name or "").strip()
+    if not first:
+        await interaction.response.send_message(
+            "❌ Tell us your first name — it's what the crew will call you.",
             ephemeral=True,
         )
         return
@@ -494,19 +512,19 @@ async def handle_verification(interaction: discord.Interaction,
         )
         return
     typed = (tz_text or "").strip()
-    tz_note = None
-    if typed:
-        timezone_name = gc.resolve_timezone(typed)
-        if timezone_name is None:
-            tz_note = (
-                f"⚠️ I couldn't match the timezone you typed (\"{typed}\"), "
-                "so it's unset — you can set it in your app Profile."
-            )
-    elif tz_choice:
-        timezone_name = tz_choice
-    else:
+    if not typed:
         await interaction.response.send_message(
-            "❌ Pick a timezone from the list or type one in the other box.",
+            "❌ Type your timezone — an IANA name like America/Denver, "
+            "a city like Denver, or an abbreviation like MST all work.",
+            ephemeral=True,
+        )
+        return
+    timezone_name = gc.resolve_timezone(typed)
+    if timezone_name is None:
+        await interaction.response.send_message(
+            f"❌ I couldn't work out the timezone \"{typed}\" — try an "
+            "IANA name like America/Denver, a city like Denver, or an "
+            "abbreviation like MST.",
             ephemeral=True,
         )
         return
@@ -532,12 +550,12 @@ async def handle_verification(interaction: discord.Interaction,
         db_path, interaction.guild.id, str(member.id),
         result.user["username"],
         int(result.user["userId"]), result.handicap, picked,
-        heard_from=heard, age=age_years, timezone=timezone_name)
-    if timezone_name is not None:
-        await db.set_timezone(db_path, str(member.id), timezone_name)
+        heard_from=heard, age=age_years, timezone=timezone_name,
+        first_name=first)
+    await db.set_timezone(db_path, str(member.id), timezone_name)
     await interaction.followup.send(
         success_message(result.user["username"], result.handicap,
-                        tz_note=tz_note, config=cfg, tours=picked),
+                        config=cfg, tours=picked),
         ephemeral=True,
     )
     # Trading card (Cayden, 2026-12-09): mint on verification,
@@ -612,9 +630,10 @@ async def handle_manual_verification(interaction: discord.Interaction,
     - No Golf+ user id exists. An id already on file (from an earlier
       normal verification) is kept; otherwise 0 is stored — the column
       is NOT NULL and has no "unknown" sentinel.
-    - The form answers (heard-from / age / timezone) are the member's
-      own and are never the admin's to invent: a fresh profile leaves
-      them unset, an existing profile keeps its saved answers.
+    - The form answers (first name / heard-from / age / timezone) are
+      the member's own and are never the admin's to invent: a fresh
+      profile leaves them unset, an existing profile keeps its saved
+      answers.
     - The card mints with handicap-only stats (the same partial
       fallback an unreachable Golf+ gets in the normal flow). The
       full-stats fetch and the Golf+ avatar likeness both run off the
@@ -656,7 +675,8 @@ async def handle_manual_verification(interaction: discord.Interaction,
         handicap, picked,
         heard_from=existing["heard_from"] if existing else None,
         age=existing["age"] if existing else None,
-        timezone=existing["timezone"] if existing else None)
+        timezone=existing["timezone"] if existing else None,
+        first_name=existing.get("first_name") if existing else None)
     # Trading card, best-effort — a mint failure must never fail the
     # verification (same rule as the normal flow). Partial stats only:
     # the full fetch needs the Golf+ user id this bypass doesn't have.
@@ -701,8 +721,13 @@ async def handle_manual_verification(interaction: discord.Interaction,
 
 
 class GateModal(discord.ui.Modal, title="Verify your Golf+ account"):
-    """One form: Golf+ username + where they heard about us + age +
-    timezone (list + optional typed other).
+    """One form: Golf+ username + first name + where they heard about
+    us + age + one typed timezone box.
+
+    Form v3 (Cayden, 2027-01-01): the timezone dropdown and the
+    "other timezone" box merged into a single typed box (resolved by
+    gc.resolve_timezone), freeing the fifth field for First Name —
+    new members are asked what the crew should call them.
 
     All five fields sit inside discord.ui.Label — Discord's current
     modal rules require selects AND text inputs in a modal to be
@@ -711,13 +736,23 @@ class GateModal(discord.ui.Modal, title="Verify your Golf+ account"):
     with "The application didn't respond in time" — Cayden, 2026-12-02.)
     Five is Discord's per-modal cap, so there's no room for a sixth
     question without reworking the form.
+
+    `profile` is the member's saved gate profile when they're
+    re-running setup (or None): first name and timezone come prefilled
+    with what's on file, so re-setup edits them instead of retyping.
     """
 
-    def __init__(self):
+    def __init__(self, profile: dict | None = None):
         super().__init__()
+        saved = profile or {}
         self.username = discord.ui.TextInput(
             placeholder="Exactly as it appears in-game",
             max_length=MAX_HANDLE_LEN,
+        )
+        self.first_name = discord.ui.TextInput(
+            placeholder="e.g. Alex",
+            max_length=32,
+            default=(saved.get("first_name") or None),
         )
         self.heard_from = discord.ui.TextInput(
             # Example answers Cayden settled on (2027-01-01) — free text,
@@ -729,27 +764,17 @@ class GateModal(discord.ui.Modal, title="Verify your Golf+ account"):
             placeholder="e.g. 34",
             max_length=3,
         )
-        self.timezone = discord.ui.Select(
-            placeholder="Pick your timezone…",
-            min_values=0,
-            max_values=1,
-            # required=False is what makes the select skippable — without
-            # it the payload says required=true with min_values=0, which
-            # Discord rejects, and the button times out (Cayden, 2026-12-03:
-            # the form-v2 modal never opened until this was set).
-            required=False,
-            options=[
-                discord.SelectOption(label=label, value=value)
-                for value, label in gc.GATE_TIMEZONE_OPTIONS
-            ],
-        )
-        self.timezone_other = discord.ui.TextInput(
-            placeholder="Only if yours isn't listed",
+        self.timezone = discord.ui.TextInput(
+            placeholder="e.g. America/Denver, Denver, or MST",
             max_length=64,
-            required=False,
+            default=(saved.get("timezone") or None),
         )
         self.add_item(discord.ui.Label(text="Golf+ username",
                                        component=self.username))
+        self.add_item(discord.ui.Label(
+            text="First name",
+            description="What the crew should call you",
+            component=self.first_name))
         self.add_item(discord.ui.Label(
             text="Where did you hear about us",
             component=self.heard_from))
@@ -757,19 +782,13 @@ class GateModal(discord.ui.Modal, title="Verify your Golf+ account"):
                                        component=self.age))
         self.add_item(discord.ui.Label(
             text="Timezone",
-            description="Pick from the list, or type yours below",
+            description="Type yours — IANA name, city, or abbreviation",
             component=self.timezone))
-        self.add_item(discord.ui.Label(
-            text="Other timezone (optional)",
-            description="Only if yours isn't on the list",
-            component=self.timezone_other))
 
     async def on_submit(self, interaction: discord.Interaction):
         await handle_verification(
-            interaction, self.username.value, self.heard_from.value,
-            self.age.value,
-            self.timezone.values[0] if self.timezone.values else None,
-            self.timezone_other.value)
+            interaction, self.username.value, self.first_name.value,
+            self.heard_from.value, self.age.value, self.timezone.value)
 
 
 class GateButton(discord.ui.Button):
@@ -781,8 +800,19 @@ class GateButton(discord.ui.Button):
         )
 
     async def callback(self, interaction: discord.Interaction):
+        # Re-running setup prefills first name + timezone from the
+        # saved profile (form v3) so the member edits what's on file
+        # instead of retyping it. Best-effort: a lookup failure opens
+        # the blank form, never blocks setup.
+        profile = None
         try:
-            await interaction.response.send_modal(GateModal())
+            profile = await db.get_gate_profile(
+                interaction.client.db_path, interaction.guild.id,
+                str(interaction.user.id))
+        except Exception:
+            log.exception("Gate modal prefill lookup failed")
+        try:
+            await interaction.response.send_modal(GateModal(profile))
         except Exception:
             # Log the real error — Discord's rejection reason (e.g. an
             # invalid modal field) only shows up here; without this the
@@ -917,8 +947,14 @@ class Gate(commands.Cog):
             if p.get("timezone"):
                 details.append(p["timezone"])
             tail = f" — {' · '.join(details)}" if details else ""
+            # First name in parens next to the Golf+ name when the
+            # member gave one (form v3); older profiles just omit it.
+            first_name = (p.get("first_name") or "").strip()
+            name = f"**{p['golf_username']}**"
+            if first_name:
+                name += f" ({first_name})"
             lines.append(
-                f"• <@{p['discord_id']}> — **{p['golf_username']}** "
+                f"• <@{p['discord_id']}> — {name} "
                 f"(Pro {golfplus.display_handicap(p['pro_handicap'])}) — {tours}"
                 f"{tail}"
             )

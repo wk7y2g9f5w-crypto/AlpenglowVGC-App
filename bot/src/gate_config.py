@@ -56,11 +56,13 @@ def tours_for_handicap(handicap) -> list[str]:
     return ["ggaccessible"]
 
 
-# Timezones for the gate form (Cayden, 2026-12-03). The dropdown shows
-# the common ones; the optional "other timezone" box is resolved
-# against the full candidate list below (same list as the companion
-# app's commonTimezones, plus UTC). A Discord select caps at 25
-# options, so the dropdown is a subset of the candidates.
+# Timezones for the gate form (Cayden, 2026-12-03). Form v2 showed
+# the common ones in a dropdown, with an optional "other timezone"
+# box resolved against the full candidate list below (same list as
+# the companion app's commonTimezones, plus UTC). Form v3 (Cayden,
+# 2027-01-01) merged the pair into one typed box — the dropdown is
+# gone, so this list now just documents the common zones; the typed
+# box resolves against TIMEZONE_CANDIDATES.
 GATE_TIMEZONE_OPTIONS = [
     ("America/Denver", "Mountain Time (Denver)"),
     ("America/Phoenix", "Arizona (Phoenix, no DST)"),
@@ -192,7 +194,8 @@ GATE_MESSAGE_TEXT = (
     "To see the rest of the server, verify your Golf+ account:\n"
     "1. Tap **Complete your profile** below.\n"
     "2. Enter your Golf+ username exactly as it appears in-game.\n"
-    "3. Tell us where you heard about us, your age, and your timezone.\n\n"
+    "3. Tell us your first name, where you heard about us, your age, "
+    "and your timezone.\n\n"
     "The bot checks the name against Golf+ — your handicap decides "
     "your tours: 5 or better gets ProTour and Accessible, anything "
     "else gets Accessible. An admin will assign your league roles. "
@@ -286,7 +289,8 @@ GGA_CONFIG = {
         "To see the rest of the server, verify your Golf+ account:\n"
         "1. Tap **Complete your profile** below.\n"
         "2. Enter your Golf+ username exactly as it appears in-game.\n"
-        "3. Tell us where you heard about us, your age, and your timezone.\n\n"
+        "3. Tell us your first name, where you heard about us, your age, "
+        "and your timezone.\n\n"
         "The bot checks the name against Golf+ — your handicap decides "
         "your tours: 5 or better gets Pro and Accessible, anything "
         "else gets Accessible. An admin will assign your league roles. "

@@ -643,6 +643,7 @@ CREATE TABLE IF NOT EXISTS gate_profiles(
   golf_user_id INTEGER NOT NULL,
   pro_handicap REAL,
   tours TEXT NOT NULL DEFAULT '[]',
+  first_name TEXT,
   heard_from TEXT,
   age INTEGER,
   timezone TEXT,
@@ -1347,6 +1348,9 @@ async def _migrate(db_path: str) -> None:
       2026-12-02).
     - Adds gate_profiles.heard_from / age / timezone when missing (gate
       form v2, Cayden 2026-12-03).
+    - Adds gate_profiles.first_name when missing, backfilled to ''
+      (gate form v3 — first name asked at profile setup, Cayden
+      2027-01-01).
     - Rebuilds gate_profiles with a (guild_id, discord_id) primary key
       when guild_id is missing (gate goes live in GGA too, Cayden
       2026-12-04): pre-existing rows backfill to the Alpenglow guild id
@@ -1611,6 +1615,17 @@ async def _migrate(db_path: str) -> None:
                 await con.execute(
                     f"ALTER TABLE gate_profiles ADD COLUMN {col} {ddl}")
                 await con.commit()
+        # Gate form v3 (Cayden 2027-01-01): the member's first name,
+        # collected at profile setup. Existing rows default to '' —
+        # the name only lands when a member (re-)runs the form.
+        if "first_name" not in gate_cols:
+            await con.execute(
+                "ALTER TABLE gate_profiles ADD COLUMN first_name TEXT")
+            await con.commit()
+            await con.execute(
+                "UPDATE gate_profiles SET first_name = ''"
+                " WHERE first_name IS NULL")
+            await con.commit()
         # Gate goes guild-scoped (Cayden, 2026-12-04 — the gate goes
         # live in GGA too). The old table keyed on discord_id alone, so
         # a member in both guilds could only hold one profile; the new
@@ -1628,6 +1643,7 @@ async def _migrate(db_path: str) -> None:
                   golf_user_id INTEGER NOT NULL,
                   pro_handicap REAL,
                   tours TEXT NOT NULL DEFAULT '[]',
+                  first_name TEXT,
                   heard_from TEXT,
                   age INTEGER,
                   timezone TEXT,
@@ -1639,11 +1655,12 @@ async def _migrate(db_path: str) -> None:
             await con.execute(
                 """INSERT INTO gate_profiles_new
                   (guild_id, discord_id, golf_username, golf_user_id,
-                   pro_handicap, tours, heard_from, age, timezone,
-                   verified_at, first_verified_at)
+                   pro_handicap, tours, first_name, heard_from, age,
+                   timezone, verified_at, first_verified_at)
                 SELECT '1552784688576466994', discord_id, golf_username,
-                   golf_user_id, pro_handicap, tours, heard_from, age,
-                   timezone, verified_at, first_verified_at
+                   golf_user_id, pro_handicap, tours, first_name,
+                   heard_from, age, timezone, verified_at,
+                   first_verified_at
                 FROM gate_profiles"""
             )
             await con.execute("DROP TABLE gate_profiles")
@@ -2687,7 +2704,7 @@ async def save_gate_profile(db_path, guild_id, discord_id: str,
                             golf_username: str,
                             golf_user_id: int, pro_handicap: float | None,
                             tours, heard_from=None, age=None,
-                            timezone=None) -> None:
+                            timezone=None, first_name=None) -> None:
     """Insert or replace a verified gate profile (new-member gate).
 
     Keyed on (guild_id, discord_id) — a member verified in both guilds
@@ -2708,18 +2725,20 @@ async def save_gate_profile(db_path, guild_id, discord_id: str,
         db_path,
         "INSERT INTO gate_profiles"
         " (guild_id, discord_id, golf_username, golf_user_id, pro_handicap,"
-        " tours, heard_from, age, timezone, verified_at, first_verified_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " tours, first_name, heard_from, age, timezone, verified_at,"
+        " first_verified_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         " ON CONFLICT(guild_id, discord_id) DO UPDATE SET"
         " golf_username = excluded.golf_username,"
         " golf_user_id = excluded.golf_user_id,"
         " pro_handicap = excluded.pro_handicap,"
-        " tours = excluded.tours, heard_from = excluded.heard_from,"
+        " tours = excluded.tours, first_name = excluded.first_name,"
+        " heard_from = excluded.heard_from,"
         " age = excluded.age, timezone = excluded.timezone,"
         " verified_at = excluded.verified_at",
         (str(guild_id), discord_id, golf_username, golf_user_id,
-         pro_handicap, json.dumps(list(tours)), heard_from, age, timezone,
-         now, now),
+         pro_handicap, json.dumps(list(tours)), first_name, heard_from,
+         age, timezone, now, now),
     )
     if "protour" in list(tours) or (pro_handicap is not None
                                     and pro_handicap <= 5):

@@ -192,7 +192,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         with patch.object(golfplus, "verify_username",
                           side_effect=_verify):
             await gate.handle_verification(
-                ix, "Alumec", "A friend", "34", "America/Denver", "")
+                ix, "Alumec", "Cayden", "A friend", "34", "America/Denver")
         self.assertTrue(ix.response.deferred)
         self.assertEqual(len(ix.followup.sent), 1)
         content, ephemeral = ix.followup.sent[0]
@@ -210,6 +210,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(profile["pro_handicap"], -5.9)
         # -5.9 is a plus handicap, better than 5: both tours.
         self.assertEqual(profile["tours"], ["protour", "ggaccessible"])
+        self.assertEqual(profile["first_name"], "Cayden")
         self.assertEqual(profile["heard_from"], "A friend")
         self.assertEqual(profile["age"], 34)
         self.assertEqual(profile["timezone"], "America/Denver")
@@ -230,7 +231,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         with patch.object(golfplus, "verify_username",
                           side_effect=_verify):
             await gate.handle_verification(
-                ix, "Alumec", "Discord", "41", "America/New_York", "")
+                ix, "Alumec", "Cayden", "Discord", "41", "America/New_York")
         profile = await db.get_gate_profile(
             self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
         self.assertEqual(profile["tours"], ["ggaccessible"])
@@ -264,7 +265,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
                 patch.object(golfplus, "fetch_pro_stats",
                              side_effect=_stats):
             await gate.handle_verification(
-                ix, "Alumec", "A friend", "34", "America/Denver", "")
+                ix, "Alumec", "Cayden", "A friend", "34", "America/Denver")
         card = await db.get_player_card(
             self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
         self.assertIsNotNone(card)
@@ -289,7 +290,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
                 patch.object(golfplus, "fetch_pro_stats",
                              side_effect=_stats):
             await gate.handle_verification(
-                ix, "Alumec", "A friend", "34", "America/Denver", "")
+                ix, "Alumec", "Cayden", "A friend", "34", "America/Denver")
         card = await db.get_player_card(
             self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
         self.assertIsNotNone(card)
@@ -329,7 +330,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
                 patch.object(golfplus, "download_profile_image",
                              side_effect=_dl):
             await gate.handle_verification(
-                ix, "Alumec", "A friend", "34", "America/Denver", "")
+                ix, "Alumec", "Cayden", "A friend", "34", "America/Denver")
         photo = await db.get_card_photo(
             self.db_path, gc.ALPENGLOW_GUILD_ID, "123")
         self.assertIsNotNone(photo)
@@ -371,7 +372,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
                 patch.object(golfplus, "download_profile_image",
                              side_effect=_dl):
             await gate.handle_verification(
-                ix, "Alumec", "A friend", "34", "America/Denver", "")
+                ix, "Alumec", "Cayden", "A friend", "34", "America/Denver")
         photo = await db.get_card_photo(
             self.db_path, gc.ALPENGLOW_GUILD_ID, "123")
         self.assertEqual(photo["source"], "upload")
@@ -406,7 +407,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
                     patch.object(golfplus, "download_profile_image",
                                  side_effect=_dl):
                 await gate.handle_verification(
-                    ix, "Placed", "A friend", "34", "America/Denver", "")
+                    ix, "Placed", "Cayden", "A friend", "34", "America/Denver")
         self.assertIsNone(await db.get_card_photo(
             self.db_path, gc.ALPENGLOW_GUILD_ID,
             "777"))
@@ -439,7 +440,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
                 patch.object(golfplus, "download_profile_image",
                              side_effect=_dl):
             await gate.handle_verification(
-                ix, "Alumec", "A friend", "34", "America/Denver", "")
+                ix, "Alumec", "Cayden", "A friend", "34", "America/Denver")
         self.assertEqual(len(ix.followup.sent), 1)
         self.assertIn("Verified as **Alumec**", ix.followup.sent[0][0])
         self.assertIsNone(await db.get_card_photo(
@@ -457,29 +458,42 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         with patch.object(golfplus, "verify_username",
                           side_effect=_verify):
             await gate.handle_verification(
-                ix, "Alumec", "YouTube", "28", None, "Denvr")
+                ix, "Alumec", "Cayden", "YouTube", "28", "Denvr")
         profile = await db.get_gate_profile(
             self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
         self.assertEqual(profile["timezone"], "America/Denver")
         content, _ = ix.followup.sent[0]
-        self.assertNotIn("couldn't match the timezone", content)
+        self.assertIn("Verified as **Alumec**", content)
 
-    async def test_unresolvable_timezone_still_verifies(self):
+    async def test_unresolvable_timezone_rejected_before_verify(self):
+        # Form v3 (Cayden, 2027-01-01): the typed box is the only
+        # timezone source now that the dropdown is gone, so an entry
+        # the resolver can't work out is refused up front and nothing
+        # is saved. (In v2 a typed miss only warned — the dropdown
+        # was the guaranteed fallback.)
         ix = self._interaction()
-
-        async def _verify(session, name):
-            return ok_verification()
-
-        with patch.object(golfplus, "verify_username",
-                          side_effect=_verify):
+        with patch.object(golfplus, "verify_username") as mock_verify:
             await gate.handle_verification(
-                ix, "Alumec", "YouTube", "28", None, "somewhere made up")
-        profile = await db.get_gate_profile(
-            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
-        self.assertIsNotNone(profile)
-        self.assertIsNone(profile["timezone"])
-        content, _ = ix.followup.sent[0]
-        self.assertIn("couldn't match the timezone", content)
+                ix, "Alumec", "Cayden", "YouTube", "28",
+                "somewhere made up")
+            mock_verify.assert_not_called()
+        self.assertEqual(len(ix.response.sent), 1)
+        self.assertIn("couldn't work out the timezone",
+                      ix.response.sent[0][0])
+        self.assertFalse(ix.response.deferred)
+        self.assertEqual(ix.followup.sent, [])
+        self.assertIsNone(await db.get_gate_profile(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513"))
+
+    async def test_empty_first_name_rejected_before_verify(self):
+        ix = self._interaction()
+        with patch.object(golfplus, "verify_username") as mock_verify:
+            await gate.handle_verification(
+                ix, "Alumec", "   ", "A friend", "34", "America/Denver")
+            mock_verify.assert_not_called()
+        self.assertIn("first name", ix.response.sent[0][0])
+        self.assertIsNone(await db.get_gate_profile(
+            self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513"))
 
     async def test_not_found_saves_nothing(self):
         ix = self._interaction()
@@ -488,7 +502,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         with patch.object(golfplus, "verify_username",
                           side_effect=_verify):
             await gate.handle_verification(
-                ix, "Nobody", "A friend", "34", "America/Denver", "")
+                ix, "Nobody", "Cayden", "A friend", "34", "America/Denver")
         content, _ = ix.followup.sent[0]
         self.assertIn("No Golf+ player named **Nobody**", content)
         self.assertIsNone(await db.get_gate_profile(
@@ -502,7 +516,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         with patch.object(golfplus, "verify_username",
                           side_effect=_verify):
             await gate.handle_verification(
-                ix, "Alumec", "A friend", "34", "America/Denver", "")
+                ix, "Alumec", "Cayden", "A friend", "34", "America/Denver")
         self.assertIn("Golf+ didn't answer", ix.followup.sent[0][0])
         self.assertIsNone(await db.get_gate_profile(
             self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513"))
@@ -514,14 +528,14 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         with patch.object(golfplus, "verify_username",
                           side_effect=_verify):
             await gate.handle_verification(
-                ix, "Alumec", "A friend", "34", "America/Denver", "")
+                ix, "Alumec", "Cayden", "A friend", "34", "America/Denver")
         self.assertIn("More than one Golf+ player", ix.followup.sent[0][0])
 
     async def test_bad_username_rejected_before_verify(self):
         ix = self._interaction()
         with patch.object(golfplus, "verify_username") as mock_verify:
             await gate.handle_verification(
-                ix, "   ", "A friend", "34", "America/Denver", "")
+                ix, "   ", "Cayden", "A friend", "34", "America/Denver")
             mock_verify.assert_not_called()
         self.assertEqual(len(ix.response.sent), 1)
         self.assertIn("doesn't look like a Golf+ username",
@@ -533,7 +547,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         for bad_age in ("thirty", "9", "101", "3.5"):
             with patch.object(golfplus, "verify_username") as mock_verify:
                 await gate.handle_verification(
-                    ix, "Alumec", "A friend", bad_age, "America/Denver", "")
+                    ix, "Alumec", "Cayden", "A friend", bad_age, "America/Denver")
                 mock_verify.assert_not_called()
             self.assertIn("Age needs to be a whole number",
                           ix.response.sent[-1][0])
@@ -544,7 +558,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         ix = self._interaction()
         with patch.object(golfplus, "verify_username") as mock_verify:
             await gate.handle_verification(
-                ix, "Alumec", "   ", "34", "America/Denver", "")
+                ix, "Alumec", "Cayden", "   ", "34", "America/Denver")
             mock_verify.assert_not_called()
         self.assertIn("where you heard about us", ix.response.sent[0][0])
 
@@ -552,9 +566,9 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         ix = self._interaction()
         with patch.object(golfplus, "verify_username") as mock_verify:
             await gate.handle_verification(
-                ix, "Alumec", "A friend", "34", None, "   ")
+                ix, "Alumec", "Cayden", "A friend", "34", "   ")
             mock_verify.assert_not_called()
-        self.assertIn("Pick a timezone", ix.response.sent[0][0])
+        self.assertIn("Type your timezone", ix.response.sent[0][0])
 
     async def test_mint_failure_does_not_break_verification(self):
         # Trading cards (Cayden, 2026-12-09): the mint runs best-effort
@@ -572,7 +586,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
                 patch.object(db, "mint_player_card",
                              side_effect=_boom):
             await gate.handle_verification(
-                ix, "Alumec", "A friend", "34", "America/Denver", "")
+                ix, "Alumec", "Cayden", "A friend", "34", "America/Denver")
         self.assertEqual(len(ix.followup.sent), 1)
         content, _ = ix.followup.sent[0]
         self.assertIn("Verified as **Alumec**", content)
@@ -591,7 +605,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         with patch.object(golfplus, "verify_username",
                           side_effect=_verify):
             await gate.handle_verification(
-                ix, "Alumec", "A friend", "34", "America/Denver", "")
+                ix, "Alumec", "Cayden", "A friend", "34", "America/Denver")
         card = await db.get_player_card(
             self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
         self.assertIsNotNone(card)
@@ -615,7 +629,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         with patch.object(golfplus, "verify_username",
                           side_effect=_verify):
             await gate.handle_verification(
-                ix, "Alumec", "A friend", "34", "America/Denver", "")
+                ix, "Alumec", "Cayden", "A friend", "34", "America/Denver")
         profile = await db.get_gate_profile(
             self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513")
         # Placement on the profile updates to both tours…
@@ -641,7 +655,7 @@ class TestHandleVerification(unittest.IsolatedAsyncioTestCase):
         with patch.object(golfplus, "verify_username",
                           side_effect=_verify):
             await gate.handle_verification(
-                ix, "Alumec", "A friend", "34", "America/Denver", "")
+                ix, "Alumec", "Cayden", "A friend", "34", "America/Denver")
         content, _ = ix.followup.sent[0]
         self.assertIn("Verified as **Alumec**", content)
         self.assertNotIn("couldn't hand out", content)
@@ -663,21 +677,37 @@ class TestGateModalPayload(unittest.IsolatedAsyncioTestCase):
         for row in payload["components"]:
             # No bare ActionRows in a modal — every field is a Label.
             self.assertEqual(row["type"], 18, row)
+        # Form v3: five text inputs, no select — username, first name,
+        # heard-from, age, timezone (the v2 dropdown + "other" pair
+        # merged into the one typed timezone box).
         inner = [row["component"]["type"] for row in payload["components"]]
-        # username, heard-from, age (text), timezone (select), other (text)
-        self.assertEqual(inner, [4, 4, 4, 3, 4])
-        select = payload["components"][3]["component"]
-        self.assertEqual(select["min_values"], 0)
-        self.assertEqual(select["max_values"], 1)
-        # The select is skippable (the typed box is the alternative) —
-        # required must be False, or Discord rejects the modal: the
-        # form-v2 modal never opened with required=true + min_values=0.
-        self.assertFalse(select["required"])
-        self.assertEqual(
-            [o["value"] for o in select["options"]],
-            [value for value, _label in gc.GATE_TIMEZONE_OPTIONS])
-        other = payload["components"][4]["component"]
-        self.assertFalse(other["required"])
+        self.assertEqual(inner, [4, 4, 4, 4, 4])
+        labels = [row["label"] for row in payload["components"]]
+        self.assertEqual(labels, ["Golf+ username", "First name",
+                                  "Where did you hear about us",
+                                  "What's your age", "Timezone"])
+        # Every field is required — the typed timezone box included:
+        # with the dropdown gone it is the only timezone source, and
+        # handle_verification refuses an empty/unresolvable entry.
+        for row in payload["components"]:
+            self.assertTrue(row["component"]["required"], row)
+
+    def test_modal_prefills_first_name_and_timezone(self):
+        # Re-running setup: what's on file comes prefilled so the
+        # member edits it instead of retyping (form v3).
+        modal = gate.GateModal({"first_name": "Cayden",
+                                "timezone": "America/Denver"})
+        self.assertEqual(modal.first_name.default, "Cayden")
+        self.assertEqual(modal.timezone.default, "America/Denver")
+        payload = modal.to_dict()
+        self.assertEqual(payload["components"][1]["component"]["value"],
+                         "Cayden")
+        self.assertEqual(payload["components"][4]["component"]["value"],
+                         "America/Denver")
+        # A fresh signup (no saved profile) starts blank.
+        fresh = gate.GateModal()
+        self.assertIsNone(fresh.first_name.default)
+        self.assertIsNone(fresh.timezone.default)
 
     def test_heard_from_placeholder_shows_current_examples(self):
         # Cayden (2027-01-01): the examples read "a friend(name),
@@ -685,7 +715,7 @@ class TestGateModalPayload(unittest.IsolatedAsyncioTestCase):
         # YouTube". Free text: the placeholder is a prompt, stored
         # answers are whatever the member types.
         payload = gate.GateModal().to_dict()
-        heard = payload["components"][1]["component"]
+        heard = payload["components"][2]["component"]
         self.assertEqual(
             heard["placeholder"],
             "a friend(name), Golf+ discord, Socials…")
@@ -709,6 +739,33 @@ class TestGateModalPayload(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(c["type"] == 18
                             for c in modal.to_dict()["components"]))
 
+    async def test_button_callback_prefills_saved_profile(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db_path = os.path.join(tmp.name, "test.db")
+        await db.init_db(db_path)
+        await db.save_gate_profile(
+            db_path, gc.ALPENGLOW_GUILD_ID, "111", "Alumec", 1341525,
+            -5.9, ["protour"], first_name="Cayden",
+            timezone="America/Chicago")
+
+        class FakeResponse:
+            def __init__(self):
+                self.modals = []
+
+            async def send_modal(self, modal):
+                self.modals.append(modal)
+
+        member = FakeMember(111)
+        guild = FakeGuild()
+        ix = FakeInteraction(member, guild, db_path)
+        ix.response = FakeResponse()
+        await gate.GateButton().callback(ix)
+        self.assertEqual(len(ix.response.modals), 1)
+        modal = ix.response.modals[0]
+        self.assertEqual(modal.first_name.default, "Cayden")
+        self.assertEqual(modal.timezone.default, "America/Chicago")
+
 
 class TestGateProfileDb(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -723,7 +780,8 @@ class TestGateProfileDb(unittest.IsolatedAsyncioTestCase):
         await db.save_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "111", "Alumec", 1341525,
                                    -5.9, ["protour"],
                                    heard_from="Discord", age=34,
-                                   timezone="America/Denver")
+                                   timezone="America/Denver",
+                                   first_name="Cayden")
         await db.save_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "222", "Stoogetime", 999,
                                    2.5, ["ggaccessible"])
         row = await db.get_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "111")
@@ -731,6 +789,7 @@ class TestGateProfileDb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["golf_user_id"], 1341525)
         self.assertEqual(row["pro_handicap"], -5.9)
         self.assertEqual(row["tours"], ["protour"])
+        self.assertEqual(row["first_name"], "Cayden")
         self.assertEqual(row["heard_from"], "Discord")
         self.assertEqual(row["age"], 34)
         self.assertEqual(row["timezone"], "America/Denver")
@@ -740,13 +799,49 @@ class TestGateProfileDb(unittest.IsolatedAsyncioTestCase):
 
     async def test_resave_updates_in_place(self):
         await db.save_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "111", "Alumec", 1341525,
-                                   -5.9, ["protour"])
+                                   -5.9, ["protour"], first_name="Cayden")
         await db.save_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "111", "Alumec", 1341525,
-                                   -6.1, ["protour", "ggaccessible"])
+                                   -6.1, ["protour", "ggaccessible"],
+                                   first_name="Cay")
         row = await db.get_gate_profile(self.db_path, gc.ALPENGLOW_GUILD_ID, "111")
         self.assertEqual(row["pro_handicap"], -6.1)
         self.assertEqual(row["tours"], ["protour", "ggaccessible"])
+        self.assertEqual(row["first_name"], "Cay")
         self.assertEqual(len(await db.list_gate_profiles(self.db_path, gc.ALPENGLOW_GUILD_ID)), 1)
+
+    async def test_first_name_migration_defaults_existing_rows(self):
+        # A database from before form v3: gate_profiles in the current
+        # (guild-scoped) shape but with no first_name column. init_db
+        # must add it and default the existing rows to ''.
+        path = os.path.join(self.tmp.name, "v2.db")
+        con = sqlite3.connect(path)
+        con.execute(
+            "CREATE TABLE gate_profiles("
+            " guild_id TEXT NOT NULL, discord_id TEXT NOT NULL,"
+            " golf_username TEXT NOT NULL, golf_user_id INTEGER NOT NULL,"
+            " pro_handicap REAL, tours TEXT NOT NULL DEFAULT '[]',"
+            " heard_from TEXT, age INTEGER, timezone TEXT,"
+            " verified_at TEXT NOT NULL, first_verified_at TEXT,"
+            " PRIMARY KEY (guild_id, discord_id))")
+        con.execute(
+            "INSERT INTO gate_profiles (guild_id, discord_id,"
+            " golf_username, golf_user_id, pro_handicap, tours,"
+            " verified_at, first_verified_at)"
+            " VALUES ('1552784688576466994', '111', 'Alumec', 1341525,"
+            " -5.9, '[\"protour\"]', '2026-12-02T00:00:00+00:00',"
+            " '2026-12-02T00:00:00+00:00')")
+        con.commit()
+        con.close()
+        await db.init_db(path)
+        row = await db.get_gate_profile(path, gc.ALPENGLOW_GUILD_ID, "111")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["first_name"], "")
+        # And the column takes a value on the next save.
+        await db.save_gate_profile(path, gc.ALPENGLOW_GUILD_ID, "111",
+                                   "Alumec", 1341525, -5.9, ["protour"],
+                                   first_name="Cayden")
+        row = await db.get_gate_profile(path, gc.ALPENGLOW_GUILD_ID, "111")
+        self.assertEqual(row["first_name"], "Cayden")
 
 
 class TestFirstVerifiedDb(unittest.IsolatedAsyncioTestCase):
@@ -858,6 +953,21 @@ class TestGateBoardRender(unittest.TestCase):
         text = gate.render_gate_status(profiles, self.now)
         self.assertLessEqual(len(text), 2000)
         self.assertIn("verified members (120)", text)
+
+    def test_board_row_shows_first_name_when_present(self):
+        # Form v3: the first name rides in parens next to the Golf+
+        # name; profiles without one (pre-v3 rows) render as before.
+        named = _profile("Alumec", 1, self.now)
+        named["first_name"] = "Cayden"
+        self.assertIn("**Alumec** (Cayden)",
+                      gate.render_gate_status([named], self.now))
+        unnamed = _profile("Alumec", 1, self.now)
+        text = gate.render_gate_status([unnamed], self.now)
+        self.assertIn("**Alumec** (Pro", text)
+        blank = _profile("Alumec", 1, self.now)
+        blank["first_name"] = ""
+        self.assertIn("**Alumec** (Pro",
+                      gate.render_gate_status([blank], self.now))
 
 
 class FakeBoardRole:
@@ -1186,7 +1296,7 @@ class TestHandleVerificationGGA(unittest.IsolatedAsyncioTestCase):
         with patch.object(golfplus, "verify_username",
                           side_effect=_verify):
             await gate.handle_verification(
-                ix, "Alumec", "A friend", "34", "America/Denver", "")
+                ix, "Alumec", "Cayden", "A friend", "34", "America/Denver")
         content, _ = ix.followup.sent[0]
         self.assertIn("Verified as **Alumec**", content)
         self.assertIn("your handicap places you in: Pro, GGAccessible",
@@ -1210,7 +1320,7 @@ class TestHandleVerificationGGA(unittest.IsolatedAsyncioTestCase):
         ix = self._interaction(guild=FakeGuild(id=123))
         with self.assertRaises(ValueError):
             await gate.handle_verification(
-                ix, "Alumec", "A friend", "34", "America/Denver", "")
+                ix, "Alumec", "Cayden", "A friend", "34", "America/Denver")
         self.assertIsNone(await db.get_gate_profile(
             self.db_path, gc.ALPENGLOW_GUILD_ID, "636300639814549513"))
         self.assertEqual(ix.user.roles, [])
@@ -1451,7 +1561,7 @@ class TestHandleManualVerification(unittest.IsolatedAsyncioTestCase):
         await db.save_gate_profile(
             self.db_path, gc.ALPENGLOW_GUILD_ID, "222", "OldName", 12345,
             10.0, ["ggaccessible"], heard_from="Discord", age=30,
-            timezone="America/Chicago")
+            timezone="America/Chicago", first_name="Tom")
         first = (await db.get_gate_profile(
             self.db_path, gc.ALPENGLOW_GUILD_ID, "222"))[
                 "first_verified_at"]
@@ -1464,6 +1574,7 @@ class TestHandleManualVerification(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(profile["pro_handicap"], -1.0)
         self.assertEqual(profile["tours"], ["protour", "ggaccessible"])
         self.assertEqual(profile["golf_user_id"], 12345)
+        self.assertEqual(profile["first_name"], "Tom")
         self.assertEqual(profile["heard_from"], "Discord")
         self.assertEqual(profile["age"], 30)
         self.assertEqual(profile["timezone"], "America/Chicago")
@@ -1569,7 +1680,8 @@ class TestGateStatusCommand(unittest.IsolatedAsyncioTestCase):
             await db.save_gate_profile(
                 self.db_path, gc.GGA_GUILD_ID, str(did), name, 1000 + i,
                 hcap, tours, heard_from=self.HEARD[i % len(self.HEARD)],
-                age=24 + (i % 30), timezone=self.TZ[i % len(self.TZ)])
+                age=24 + (i % 30), timezone=self.TZ[i % len(self.TZ)],
+                first_name=f"First{i}")
 
     def _admin_interaction(self):
         admin = FakeMember(999, manage_guild=True)
@@ -1613,8 +1725,9 @@ class TestGateStatusCommand(unittest.IsolatedAsyncioTestCase):
         content, ephemeral = ix.followup.sent[0]
         self.assertTrue(ephemeral)
         self.assertTrue(content.startswith("**Verified members (2):**"))
-        self.assertIn("**Alumec**", content)
-        self.assertIn("**bushido0714**", content)
+        # First names ride in parens next to the Golf+ names (form v3).
+        self.assertIn("**Alumec** (First0)", content)
+        self.assertIn("**bushido0714** (First1)", content)
 
     async def test_list_is_newest_first(self):
         # Three profiles whose verification times are NOT in save

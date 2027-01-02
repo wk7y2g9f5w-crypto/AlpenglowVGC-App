@@ -748,7 +748,7 @@ class TestBoardAndCommands(InviteCase):
                 patch.object(golfplus, "fetch_pro_stats",
                              side_effect=_stats):
             await gate.handle_verification(
-                ix, "NewGolfer", "Alice", "30", "America/Denver", "")
+                ix, "NewGolfer", "New", "Alice", "30", "America/Denver")
         self.assertIn("Verified as **NewGolfer**", ix.followup.sent[0][0])
         self.assertEqual(len(msg.edited), 1)  # prompt, in place
         self.assertIn("**Alice** — 1 verified · 0 pending", msg.content)
