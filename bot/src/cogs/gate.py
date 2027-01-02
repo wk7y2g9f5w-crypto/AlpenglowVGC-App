@@ -720,7 +720,9 @@ class GateModal(discord.ui.Modal, title="Verify your Golf+ account"):
             max_length=MAX_HANDLE_LEN,
         )
         self.heard_from = discord.ui.TextInput(
-            placeholder="A friend, Discord, YouTube…",
+            # Example answers Cayden settled on (2027-01-01) — free text,
+            # these are prompts, not a fixed list.
+            placeholder="a friend(name), Golf+ discord, Socials…",
             max_length=100,
         )
         self.age = discord.ui.TextInput(

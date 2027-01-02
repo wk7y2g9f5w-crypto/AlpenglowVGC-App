@@ -679,6 +679,17 @@ class TestGateModalPayload(unittest.IsolatedAsyncioTestCase):
         other = payload["components"][4]["component"]
         self.assertFalse(other["required"])
 
+    def test_heard_from_placeholder_shows_current_examples(self):
+        # Cayden (2027-01-01): the examples read "a friend(name),
+        # Golf+ discord, Socials" — replacing "A friend, Discord,
+        # YouTube". Free text: the placeholder is a prompt, stored
+        # answers are whatever the member types.
+        payload = gate.GateModal().to_dict()
+        heard = payload["components"][1]["component"]
+        self.assertEqual(
+            heard["placeholder"],
+            "a friend(name), Golf+ discord, Socials…")
+
     async def test_button_callback_sends_label_modal(self):
         class FakeResponse:
             def __init__(self):
