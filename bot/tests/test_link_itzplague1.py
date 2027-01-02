@@ -8,6 +8,11 @@ for the new spelling beside his claimed "Alumec" identity, and the
 claim path refuses a second claimed identity in the league -- the
 fold in tools/link_itzplague1.py is what resolves it. Other Guy is
 a stranger on the same page and must never be touched.
+
+The seeded Spyglass tournament carries the post-extension end date
+2027-01-04 (the event was extended from 2027-01-03 after the tool
+was written) and its season 6 membership: the tool finds Spyglass
+by that stable identity and never by its end date.
 """
 import os
 import sys
@@ -51,11 +56,17 @@ class LinkItzPlague1Test(unittest.IsolatedAsyncioTestCase):
         self.spyglass = await db.create_tournament(
             self.path, GUILD, "Spyglass Hill", "stroke", 18,
             "Spyglass Hill", PARS, None, "admin",
-            start_date="2026-12-26", end_date="2027-01-03",
+            start_date="2026-12-26", end_date="2027-01-04",
             league="protour",
             rounds=[dict(ROUND) for _ in range(3)])
         await db.set_squabbit_source(self.path, self.spyglass,
                                      SPYGLASS_URL)
+        await db._execute(
+            self.path,
+            "INSERT INTO seasons (id, guild_id, name, league, created_by,"
+            " created_at) VALUES (6, ?, 'GGA ProTour Regular Season 2',"
+            " 'protour', 'admin', ?)", (GUILD, db.utcnow_iso()))
+        await db.add_tournament_to_season(self.path, 6, self.spyglass)
         spec = SPECS["ggaccessible_southwind"]
         self.southwind = await db.create_tournament(
             self.path, GUILD, "Southwind", "stroke", 18, "Course",
@@ -210,12 +221,8 @@ class LinkItzPlague1Test(unittest.IsolatedAsyncioTestCase):
 
     async def test_stray_season_points_stop(self):
         _, stray = await self.seeded_state()
-        await db._execute(
-            self.path,
-            "INSERT INTO seasons (id, guild_id, name, league, status,"
-            " created_by, created_at) VALUES (6, ?, 'ProTour"
-            " Season 2', 'protour', 'active', 'admin',"
-            " '2026-11-01T00:00:00+00:00')", (GUILD,))
+        # Season 6 itself is seeded in asyncSetUp; only the points
+        # row for the stray is added here.
         await db._execute(
             self.path,
             "INSERT INTO placeholder_season_points (season_id,"
@@ -226,6 +233,20 @@ class LinkItzPlague1Test(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("stop=stray_has_season_points" in x
                             for x in lines))
         self.assertEqual(await self.row_counts(), before)
+
+    async def test_spyglass_end_date_not_part_of_identity(self):
+        # Regression: the first production dry run aborted with
+        # "protour_spyglass: expected one tournament, found []"
+        # because the finder pinned Spyglass's pre-extension end
+        # date (2027-01-03) after the event had been extended to
+        # 2027-01-04. Any end date must find the same tournament.
+        await self.seeded_state()
+        await db.update_tournament(self.path, self.spyglass,
+                                   end_date="2027-01-05")
+        lines = await tool.link(apply=False, fetch=self.fetch)
+        protour = next(x for x in lines if x.startswith("LEAGUE protour"))
+        self.assertIn("plan=fold", protour)
+        self.assertIn("stopped=0", lines[-1])
 
     async def test_missing_player_stops(self):
         await db._execute(

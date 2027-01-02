@@ -61,6 +61,12 @@ Squabbit source attached so the re-sync can run. A stray identity in
 GGAccessible or GGA Teams beside an existing claim of Cayden's is
 also a stop -- the fold is only sanctioned where it was verified.
 
+The Spyglass tournament itself is found by stable identity -- name,
+league, start date, season 6 membership and the attached Squabbit
+source URL -- never by its end date: Cayden extended the event to
+2027-01-04 after this script was written, and an end-date pin is
+exactly what a legitimate schedule change must not break.
+
 Idempotent: once the alias points at his identities and the stray is
 retired and empty, a rerun reports already_done for every league and
 changes nothing.
@@ -71,6 +77,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import link_fazio_squabbit as fazio  # noqa: E402
 import setup_squabbit_placeholders as setup  # noqa: E402
 from src import db, squabbit  # noqa: E402
 
@@ -78,9 +85,17 @@ SQUABBIT_NAME = "ItzPlague 1"
 GOLFPLUS_HANDLE = "Alumec"
 EXPECTED_DISCORD_ID = "636300639814549513"
 LEAGUES = ("protour", "ggaccessible", "gga_teams")
-SPYGLASS_SPEC = {"key": "protour_spyglass", "league": "protour",
-                 "token": "Spyglass", "start": "2026-12-26",
-                 "end": "2027-01-03"}
+# The Spyglass tournament is identified by stable facts only --
+# name, league, start date, season and its attached Squabbit source
+# URL. Its END date is deliberately not part of the identity: the
+# extension (2611655) legitimately moved it 2027-01-03 -> 2027-01-04
+# after this script was written, and the first version's spec pinned
+# the old end through setup.find_tournament, matched nothing in
+# production, and aborted the dry run before anything was planned.
+SPYGLASS_URL = "https://app.squabbitgolf.com/w/tournament/PpzpV9eSY9G"
+SPYGLASS_NAME_TOKEN = "Spyglass"
+SPYGLASS_SEASON = 6
+SPYGLASS_START = "2026-12-26"
 
 
 def _slug(text):
@@ -107,6 +122,39 @@ async def _find_player():
     if rows[0]["discord_id"] != EXPECTED_DISCORD_ID:
         return None, "player_lookup_unexpected_id"
     return rows[0]["discord_id"], None
+
+
+async def _find_spyglass():
+    """The Spyglass tournament, by stable identity only (see the
+    SPYGLASS_* constants): name + league + start date select the
+    candidate, season membership and the attached Squabbit source
+    URL confirm it. The end date is never consulted. Raises
+    RuntimeError -- setup.find_tournament's failure style -- on any
+    mismatch, before anything is planned or written."""
+    rows = await db._fetchall(
+        setup.DB_PATH,
+        "SELECT * FROM tournaments WHERE guild_id = ? AND league = ?"
+        " AND start_date = ? AND name LIKE ? COLLATE NOCASE",
+        (setup.GUILD_ID, "protour", SPYGLASS_START,
+         f"%{SPYGLASS_NAME_TOKEN}%"))
+    if len(rows) != 1:
+        raise RuntimeError(
+            f"protour_spyglass: expected one tournament, found "
+            f"{[(r['id'], r['name']) for r in rows]}")
+    tournament = rows[0]
+    seasons = await fazio._season_ids(tournament["id"])
+    if seasons != [SPYGLASS_SEASON]:
+        raise RuntimeError(
+            f"protour_spyglass: expected season [{SPYGLASS_SEASON}]"
+            f" for tournament {tournament['id']}, found {seasons}")
+    source = await db.get_squabbit_source(setup.DB_PATH,
+                                           tournament["id"])
+    if source is None or source["url"] != SPYGLASS_URL:
+        raise RuntimeError(
+            f"protour_spyglass: expected Squabbit source {SPYGLASS_URL}"
+            f" on tournament {tournament['id']}, found"
+            f" {source['url'] if source else None}")
+    return tournament
 
 
 async def _by_name(league, name):
@@ -318,7 +366,7 @@ async def link(apply=False, fetch=None):
         lines.append(f"TOTAL leagues=0 changed=0 already_done=0"
                      f" skipped=0 stopped=1 mode={mode}")
         return lines
-    spyglass = await setup.find_tournament(SPYGLASS_SPEC)
+    spyglass = await _find_spyglass()
 
     plans = []
     stop = None
