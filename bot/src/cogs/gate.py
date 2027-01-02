@@ -1,9 +1,10 @@
 """New-member gate for AlpenglowVGC (Cayden, 2026-12-02; form v2 2026-12-03).
 
 A persistent button in #gga-profile-setup opens one form: Golf+ username,
-first name, where they heard about us, age, and one typed timezone box
-(form v3, Cayden 2027-01-01 — the timezone list + typed-other pair
-merged into the single box, freeing the fifth field for the first name).
+first name, where they heard about us, and age (form v4, Cayden
+2027-01-01 — the timezone question was dropped entirely; the form
+collects no timezone and never writes one, so a timezone already on
+file from the v3 form survives a re-verify untouched).
 The bot verifies the name exactly against Golf+ (src/golfplus),
 saves the profile (Golf+ username + Pro handicap + tours + form answers).
 The handicap still places them on paper — 5 or better places ProTour and
@@ -459,8 +460,7 @@ async def _store_golfplus_likeness(db_path, guild_id, discord_id: str,
 
 async def handle_verification(interaction: discord.Interaction,
                               username: str, first_name: str,
-                              heard_from: str, age: str,
-                              tz_text: str) -> None:
+                              heard_from: str, age: str) -> None:
     """Verify one member's Golf+ username and save their gate profile.
 
     No roles are granted (Cayden, 2026-12-22): admins assign league
@@ -470,12 +470,14 @@ async def handle_verification(interaction: discord.Interaction,
     Called by the gate modal; kept separate from the modal so tests can
     drive it with fake interactions. The form fields are validated first
     (cheap, before the Golf+ call): first name, heard-from and age are
-    required, and the typed timezone must resolve through
-    gc.resolve_timezone. Form v3 (Cayden, 2027-01-01) merged the
-    timezone dropdown + typed-other pair into the one typed box, so the
-    box is the only timezone source: an empty or unresolvable entry is
-    refused up front and nothing is saved (in v2 a typed miss only
-    warned, because the dropdown was the guaranteed fallback).
+    all required.
+
+    The form asks no timezone (form v4, Cayden 2027-01-01 — dropped
+    entirely): this flow never writes one, neither on the gate profile
+    nor on the player row. A timezone already on file (from the v3
+    form, /set_timezone, or the /setup picker) is carried through the
+    save untouched, and a brand-new member simply has none until they
+    set one themselves.
 
     The guild's config is resolved first (raises ValueError for a guild
     the gate doesn't serve) — tour labels and the welcome text
@@ -511,23 +513,6 @@ async def handle_verification(interaction: discord.Interaction,
             ephemeral=True,
         )
         return
-    typed = (tz_text or "").strip()
-    if not typed:
-        await interaction.response.send_message(
-            "❌ Type your timezone — an IANA name like America/Denver, "
-            "a city like Denver, or an abbreviation like MST all work.",
-            ephemeral=True,
-        )
-        return
-    timezone_name = gc.resolve_timezone(typed)
-    if timezone_name is None:
-        await interaction.response.send_message(
-            f"❌ I couldn't work out the timezone \"{typed}\" — try an "
-            "IANA name like America/Denver, a city like Denver, or an "
-            "abbreviation like MST.",
-            ephemeral=True,
-        )
-        return
     await interaction.response.defer(ephemeral=True)
     async with aiohttp.ClientSession() as session:
         result = await golfplus.verify_username(session, clean)
@@ -546,13 +531,18 @@ async def handle_verification(interaction: discord.Interaction,
     # The placement is recorded on the profile only — no Discord roles
     # are granted anymore (Cayden, 2026-12-22; admins assign manually).
     picked = gc.tours_for_handicap(result.handicap)
+    # A timezone already on file is the member's own data — the form
+    # no longer asks for one (v4), so carry the stored value through
+    # the save instead of wiping it, exactly like the manual flow.
+    existing = await db.get_gate_profile(
+        db_path, interaction.guild.id, str(member.id))
     await db.save_gate_profile(
         db_path, interaction.guild.id, str(member.id),
         result.user["username"],
         int(result.user["userId"]), result.handicap, picked,
-        heard_from=heard, age=age_years, timezone=timezone_name,
+        heard_from=heard, age=age_years,
+        timezone=existing["timezone"] if existing else None,
         first_name=first)
-    await db.set_timezone(db_path, str(member.id), timezone_name)
     await interaction.followup.send(
         success_message(result.user["username"], result.handicap,
                         config=cfg, tours=picked),
@@ -630,10 +620,11 @@ async def handle_manual_verification(interaction: discord.Interaction,
     - No Golf+ user id exists. An id already on file (from an earlier
       normal verification) is kept; otherwise 0 is stored — the column
       is NOT NULL and has no "unknown" sentinel.
-    - The form answers (first name / heard-from / age / timezone) are
-      the member's own and are never the admin's to invent: a fresh
+    - The form answers (first name / heard-from / age) are the
+      member's own and are never the admin's to invent: a fresh
       profile leaves them unset, an existing profile keeps its saved
-      answers.
+      answers — and its stored timezone too (the form no longer asks
+      for one since v4, but an older one on file is preserved).
     - The card mints with handicap-only stats (the same partial
       fallback an unreachable Golf+ gets in the normal flow). The
       full-stats fetch and the Golf+ avatar likeness both run off the
@@ -722,24 +713,24 @@ async def handle_manual_verification(interaction: discord.Interaction,
 
 class GateModal(discord.ui.Modal, title="Verify your Golf+ account"):
     """One form: Golf+ username + first name + where they heard about
-    us + age + one typed timezone box.
+    us + age. Four fields.
 
-    Form v3 (Cayden, 2027-01-01): the timezone dropdown and the
-    "other timezone" box merged into a single typed box (resolved by
-    gc.resolve_timezone), freeing the fifth field for First Name —
-    new members are asked what the crew should call them.
+    Form v4 (Cayden, 2027-01-01): the timezone question is gone
+    entirely — v3's single typed box (itself the merge of v2's
+    dropdown + "other" pair) was dropped minutes after v3 shipped,
+    so the form collects no timezone and handle_verification never
+    writes one. First Name (added in v3) stays.
 
-    All five fields sit inside discord.ui.Label — Discord's current
+    All four fields sit inside discord.ui.Label — Discord's current
     modal rules require selects AND text inputs in a modal to be
     Label-wrapped, not bare ActionRows. (The first version sent them in
     ActionRows and Discord rejected the modal, so the button timed out
     with "The application didn't respond in time" — Cayden, 2026-12-02.)
-    Five is Discord's per-modal cap, so there's no room for a sixth
-    question without reworking the form.
+    Five is Discord's per-modal cap; the form now uses four.
 
     `profile` is the member's saved gate profile when they're
-    re-running setup (or None): first name and timezone come prefilled
-    with what's on file, so re-setup edits them instead of retyping.
+    re-running setup (or None): the first name comes prefilled with
+    what's on file, so re-setup edits it instead of retyping.
     """
 
     def __init__(self, profile: dict | None = None):
@@ -764,11 +755,6 @@ class GateModal(discord.ui.Modal, title="Verify your Golf+ account"):
             placeholder="e.g. 34",
             max_length=3,
         )
-        self.timezone = discord.ui.TextInput(
-            placeholder="e.g. America/Denver, Denver, or MST",
-            max_length=64,
-            default=(saved.get("timezone") or None),
-        )
         self.add_item(discord.ui.Label(text="Golf+ username",
                                        component=self.username))
         self.add_item(discord.ui.Label(
@@ -780,15 +766,11 @@ class GateModal(discord.ui.Modal, title="Verify your Golf+ account"):
             component=self.heard_from))
         self.add_item(discord.ui.Label(text="What's your age",
                                        component=self.age))
-        self.add_item(discord.ui.Label(
-            text="Timezone",
-            description="Type yours — IANA name, city, or abbreviation",
-            component=self.timezone))
 
     async def on_submit(self, interaction: discord.Interaction):
         await handle_verification(
             interaction, self.username.value, self.first_name.value,
-            self.heard_from.value, self.age.value, self.timezone.value)
+            self.heard_from.value, self.age.value)
 
 
 class GateButton(discord.ui.Button):
@@ -800,10 +782,10 @@ class GateButton(discord.ui.Button):
         )
 
     async def callback(self, interaction: discord.Interaction):
-        # Re-running setup prefills first name + timezone from the
-        # saved profile (form v3) so the member edits what's on file
-        # instead of retyping it. Best-effort: a lookup failure opens
-        # the blank form, never blocks setup.
+        # Re-running setup prefills the first name from the saved
+        # profile (form v3) so the member edits what's on file instead
+        # of retyping it. Best-effort: a lookup failure opens the
+        # blank form, never blocks setup.
         profile = None
         try:
             profile = await db.get_gate_profile(
